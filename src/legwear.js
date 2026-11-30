@@ -359,10 +359,10 @@ export class Legwear {
     if(!this.mesh.visible)return false;
     this.mesh.updateWorldMatrix(true,false);
     const at=this.mesh.worldToLocal(this.localStart.copy(worldPoint));this.worldStart.copy(worldPoint);
-    let center=0, best=Infinity;
-    for(let i=0;i<this.asset.n;i++){if(!this.aliveVertex[i])continue;const o=3*i,d=(this.pos[o]-at.x)**2+(this.pos[o+1]-at.y)**2+(this.pos[o+2]-at.z)**2;if(d<best){best=d;center=i;}}
+    let center=0, best=Infinity;const shift=this.tmp2??=new THREE.Vector3();
+    for(let i=0;i<this.asset.n;i++){if(!this.aliveVertex[i])continue;this.warpAt(i,shift);const o=3*i,d=(this.pos[o]+shift.x-at.x)**2+(this.pos[o+1]+shift.y-at.y)**2+(this.pos[o+2]+shift.z-at.z)**2;if(d<best){best=d;center=i;}}
     if(best>.06**2)return false;
-    this.pickPatch(center);
+    this.pickPatch(center);this.leadAt(center,this.gripWarp??=new THREE.Vector3());
     this.grabState=this.state;this.startedAtRim=this.runs?this.runs.grab(this,center,hit):Boolean(this.rim[center]);this.lastTear=0;
     if(this.state==='detached')this.wakeFreeGrip();
     const part=this.legCuffs&&this.worn[3*center]<0?1:0;
@@ -402,6 +402,9 @@ export class Legwear {
     const len=this.hand.length(),limit=this.hose?.095:.125;
     if(len>0)this.hand.multiplyScalar(limit*Math.tanh(len/limit)/len);
     this.hand.addScaledVector(this.dir,.32*this.hand.length());
+    // The drag is where the pointer is; the fabric is drawn displaced by the reacting leg under it.
+    // Lead the held patch by the change of that displacement since the grip, so it stays where it was led.
+    if(this.gripWarp && this.grabVertex>=0)this.hand.add(this.gripWarp).sub(this.leadAt(this.grabVertex,this.tmp));
   }
   release() {this.gripped=false;this.cuff=null;this.elapsed=0;this.seed.set(this.restSeed);}
   slideCuff(dt) {
@@ -496,6 +499,8 @@ export class Legwear {
     }
     this.shiftPattern(shift);
     if(next>=0){
+      // the held point moves to the run's edge: keep the hand's lead continuous across it
+      this.gripWarp?.sub(this.leadAt(center,this.tmp)).add(this.leadAt(next,this.tmp));
       this.pickPatch(next);this.hand.copy(hand);
       for(const i of this.active)if(this.falloff[i]>.17){const k=3*i;this.grabStart[k]-=hand.x;this.grabStart[k+1]-=hand.y;this.grabStart[k+2]-=hand.z;}
     }
@@ -669,7 +674,12 @@ export class Legwear {
     this.joinSeams(this.finePos);this.surfaceRevision++;
     this.drawSurface(this.finePos);
   }
+  // P: the refined fabric in the rest frame. While the legs react to a pull (warp, set by figure.js) the
+  // fabric that lies on them is drawn where its skin is drawn; a loose garment is not on the body.
   drawSurface(P){
+    this.drawn=P;
+    const warp=this.state==='detached'?null:this.warp??null;this.drawnWarp=warp?warp.version:-1;
+    if(warp)P=this.bend(P,warp);
     accumulateNormals(this.fine.faces,null,P,this.fineNormals,this.all);
     const a=this.mesh.geometry.attributes;
     for(let i=0;i<this.src.length;i++){const v=this.src[i],s=3*v,o=3*i;
@@ -679,5 +689,35 @@ export class Legwear {
     a.position.needsUpdate=a.normal.needsUpdate=a.aStrain.needsUpdate=true;
     this.mesh.geometry.computeBoundingSphere();
   }
+  redraw() {if(this.drawn)this.drawSurface(this.drawn);}
+  // Carry each fine vertex with the skin vertex it lies on: that vertex's drawn position, plus the
+  // fabric's offset from it turned as its normal turned (so the clearance stays along the normal).
+  // lazy: one skin vertex per fabric vertex and no twist about the normal (sub-mm for the ~20° pose);
+  // interpolate over the seed's skin faces if the reaction ever bends a joint much further.
+  bend(P,{D3,R3,NR3,mask}) {
+    if(this.bent?.length!==P.length)this.bent=new Float32Array(P.length);
+    const out=this.bent,seed=this.fineSeed,S=this.skin,N=this.skinNormals;
+    for(let i=0,o=0;i<seed.length;i++,o+=3){
+      const s=seed[i],j=3*s;
+      if(!mask[s]){out[o]=P[o];out[o+1]=P[o+1];out[o+2]=P[o+2];continue;}
+      const x=P[o]-S[j],y=P[o+1]-S[j+1],z=P[o+2]-S[j+2],ax=N[j],ay=N[j+1],az=N[j+2],bx=NR3[j],by=NR3[j+1],bz=NR3[j+2];
+      const c=ax*bx+ay*by+az*bz,wx=ay*bz-az*by,wy=az*bx-ax*bz,wz=ax*by-ay*bx,f=(wx*x+wy*y+wz*z)/(1+Math.max(c,-.9));
+      out[o]=R3[j]+c*x+wy*z-wz*y+wx*f;out[o+1]=R3[j+1]+c*y+wz*x-wx*z+wy*f;out[o+2]=R3[j+2]+c*z+wx*y-wy*x+wz*f;
+    }
+    return out;
+  }
+  // The skin offset under coarse vertex i where it is drawn (zero at rest), into out.
+  warpAt(i,out) {
+    const w=this.state==='detached'?null:this.warp,s=3*this.seed[i];
+    return w&&w.mask[this.seed[i]]?out.set(w.D3[s],w.D3[s+1],w.D3[s+2]):out.set(0,0,0);
+  }
+  // The same offset now, from the posture of the current fixed step (figure.js sets skinOffset(skinVertex,
+  // out)): the hand's lead follows the legs step by step, at any frame rate.
+  leadAt(i,out) {
+    if(this.state==='detached' || !this.skinOffset)return this.warpAt(i,out);
+    return this.skinOffset(this.seed[i],out);
+  }
+  // Where coarse vertex i is drawn (mesh-local), into out: the contact marker of a grip.
+  drawnPoint(i,out) {return out.fromArray(this.pos,3*i).add(this.warpAt(i,this.tmp2??=new THREE.Vector3()));}
   dispose() {this.runs?.dispose();this.mesh.geometry.dispose();this.mesh.material.dispose();}
 }

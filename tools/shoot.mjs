@@ -69,6 +69,98 @@ POSE.push(
   ['bare-armpit', desktop, aim('[.13,.26,0]', 55, -5, .7)]);
 const shots = process.argv[4] === 'pose' ? POSE : VIEWS;
 
+// The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]
+// Real pointer drags on each garment (frames driven by hand), from the front and three-quarter view:
+// <case>-<view>-0-rest, 1-half, 2-max (held), 3-rebound (0.15 s after letting go), 3b-overshoot (0.4 s), 4-settled.
+// [name, body style, outfit (lower-wear choices), layer or 'bra', grip (metres below the garment top, side: +1 left,
+//  -1 right), pull at its maximum (metres in the view plane: screen right, up)]
+const REACTION = [
+  ['thigh-standard', 'standard', {}, 'sheer-stockings', [.13, 1], [.12, .015, .05]],
+  ['thigh-full', 'full', {}, 'sheer-stockings', [.13, 1], [.12, .015, .05]],
+  ['thigh-mature', 'mature', {}, 'sheer-stockings', [.13, 1], [.12, .015, .05]],
+  ['cuff-right', 'standard', {}, 'sheer-stockings', [.015, -1], [-.07, -.10, .06]],
+  ['waistband', 'standard', {}, 'sport-briefs', [.012, 1], [.10, -.06, .10]],
+  ['garter', 'standard', { beltChoices: 'suspender-belt' }, 'suspender-belt', [.15, 1], [.10, .06, .12]],
+  ['bra', 'standard', {}, 'bra', [0, 1], [.09, .02]],
+];
+const REACTION_VIEWS = [['front', 0], ['three-quarter', 40]];
+function reactionProbe() {
+  const l = window.__lab, T = l.THREE, canvas = document.querySelector('#scene'), v = new T.Vector3();
+  const H = () => l.humanData, box = () => canvas.getBoundingClientRect();
+  const pixel = world => { v.copy(world).project(l.camera); const r = box(); return { x: Math.round(r.x + (1 + v.x) * r.width / 2), y: Math.round(r.y + (1 - v.y) * r.height / 2) }; };
+  window.rx = {
+    camera(yaw) {
+      const b = H().bounds, y = (b.min[1] + b.max[1]) / 2 - .03, a = yaw * Math.PI / 180, d = 4.1, c = l.camera;
+      c.position.set(d * Math.sin(a), y + .25, d * Math.cos(a)); c.lookAt(0, y, 0); c.updateMatrixWorld();
+    },
+    // the visible point of the garment to hold: world position and pixel
+    target(id, drop, side) {
+      if (id === 'bra') {
+        const bra = l.bra, s = l.soft, tip = new T.Vector3().fromArray(s.pos, 3 * H().tip[side]);
+        const order = Array.from({ length: bra.n }, (_, k) => k).sort((a, b) =>
+          v.fromArray(bra.pos, 3 * a).distanceTo(tip) - new T.Vector3().fromArray(bra.pos, 3 * b).distanceTo(tip));
+        for (const k of order.slice(0, 400)) {
+          const w = new T.Vector3().fromArray(bra.pos, 3 * k), p = pixel(w), hit = l.pickAt(p.x, p.y);
+          if (hit?.kind === 'bra' && document.elementFromPoint(p.x, p.y) === canvas) return { ...p, world: w.toArray() };
+        }
+        throw Error('no visible bra cloth');
+      }
+      const g = l.legwear.get(id), P = g.pos, height = g.tops[side > 0 || !g.legCuffs ? 0 : 1] - drop;
+      const ids = Array.from({ length: g.asset.n }, (_, i) => i).filter(i => side * P[3 * i] > .02);
+      ids.sort((a, b) => Math.abs(P[3 * a + 1] - height) - .3 * P[3 * a + 2] - Math.abs(P[3 * b + 1] - height) + .3 * P[3 * b + 2]);
+      for (const i of ids) {
+        const w = g.drawnPoint(i, new T.Vector3()); g.mesh.localToWorld(w);
+        const p = pixel(w), hit = l.pickAt(p.x, p.y);
+        if (hit?.kind === 'legwear' && hit.layer === id && document.elementFromPoint(p.x, p.y) === canvas) return { ...p, world: w.toArray() };
+      }
+      throw Error('no visible ' + id);
+    },
+    // the pixel of the grip moved by a body-local offset
+    at(world, offset, f) {
+      // in the view plane: offset[0] along the screen's right, offset[1] up (the same pull in every view)
+      const right = new T.Vector3().setFromMatrixColumn(l.camera.matrixWorld, 0), upward = new T.Vector3().setFromMatrixColumn(l.camera.matrixWorld, 1);
+      const d = right.multiplyScalar(offset[0]).addScaledVector(upward, offset[1]);
+      return pixel(new T.Vector3(...world).addScaledVector(d, f));
+    },
+    state() {
+      const p = l.reflex.posture, h = l.held;
+      return { left: +p.left.toFixed(3), right: +p.right.toFixed(3), roll: +(p.roll * 180 / Math.PI).toFixed(2), pitch: +(p.pitch * 180 / Math.PI).toFixed(2),
+        shift: [+(p.shift.x * 1000).toFixed(1), +(p.shift.z * 1000).toFixed(1)], tension: h ? +h.tension.toFixed(2) : 0, tears: Array.from(l.legwear.values()).reduce((n, g) => n + g.tears, 0) };
+    },
+  };
+}
+async function reactionShots(evaluate, call, cases) {
+  const mouse = (type, p) => call('Input.dispatchMouseEvent', { type, x: p.x, y: p.y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+  const capture = async name => { const { data } = await call('Page.captureScreenshot', { format: 'png' }); await writeFile(path.join(out, name + '.png'), Buffer.from(data, 'base64')); };
+  await evaluate('(' + reactionProbe + ')(); click("#closePanel"); click("[data-frame=full]"); click("#toolPinch"); 0');
+  for (const [name, style, outfit, id, [drop, side], pull] of REACTION) {
+    if (cases.length && !cases.includes(name)) continue;
+    await evaluate(`${pick('bodyStyles', style)}; 0`);
+    for (let n = 0; n < 200 && !await evaluate(`__lab.humanData.styleId===${JSON.stringify(style)}`); n++) { await pause(50); await evaluate('stepScreen(); 0'); }
+    const choices = { briefChoices: 'sport-briefs', hoseChoices: 'sheer-stockings', beltChoices: 'none', ...outfit };
+    await evaluate(Object.entries(choices).map(([group, v]) => pick(group, v)).join(';') + '; __lab.bra.state!=="on" && click("#dress"); __lab.tick(400, 1/120); 0');
+    for (const [view, yaw] of REACTION_VIEWS) {
+      await evaluate(`rx.camera(${yaw}); __lab.tick(2, 1/120); 0`);
+      const grip = await evaluate(`rx.target(${JSON.stringify(id)}, ${drop}, ${side})`), log = [];
+      const at = f => evaluate(`rx.at(${JSON.stringify(grip.world)}, ${JSON.stringify(pull)}, ${f})`);
+      await evaluate("__lab.tick(30, 1/120); 0"); await capture(`${name}-${view}-0-rest`);
+      await mouse('mousePressed', grip); await evaluate('__lab.tick(4, 1/120); 0');
+      const steps = 24;
+      for (let i = 1; i <= steps; i++) {
+        await mouse('mouseMoved', await at(i / steps)); await evaluate('__lab.tick(4, 1/120); 0');
+        if (i === steps / 2) { log.push(['half', await evaluate('rx.state()')]); await capture(`${name}-${view}-1-half`); }
+      }
+      await evaluate('__lab.tick(60, 1/120); 0'); log.push(['max', await evaluate('rx.state()')]); await capture(`${name}-${view}-2-max`);
+      await mouse('mouseReleased', await at(1)); await evaluate('__lab.tick(18, 1/120); 0');
+      log.push(['rebound', await evaluate('rx.state()')]); await capture(`${name}-${view}-3-rebound`);
+      await evaluate('__lab.tick(30, 1/120); 0'); log.push(['overshoot', await evaluate('rx.state()')]); await capture(`${name}-${view}-3b-overshoot`);
+      await evaluate('__lab.tick(360, 1/120); 0'); log.push(['settled', await evaluate('rx.state()')]); await capture(`${name}-${view}-4-settled`);
+      console.log(name, view, log.map(([k, s]) => k + ' ' + JSON.stringify(s)).join(' | '));
+      await evaluate(Object.entries(choices).map(([group, v]) => pick(group, v)).join(';') + '; __lab.bra.state!=="on" && click("#dress"); __lab.tick(200, 1/120); 0');
+    }
+  }
+}
+
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-shoot-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const browser = spawn(exe, ['--headless', '--no-first-run', '--hide-scrollbars', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
@@ -96,13 +188,17 @@ try {
   }
   await call('Page.enable'); await call('Runtime.enable');
   await call('Emulation.setDeviceMetricsOverride', desktop);
+  // the reaction sequences step the frames themselves
+  if (process.argv[4] === 'reaction') await call('Page.addScriptToEvaluateOnNewDocument', { source:
+    'let clock=0;const queue=[];window.requestAnimationFrame=fn=>queue.push(fn);window.stepScreen=()=>{clock+=1000/60;queue.splice(0).forEach(fn=>fn(clock));};' });
   await call('Page.navigate', { url });
-  for (const deadline = Date.now() + 45000; !await evaluate('Boolean(window.__lab) && document.getElementById("loading").hidden');) {
+  for (const deadline = Date.now() + 45000; !await evaluate('Boolean(window.__lab) && (window.stepScreen?.(), document.getElementById("loading").hidden)');) {
     assert.ok(Date.now() < deadline, 'Model failed to load from ' + url); await pause(100);
   }
   await evaluate('window.click = selector => document.querySelector(selector).click(); 0');
   await mkdir(out, { recursive: true });
-  for (const [name, viewport, script, settle = 400] of shots) {
+  if (process.argv[4] === 'reaction') { await evaluate('stepScreen(); 0'); await reactionShots(evaluate, call, process.argv.slice(5)); }
+  else for (const [name, viewport, script, settle = 400] of shots) {
     await call('Emulation.setDeviceMetricsOverride', viewport); await pause(250); // the breakpoint listener reopens or closes the panel
     await evaluate(script + '; 0'); await pause(settle); // layout, ResizeObserver, texture decodes and body-style loads
     await evaluate('__lab.tick(240, 1/120); 0'); await pause(150); await evaluate('__lab.tick(2, 1/120); 0');

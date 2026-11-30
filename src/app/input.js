@@ -85,7 +85,7 @@ function markContact(e) {
 export function trackGrip() {
   if (!drag?.surface || drag.kind === 'skin' && tool === 'push') return;
   const { object, face, barycoord } = drag.surface;
-  if(drag.kind==='legwear' && drag.layer.grabVertex>=0) tmp.fromArray(drag.layer.pos,3*drag.layer.grabVertex);
+  if(drag.kind==='legwear' && drag.layer.grabVertex>=0) drag.layer.drawnPoint(drag.layer.grabVertex,tmp);
   else THREE.Triangle.getInterpolatedAttribute(object.geometry.attributes.position, face.a, face.b, face.c, barycoord, tmp);
   object.localToWorld(tmp).project(camera);
   contact.style.transform = `translate(${(tmp.x + 1)*canvas.clientWidth/2}px,${(1 - tmp.y)*canvas.clientHeight/2}px)`;

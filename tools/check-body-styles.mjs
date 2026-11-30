@@ -2,8 +2,9 @@
 // and real leg/foot collisions. Runs without a dev server.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {prepareHuman,applyBodyStyle,loadBodyStyle,buildBody,fitGarment,fitWornGarment,SHAPES,CUPS} from '../src/human.js';
-import {Bra,RadiusMap} from '../src/bra.js';
+import {prepareHuman,applyBodyStyle,loadBodyStyle,buildBody,fitGarment,fitWornGarment,reactionOffsets,SHAPES,CUPS} from '../src/human.js';
+import {mirror as mirrorEntry} from './body-pose.mjs';
+import {Bra,RadiusMap,followLegs} from '../src/bra.js';
 import {Soft} from '../src/soft.js';
 import {mirrorError,intrusion} from './pose-metrics.mjs';
 const read = name => JSON.parse(readFileSync(new URL('../public/'+name,import.meta.url)));
@@ -71,6 +72,13 @@ for(const id of Object.keys(H.bodyStyles)) {
   assert.ok(atLeg[0]>cx+.45*ring.width && atLeg[0]<ring.maxX+.015,id+' calf collision must follow its actual surface');
   const between=collide(0,y,cz);
   assert.ok(Math.abs(between[0])<.00001 && Math.abs(between[1]-y)<.00001 && Math.abs(between[2]-cz)<.00001,'Keep space between the legs open');
+  // Legs drawn displaced by a pull reaction carry their collision sections along (followLegs).
+  const moved=new Float32Array(3*h.n0);for(let i=0;i<h.n0;i++)if(h.leg0[i]>.5)moved[3*i]=.03;
+  const restLeg=collide(cx+.22*ring.width,y,cz);followLegs(h,moved);
+  const shifted=collide(cx+.22*ring.width+.03,y,cz);followLegs(h,null);
+  assert.ok(Math.abs(shifted[0]-.03-restLeg[0])<.0005 && Math.abs(shifted[2]-restLeg[2])<.0005,id+' the leg collider must follow a displaced leg: '+[restLeg,shifted]);
+  const back=collide(cx+.22*ring.width,y,cz);
+  assert.ok(back.every((v,k)=>Math.abs(v-restLeg[k])<1e-7),id+' the leg collider must return to rest');
   const onFloor=collide(.65,h.floorY-.05,.2);
   assert.ok(Math.abs(onFloor[1]-(h.floorY+.5*cloth.thicknessAt(0)))<.00001,'The lower garment face must meet the real floor');
   const waist=section(h,.05), thigh=section(h,-.255,true), chest=section(h,.28);
@@ -115,5 +123,53 @@ assert.throws(()=>applyBodyStyle(H,'mature',{id:'mature',vertexCount:0}),/incomp
   const L=packed.landmarks, left=at(bent,L.leftAnkle.vertex), right=at(bent,L.rightAnkle.vertex), chest=at(bent,L.leftUnderbust.vertex);
   assert.ok(left[2]<-.1 && left[1]>.03,'A positive knee bend must swing the left foot back and up: '+left);
   assert.ok(Math.hypot(...right)+Math.hypot(...chest)<1e-9,'A left knee bend must leave the right leg and the trunk in place.');
+}
+// The pull reaction shipped in the assets (tools/build-body.mjs: pullPose) against the posing it comes from.
+{
+  const build=await import('./build-body.mjs'), R=H.reaction, m=R.idx.length;
+  assert.ok(R && m>3000,'body.json carries the pull reaction');
+  // it never touches the reshapable skin or the tissue; its drawn rows are one contiguous upload
+  for(const v of R.lists[3])assert.ok(!H.wide3.mask[v],'The reaction must not write the reshapable skin (vertex '+v+')');
+  const {start,list}=H.v3r;
+  for(const v of R.normalVerts)for(let q=start[v];q<start[v+1];q++)assert.ok(list[q]>=R.rows.start && list[q]<R.rows.start+R.rows.count,'A moved skin vertex lies outside the reaction upload range');
+  for(const v of R.forearm.list3){assert.ok(!R.normalMask[v],'Leg and forearm uploads must not share a vertex');
+    for(let q=start[v];q<start[v+1];q++)assert.ok(list[q]>=R.armRows.start && list[q]<R.armRows.start+R.armRows.count,'A turned forearm vertex lies outside its upload range');}
+  // mirror partners pair up, except on the grafted pelvic detail (not authored symmetric)
+  const unpaired=[...R.idx.keys()].filter(k=>R.mirror[R.mirror[k]]!==k).map(k=>R.idx[k]);
+  assert.ok(unpaired.every(v=>v>=packed.pelvis.firstVertex),'Mirror partners must pair up: '+unpaired.filter(v=>v<packed.pelvis.firstVertex));
+  const zero={leg:[0,0,0],foot:[0,0,0],arm:[0,0,0]}, D=new Float64Array(3*H.n0), graft=packed.pelvis.firstVertex;
+  const offsets=(h,pose)=>{const out=new Float64Array(3*h.n0);reactionOffsets(h,{left:0,right:0,turns:{left:zero,right:zero},...pose},out);return out;};
+  let previous=H;
+  for(const id of Object.keys(H.bodyStyles)) {
+    const h=id==='standard'?H:applyBodyStyle(previous,id,read('bodies/'+id+'.json')), rest=build.bodyPositions(id), plantar=id==='standard'?packed.reaction.plantar:read('bodies/'+id+'.json').reaction.plantar;
+    assert.ok(h.reaction,id+' must carry its pull offsets');
+    const pose=build.pullPose(id,plantar), taper=i=>1-((t=>t*t*(3-2*t))(Math.min(1,Math.max(0,(rest[3*i+1]-build.TAPER[0])/(build.TAPER[1]-build.TAPER[0])))));
+    // left pull: the stored offsets are the posed body's, tapered into the still trunk, to 10 µm
+    const left=build.bodyPositions(id,pose), mine=offsets(h,{left:1});
+    let err=0,outside=0;
+    for(let i=0;i<h.n0;i++)for(let k=0;k<3;k++){
+      const want=taper(i)*(left[3*i+k]-rest[3*i+k]);
+      if(R.at[i]<0)outside=Math.max(outside,Math.abs(want));else err=Math.max(err,Math.abs(want-mine[3*i+k]));
+    }
+    assert.ok(err<1.2e-5 && outside<5e-6,id+': stored left pull differs from bodyPositions by '+(err*1000).toFixed(4)+' mm (outside the support '+(outside*1000).toFixed(4)+' mm)');
+    // right pull: the mirror image, posed by the mirrored entries (the grafted pelvic detail is not authored symmetric)
+    const right=build.bodyPositions(id,pose.map(mirrorEntry)), theirs=offsets(h,{right:1});
+    let skin=0,detail=0;
+    for(let i=0;i<h.n0;i++)for(let k=0;k<3;k++){const e=Math.abs(taper(i)*(right[3*i+k]-rest[3*i+k])-theirs[3*i+k]);if(i>=graft)detail=Math.max(detail,e);else skin=Math.max(skin,e);}
+    assert.ok(skin<3e-5 && detail<6e-4,id+': mirrored right pull differs from bodyPositions by '+(skin*1000).toFixed(3)+' mm (pelvic detail '+(detail*1000).toFixed(3)+' mm)');
+    // the planted foot of a full pull stays put, apart from the hip's lift
+    const ankle=h.landmarks.rightAnkle.vertex, d=[0,1,2].map(k=>mine[3*ankle+k]);
+    assert.ok(Math.hypot(d[0],d[2])<2e-4,id+': the planted foot slides '+(1000*Math.hypot(d[0],d[2])).toFixed(2)+' mm');
+    // small turns of a leg and foot from the stored shares, against the rig's own turn
+    const turn=[.3,.4,.866], a=.5*Math.PI/180;
+    for(const [bone,key] of [['upperleg01.L','leg'],['foot.L','foot']]) {
+      const posed=build.bodyPositions(id,[{bone,axis:turn,angle:.5}]), back=build.bodyPositions(id,[{bone,axis:turn,angle:-.5}]);
+      const ours=offsets(h,{turns:{left:{...zero,[key]:turn.map(x=>x*a)},right:zero}});
+      let e=0;for(let i=0;i<graft;i++)if(R.at[i]>=0)for(let k=0;k<3;k++)e=Math.max(e,Math.abs((posed[3*i+k]-back[3*i+k])/2-ours[3*i+k]));
+      assert.ok(e<2e-5,id+': '+bone+' share reproduces the rig turn only to '+(e*1000).toFixed(3)+' mm per 0.5°');
+    }
+    console.log(id,'pull reaction: stored vs posed',(err*1000).toFixed(4),'mm; mirrored',(skin*1000).toFixed(4),'mm (pelvic detail',(detail*1000).toFixed(3),'mm); planted foot slide',(1000*Math.hypot(d[0],d[2])).toFixed(3),'mm');
+    previous=h;
+  }
 }
 console.log('Shared topology, independent cup motion, upper/lower bindings, matching soles and split-leg collisions: ok');

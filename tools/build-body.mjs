@@ -4,7 +4,7 @@
 // arms and hands kept and lowered to the sides. Breast modifiers are kept as sparse morph targets.
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { graftPelvis } from './build-pelvis.mjs';
-import { loadRig, poseVertices, restPose, pressOut } from './body-pose.mjs';
+import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry } from './body-pose.mjs';
 const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
 const SCALE = .1; // decimetres -> metres
 
@@ -396,6 +396,120 @@ export function bodyPositions(id='standard',extra=[]) {
   return out;
 }
 export const bodyStyleIds=Object.keys(profiles);
+
+// ---- pull reaction -------------------------------------------------------------
+// The standing body's own answer to a pull on its left lower body, at full load.
+// src/app/reflex.js sets the load, src/app/figure.js adds the offsets to the drawn skin
+// and lower wear; the right side is the mirror image.
+//   The pelvis drops on the pulled side under an upright trunk (the root turns about
+//   spine05 and spine05 turns back, so nothing above the waist moves); the other leg
+//   turns back under the moved hip and stays planted; the pulled leg flexes at the hip
+//   and knee, turns in a little and keeps its forefoot on the floor (the ankle angle
+//   is solved per style).
+// Stored sparse over the vertices it moves, with their mirror partners:
+//   pullAt      the support entries the pull moves (gaps between entry numbers)
+//   pull        full-load offsets of the left pull there (integers, 10 µm); a style file stores
+//               its own as differences from these
+//   rightAt, pullRight   the grafted pelvic detail is not authored symmetric: its right pull as posed
+//   leg, foot   the share of each vertex that turns with the left leg / the left foot (1/1000).
+//               figure.js turns the legs back under the small whole-body lean with these.
+//   arm         the share that turns with the left forearm at the elbow (1/1000): figure.js swings a
+//               hand out when the thigh beside it moves toward it.
+// lazy: one full-load pose, blended linearly (a chord, about 3 mm short of the arc at half load for this
+// 20° knee); store the half-load pose as well (quadratic blend) if the reaction must bend much further.
+export const PULL={tilt:3.5,flex:10,knee:20,twist:3,adduct:1}; // degrees
+const DEG=Math.PI/180; export const TAPER=[.02,.10]; // y (m): above this the waist blends into the still trunk
+const posedJoint=(id,bone)=>joint(adult(profiles[id]),bone+'____head').map(x=>x*SCALE);
+export function pullPose(id,plantar=0,p=PULL) {
+  // the planted hip swings a little with the pelvis: turn that leg back so its foot stays put
+  const c=posedJoint(id,'spine05'), hip=posedJoint(id,'upperleg01.R'), ankle=posedJoint(id,'foot.R');
+  const a=-p.tilt*DEG, dx=hip[0]-c[0], dy=hip[1]-c[1], slide=dx*Math.cos(a)-dy*Math.sin(a)-dx;
+  const plant=-slide/Math.hypot(hip[0]-ankle[0],hip[1]-ankle[1])/DEG;
+  return [
+    {bone:'root',axis:[0,0,1],angle:-p.tilt,about:'spine05'},
+    {bone:'spine05',axis:[0,0,1],angle:p.tilt},
+    {bone:'upperleg01.R',axis:[0,0,1],angle:p.tilt+plant},
+    {bone:'foot.R',axis:[0,0,1],angle:-plant},
+    {bone:'upperleg01.L',axis:[0,0,1],angle:p.tilt-p.adduct},
+    {bone:'upperleg01.L',axis:[1,0,0],angle:-p.flex},
+    {bone:'upperleg01.L',twist:p.twist},
+    {bone:'lowerleg01.L',bend:p.knee},
+    {bone:'foot.L',axis:[1,0,0],angle:plantar},
+  ];
+}
+// Every packed vertex's mirror partner: the nearest vertex to its reflection (the grafted
+// pelvic detail is not authored symmetric; it misses by under 4 mm).
+function mirrorMap(rest) {
+  const n=rest.length/3, cell=.004, grid=new Map(), key=(x,y,z)=>x+','+y+','+z, out=new Int32Array(n);
+  for(let i=0;i<n;i++){const k=key(...[0,1,2].map(a=>Math.round(rest[3*i+a]/cell)));if(!grid.has(k))grid.set(k,[]);grid.get(k).push(i);}
+  for(let i=0;i<n;i++){
+    const x=-rest[3*i],y=rest[3*i+1],z=rest[3*i+2],c=[x,y,z].map(v=>Math.round(v/cell));let best=Infinity;
+    for(let a=-1;a<=1;a++)for(let b=-1;b<=1;b++)for(let d=-1;d<=1;d++)for(const j of grid.get(key(c[0]+a,c[1]+b,c[2]+d))??[]){
+      const e=(rest[3*j]-x)**2+(rest[3*j+1]-y)**2+(rest[3*j+2]-z)**2;if(e<best){best=e;out[i]=j;}
+    }
+    if(!(best<.004**2))throw Error('Vertex '+i+' has no mirror partner within 4 mm');
+  }
+  return out;
+}
+const smoothstep=(a,b,x)=>{const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t);};
+function pullField(id) {
+  const rest=bodyPositions(id), n=rest.length/3, feet=Math.min(...Array.from({length:n},(_,i)=>rest[3*i+1]));
+  const ankle=posedJoint(id,'foot.L'), foot=s=>Array.from({length:n},(_,i)=>i).filter(i=>s*rest[3*i]>0 && rest[3*i+1]<feet+.09);
+  const fore=foot(1).filter(i=>rest[3*i+2]>ankle[2]+.03), planted=foot(-1);
+  const lowest=(P,list)=>Math.min(...list.map(i=>P[3*i+1]));
+  // forefoot on the floor: as low as the planted sole (the toe-down branch falls monotonically)
+  let lo=-20,hi=40,pos;
+  for(let k=0;k<22;k++){const m=(lo+hi)/2;pos=bodyPositions(id,pullPose(id,m));if(lowest(pos,fore)>lowest(pos,planted))lo=m;else hi=m;}
+  const plantar=+((lo+hi)/2).toFixed(3); pos=bodyPositions(id,pullPose(id,plantar));
+  const mirrored=bodyPositions(id,pullPose(id,plantar).map(mirrorEntry)), field=new Float64Array(3*n), right=new Float64Array(3*n);
+  for(let i=0;i<n;i++){const t=1-smoothstep(TAPER[0],TAPER[1],rest[3*i+1]);for(let k=0;k<3;k++){field[3*i+k]=t*(pos[3*i+k]-rest[3*i+k]);right[3*i+k]=t*(mirrored[3*i+k]-rest[3*i+k]);}}
+  return {plantar,field,right,rest};
+}
+// The share of each vertex a small turn of `bone` carries, from central differences about
+// three axes (exact for skinned vertices; a fit for the grafted pelvic detail).
+function carried(bone) {
+  const rest=bodyPositions('standard'), n=rest.length/3, head=posedJoint('standard',bone), d=.25;
+  const num=new Float64Array(n), den=new Float64Array(n);
+  for(const axis of [[1,0,0],[0,1,0],[0,0,1]]){
+    const a=bodyPositions('standard',[{bone,axis,angle:d}]), b=bodyPositions('standard',[{bone,axis,angle:-d}]);
+    for(let i=0;i<n;i++){
+      const r=[0,1,2].map(k=>rest[3*i+k]-head[k]), w=[axis[1]*r[2]-axis[2]*r[1],axis[2]*r[0]-axis[0]*r[2],axis[0]*r[1]-axis[1]*r[0]].map(v=>v*d*DEG);
+      for(let k=0;k<3;k++){num[i]+=(a[3*i+k]-b[3*i+k])/2*w[k];den[i]+=w[k]*w[k];}
+    }
+  }
+  return Float64Array.from(num,(v,i)=>den[i]>1e-12?Math.min(1,Math.max(0,v/den[i])):0);
+}
+const fields=Object.fromEntries(bodyStyleIds.map(id=>[id,pullField(id)]));
+const legShare=carried('upperleg01.L'), footShare=carried('foot.L');
+// The forearm and hand turn at the elbow (the upper arm beside the chest stays put; the turn fades in
+// over the elbow so the skin there bends smoothly).
+const armShare=(()=>{
+  const w=carried('lowerarm01.L'), rest=fields.standard.rest, s=posedJoint('standard','lowerarm01.L');
+  return w.map((v,i)=>v*smoothstep(.02,.07,s[1]-rest[3*i+1]));
+})();
+const reaction=(()=>{
+  const n=P.length, mirror=mirrorMap(fields.standard.rest), q=v=>Math.round(v*1e5), share=v=>Math.round(v*1000);
+  const used=new Uint8Array(n);
+  for(let i=0;i<n;i++){
+    if(share(legShare[i])||share(footShare[i])||share(armShare[i]))used[i]=1;
+    for(const id of bodyStyleIds)for(let k=0;k<3;k++)if(q(fields[id].field[3*i+k]))used[i]=1;
+  }
+  for(let i=0;i<n;i++)if(used[i])used[mirror[i]]=1;
+  const idx=[];for(let i=0;i<n;i++)if(used[i])idx.push(i);
+  // the pull itself moves only part of the support (the arms only turn): list where, then its offsets.
+  // A style stores its offsets as the difference from the standard ones.
+  const at=[...idx.keys()].filter(k=>bodyStyleIds.some(id=>[0,1,2].some(c=>q(fields[id].field[3*idx[k]+c]))));
+  const offsets=id=>at.flatMap(k=>[0,1,2].map(c=>q(fields[id].field[3*idx[k]+c])));
+  const standard=offsets('standard'), pull=id=>id==='standard'?standard:offsets(id).map((d,j)=>d-standard[j]);
+  // The grafted pelvic detail has no exact mirror partners: its right pull is stored as posed.
+  const own=[...idx.keys()].filter(k=>idx[k]>=pelvis.start&&at.includes(k));
+  const rights=id=>own.flatMap(k=>[0,1,2].map(c=>q(fields[id].right[3*idx[k]+c])));
+  const right0=rights('standard'), right=id=>id==='standard'?right0:rights(id).map((d,j)=>d-right0[j]);
+  return {idx,mirror,pull,right,
+    asset:{pose:PULL,plantar:fields.standard.plantar,idx:idx.map((v,k)=>k?v-idx[k-1]:v),
+      leg:idx.map(i=>share(legShare[i])),foot:idx.map(i=>share(footShare[i])),arm:idx.map(i=>share(armShare[i])),
+      pullAt:at.map((k,j)=>j?k-at[j-1]:k),pull:standard,rightAt:own.map((k,j)=>j?k-own[j-1]:k),pullRight:right0}};
+})();
 for(const [id,profile]of Object.entries(profiles)) {
   if(id==='standard')continue;
   const posed=adult(profile), pos=pack(posed,morph(profile));
@@ -404,7 +518,8 @@ for(const [id,profile]of Object.entries(profiles)) {
     const shift=pos[i].map((v,a)=>+(meters(v)-meters(P[i][a])).toFixed(5));
     if(shift.some(v=>v!==0)){idx.push(i);d.push(...shift);}
   }
-  const meta=measurements(pos,posed), data={id,label:profile.label,vertexCount:P.length,idx,d,...meta};
+  const meta=measurements(pos,posed), data={id,label:profile.label,vertexCount:P.length,idx,d,...meta,
+    reaction:{plantar:fields[id].plantar,pull:reaction.pull(id),pullRight:reaction.right(id)}};
   styleFiles.push([path.join(stylesDir,id+'.json'),data]);
   bodyStyles[id]={label:profile.label,url:'./public/bodies/'+id+'.json',feetY:meta.feetY,bounds:meta.bounds};
 }
@@ -412,14 +527,14 @@ const out = {
   source: 'MakeHuman base and targets (CC0); Adult female genitalia remapped, MTKnife/MHteam (CC0 OBJ, AGPL3 binding). See CREDITS.md.',
   pelvis: { firstVertex:pelvis.start, skinSeeds:pelvis.seeds, posterior:pelvis.posterior },
   pos: P.flatMap(p => p.map(x => +(x * SCALE).toFixed(5))),
-  arm, leg, ...baseline, ribTargets, bodyStyles, garment: bra, garments, lowerGarments, faces, uvs: fuv.map(f => f.map(q => [+q[0].toFixed(5), +q[1].toFixed(5)])), targets,
+  arm, leg, ...baseline, ribTargets, bodyStyles, garment: bra, garments, lowerGarments, faces, uvs: fuv.map(f => f.map(q => [+q[0].toFixed(5), +q[1].toFixed(5)])), targets, reaction: reaction.asset,
 };
 const file = path.join(here, '..', 'public', 'body.json');
 { // every directed edge must be used once and have its opposite: closed, consistently wound
   const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
-export { rig, profiles, out as bodyAsset, styleFiles, pack };
+export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
   // Serve the old complete file until its replacement is ready. Publish the index last.
