@@ -721,7 +721,7 @@ try {
     for(let i=0;i<rows.length;i+=3)assert.ok(rows[i].closure<.02 && rows[i+1].closure>.35 && rows[i+1].closure<.65 && rows[i+2].closure>.98 &&
       rows[i].span>rows[i+1].span+1 && rows[i+1].span>rows[i+2].span+1,'The three rendered poses must genuinely close toward the tissue.');
   }
-  if(onlyShell)for(const garment of ['triangle','classic','bandeau','sport'])await trial(60,{garment});
+  if(onlyShell)for(const garment of ['triangle','classic','bandeau','sport','cotton-top'])await trial(60,{garment});
   if (onlySurface || pinchSurface) {
     const rows=[];
     for (const pinch of [false,true]) {

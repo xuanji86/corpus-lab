@@ -62,23 +62,23 @@ for(const style of Object.keys(standard.bodyStyles)){
   const H=withBand(style==='standard'?standard:applyBodyStyle(standard,style,read('bodies/'+style+'.json')),36);
   const body=buildBody(H,{...SHAPES.bell,size:CUPS.DD,areola:.45}),soft=new Soft(body.sim,.55);
   const y0=body.sup.p3[3*H.tip[1]+1]+.035,reference=upperProfile(H,body.sup.p3,y0);
-  for(const cup of ['D','DD']){
-    const bra=new Bra(H,body,H.garments.triangle,CUPS[cup]),shape=fitCupPressure(H,body,bra,soft);
+  for(const [garment,cup] of [['triangle','D'],['triangle','DD'],['cotton-top','D'],['cotton-top','DD']]){
+    const bra=new Bra(H,body,H.garments[garment],CUPS[cup]),shape=fitCupPressure(H,body,bra,soft);
     const fitted=upperProfile(H,shape.p3,y0),upper=Math.max(...fitted.map((v,i)=>v-reference[i]));
     const gaps=strapGaps(H,bra,shape.p3),p90=gaps[Math.floor(.9*gaps.length)];
     const vol=P=>soft.volume(1,P,soft.origin[1])-soft.volume(1,body.sim.base,soft.origin[1]);
-    assert.ok(upper<.010,style+' 36DD in '+cup+' creates a '+(1000*upper).toFixed(1)+' mm upper-cup shelf. Use actual available space when recovering tissue volume.');
-    assert.ok(gaps.length>100 && p90<.0065,style+' shoulder ribbon hovers '+(1000*p90).toFixed(1)+' mm above the skin at its 90th percentile.');
-    assert.ok(Math.abs(vol(shape.p1)/vol(body.sup.p1)-1)<.05,style+' modest cup pressure lost more than 5% of supported tissue volume.');
-    console.log(style,'bell 36DD / 36'+cup,'upper profile change',(1000*upper).toFixed(1),'mm, strap p90',(1000*p90).toFixed(1),'mm');
+    assert.ok(upper<.010,style+' 36DD in '+garment+' '+cup+' creates a '+(1000*upper).toFixed(1)+' mm upper-cup shelf. Use actual available space when recovering tissue volume.');
+    assert.ok(gaps.length>100 && p90<.0065,style+' '+garment+' shoulder strap hovers '+(1000*p90).toFixed(1)+' mm above the skin at its 90th percentile.');
+    assert.ok(Math.abs(vol(shape.p1)/vol(body.sup.p1)-1)<.05,style+' '+garment+': modest cup pressure lost more than 5% of supported tissue volume.');
+    console.log(style,'bell 36DD /',garment,'36'+cup,'upper profile change',(1000*upper).toFixed(1),'mm, strap p90',(1000*p90).toFixed(1),'mm');
   }
 }
 for(const preset of ['full','mature']){
   const original=applyBodyStyle(standard,preset,read('bodies/'+preset+'.json'));
   for(const band of bodyBands(original)){
     const H=withBand(original,band);
-    for(const cup of ['H','I']){
-      const body=bodyAt(H,cup),s=new Soft(body.sim,.55),bra=new Bra(H,body,H.garments.sport,CUPS.G);
+    for(const garment of ['sport','cotton-top'])for(const cup of ['H','I']){
+      const body=bodyAt(H,cup),s=new Soft(body.sim,.55),bra=new Bra(H,body,H.garments[garment],CUPS.G);
       const fittedFabric=bra.fitS.slice();
       const pressure=fitCupPressure(H,body,bra,s),A=clothStencil(bra);
       assert.deepEqual(bra.fitS,fittedFabric,'Tissue contact cannot resize or move the sewn pattern.');
@@ -101,9 +101,9 @@ for(const preset of ['full','mature']){
           if(!Number.isFinite(surface))continue;
           count++;deepest=Math.max(deepest,skin[o+2]-surface);
         }
-        assert.ok(count>35,preset+'/'+band+cup+' must place the apex behind a real fabric panel');
-        assert.ok(deepest<-.0005,preset+'/'+band+cup+' sport G side '+side+' crosses the fabric midplane by '+(1000*deepest).toFixed(2)+' mm; apply contact at the actual sewn surface.');
-        if(side===1)console.log(preset,band+cup,'under G fabric:',count,'apex samples; minimum clearance',(-1000*deepest).toFixed(2),'mm');
+        assert.ok(count>35,preset+'/'+band+cup+' '+garment+' must place the apex behind a real fabric panel');
+        assert.ok(deepest<-.0005,preset+'/'+band+cup+' '+garment+' G side '+side+' crosses the fabric midplane by '+(1000*deepest).toFixed(2)+' mm; apply contact at the actual sewn surface.');
+        if(side===1)console.log(preset,band+cup,'under',garment,'G fabric:',count,'apex samples; minimum clearance',(-1000*deepest).toFixed(2),'mm');
       }
     }
   }
@@ -130,13 +130,16 @@ const full=applyBodyStyle(standard,'full',read('bodies/full.json'));
     console.log('34H in '+band+'D retains '+ratios.map(r=>(100*r).toFixed(1)+'%').join(' / ')+' (right / left) of supported tissue volume');
   }
 }
-// A triangle in the body's own cup letter has no inframammary fold far below its
+// A triangle (or the cotton top) in the body's own cup letter has no inframammary fold far below its
 // hem to be seated on. Skin the shape targets slide down the chest wall is no fold.
 {
   const H=withBand(standard,36);
   for(const shape of Object.keys(SHAPES))for(const cup of ['B','C','D','DD','G']){
-    const body=buildBody(H,{...SHAPES[shape],size:CUPS[cup],areola:.45}),bra=new Bra(H,body,H.garments.triangle,CUPS[cup]);
-    assert.ok(bra.foldLoad<.5,shape+' 36'+cup+' in its own size lowers the wire toward a fold (load '+bra.foldLoad.toFixed(2)+'): find the fold on skin that stands out from the chest wall.');
+    const body=buildBody(H,{...SHAPES[shape],size:CUPS[cup],areola:.45});
+    for(const garment of ['triangle','cotton-top']){
+      const bra=new Bra(H,body,H.garments[garment],CUPS[cup]);
+      assert.ok(bra.foldLoad<.5,shape+' 36'+cup+' '+garment+' in its own size lowers the hem toward a fold (load '+bra.foldLoad.toFixed(2)+'): find the fold on skin that stands out from the chest wall.');
+    }
   }
 }
 // The recovery stops at the first sewn surface along a ray. Compare the gridded
@@ -164,16 +167,16 @@ const full=applyBodyStyle(standard,'full',read('bodies/full.json'));
 }
 const wearer=withBand(full,36),small=withBand(standard,32,{pattern:true}),body=bodyAt(wearer,'D'),soft=new Soft(body.sim,.55);
 const shapeBefore=body.nat.p1.slice(),map=new RadiusMap();soft.place(M);map.build(soft.local,wearer.n1);
-for(const garment of ['classic','sport']){
+for(const garment of ['classic','sport','cotton-top']){
   const bra=new Bra(wearer,body,wearer.garments[garment],CUPS.D,small);
   assert.equal(bra.patternBand,32);
   const smallBody=bodyAt(small,'D'),onDonor=new Bra(small,smallBody,small.garments[garment],CUPS.D);
   assert.deepEqual(bra.el,onDonor.el,'The same garment cannot change its yarn lengths when put on a different body.');
   bra.dress(M,soft);
-  if(garment==='sport'){
+  if(bra.pullOver){
     assert.ok(bra.bandRatio>1 && bra.bandRatio<1+bra.fabric.extension);
     assert.equal(bra.state,'on');assert.equal(bra.seamOpen,false);
-    assert.ok(bra.support.every(v=>v===1),'The sports fabric has enough measured extension for this torso.');
+    assert.ok(bra.support.every(v=>v===1),garment+': the knit has enough measured extension for this torso.');
   }else{
     assert.equal(bra.state,'loose');assert.ok(bra.seamOpen);
     assert.ok(bra.support.every(v=>v>0 && v<.95),'Open bands may only support the cup portion carried by its straps.');
@@ -184,9 +187,11 @@ for(const garment of ['classic','sport']){
     console.log('36D full torso in standard 32D clasp pattern: rear opening',Math.round(1000*gap()),'mm');
   }
 }
-const large=new Bra(wearer,body,wearer.garments.sport,CUPS.D,withBand(full,46,{pattern:true}));
-large.dress(M,soft);
-assert.equal(large.patternBand,46);
-assert.equal(large.bandFit,'loose');
-assert.ok(large.attached.includes(0) && large.attached.includes(1),'A 46 band on a 36 torso must drape from its straps.');
+for(const garment of ['sport','cotton-top']){
+  const large=new Bra(wearer,body,wearer.garments[garment],CUPS.D,withBand(full,46,{pattern:true}));
+  large.dress(M,soft);
+  assert.equal(large.patternBand,46);
+  assert.equal(large.bandFit,'loose');
+  assert.ok(large.attached.includes(0) && large.attached.includes(1),garment+': a 46 band on a 36 torso must drape from its straps.');
+}
 assert.deepEqual(body.nat.p1,shapeBefore,'Changing garment band must keep the naked torso intact.');
