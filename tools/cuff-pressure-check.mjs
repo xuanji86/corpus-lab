@@ -1,5 +1,8 @@
 // Called by check-interaction.mjs --legwear. Read the visible skin attribute rather
 // than the cuff's settings: a darker texture alone must not pass these checks.
+// These measure the compression the cuff presses into the thigh against the skin drawn at rest, so the
+// legs' own pull reaction is switched off for them (__lab.reflex.enabled = false; the drawn legs then
+// stay exactly at rest). tools/check-reaction.mjs covers the stockings on the reacting legs.
 import assert from 'node:assert/strict';
 import {setupLegwearProbe} from './legwear-check.mjs';
 
@@ -57,6 +60,7 @@ export async function cuffPressureTrial(evaluate,call) {
   const read=()=>evaluate('cuffProbe.read()');
   await evaluate("document.querySelector('[data-tab=lowerWear]').click();document.querySelector('[data-frame=lower]').click();document.querySelector('#toolPinch').click();surfaceFrame()");
   const measured={};
+  await evaluate('__lab.reflex.enabled=false');
   for(const style of ['standard','mature','full']){
     await choose('hoseChoices','none');await choose('bodyStyles',style);
     await evaluate('(async()=>{const limit=performance.now()+12000;while(__lab.humanData.styleId!=='+JSON.stringify(style)+'){if(performance.now()>limit)throw Error("Body style did not load");await new Promise(r=>setTimeout(r,15));surfaceFrame();}surfaceFrame();})()');
@@ -89,6 +93,7 @@ export async function cuffPressureTrial(evaluate,call) {
     await choose('hoseChoices','none');
     assert.ok((await read()).every(v=>v.recovery<.012),style+': removing the stockings must restore the original visible thigh vertices.');
   }
+  await evaluate('__lab.reflex.enabled=true');
   const depth=id=>measured[id][0].inward;
   assert.ok(depth('full')>depth('standard')+1 && depth('mature')>depth('standard') && depth('full')>depth('mature'),
     'Fixed elastic cuffs must indent larger legs more than slimmer ones: '+JSON.stringify(Object.fromEntries(Object.keys(measured).map(id=>[id,depth(id)]))));

@@ -92,16 +92,44 @@ class LegSections {
       }
     }
   }
+  // The legs can be drawn displaced by a pull reaction (figure.js: level-0 offsets D0 of H's vertices).
+  // Each cross-section then moves by the mean offset of the skin around it; null puts them back.
+  // lazy: sections translate only (a ~20° knee bend shears them); rebuild the rings from the drawn
+  // level-1 skin if loose cloth must wrap much stronger bends.
+  follow(D0,H) {
+    if(!D0){this.shift=null;return;}
+    if(!this.members){
+      const lists=Array.from({length:2*this.rows},()=>[]),P=H.base0;
+      for(let i=0;i<H.n0;i++){
+        if(Math.abs(H.leg0[i])<.5)continue;
+        const row=Math.round((P[3*i+1]-this.floor)/this.step-.5);
+        if(row>=0 && row<this.rows)lists[(P[3*i]<0?0:this.rows)+row].push(i);
+      }
+      this.members=lists.map(l=>Uint32Array.from(l));
+    }
+    const shift=this.shift??=new Float32Array(6*this.rows);
+    this.members.forEach((list,row)=>{
+      let x=0,y=0,z=0;for(const i of list){x+=D0[3*i];y+=D0[3*i+1];z+=D0[3*i+2];}
+      const n=list.length||1;shift[3*row]=x/n;shift[3*row+1]=y/n;shift[3*row+2]=z/n;
+    });
+  }
   collide(P,Q,o,x,y,z,e,pad) {
-    const {rows,angles,centers,radius}=this, v=Math.min(rows-1,Math.max(0,(y-this.floor)/this.step-.5));
-    const side=x<0?0:rows, first=side+Math.floor(v), next=Math.min(side+rows-1,first+1), mix=v%1;
+    const {rows,angles,centers,radius,shift}=this, side=x<0?0:rows;
+    let sx=0,sy=0,sz=0;
+    if(shift){ // query the rest-frame section this point lies at
+      const at=3*(side+Math.min(rows-1,Math.max(0,Math.round((y-this.floor)/this.step-.5))));
+      sx=shift[at];sy=shift[at+1];sz=shift[at+2];x-=sx;y-=sy;z-=sz;
+    }
+    const v=Math.min(rows-1,Math.max(0,(y-this.floor)/this.step-.5));
+    const first=side+Math.floor(v), next=Math.min(side+rows-1,first+1), mix=v%1;
     const cx=centers[2*first]*(1-mix)+centers[2*next]*mix,cz=centers[2*first+1]*(1-mix)+centers[2*next+1]*mix;
     const dx=x-cx,dz=z-cz,r=Math.hypot(dx,dz);
     const u=(Math.atan2(dx,dz)/(2*Math.PI)+1)*angles, k=Math.floor(u)%angles,k1=(k+1)%angles,t=u%1;
     const ra=radius[first*angles+k]*(1-t)+radius[first*angles+k1]*t, rb=radius[next*angles+k]*(1-t)+radius[next*angles+k1]*t;
     const surface=ra*(1-mix)+rb*mix;
     if (surface<=0 || r>=surface+pad) return;
-    const scale=(surface+pad)/Math.max(1e-8,r),lx=cx+(r?dx*scale:surface+pad),lz=cz+dz*scale;
+    const scale=(surface+pad)/Math.max(1e-8,r),lx=cx+(r?dx*scale:surface+pad)+sx,lz=cz+dz*scale+sz;
+    y+=sy;
     P[o]=e[0]*lx+e[4]*y+e[8]*lz+e[12];P[o+1]=e[1]*lx+e[5]*y+e[9]*lz+e[13];P[o+2]=e[2]*lx+e[6]*y+e[10]*lz+e[14];
     friction(P,Q,o,.35);
   }
@@ -112,6 +140,9 @@ export function getLegCollider(H) {
   if (!lowerColliders.has(H)) lowerColliders.set(H,new LegSections(H,H.pelvisY+.026));
   return lowerColliders.get(H);
 }
+// The drawn legs of H moved (level-0 offsets) or returned to rest (null). A collider not built yet starts
+// at rest and follows from the next call.
+export function followLegs(H,D0) { lowerColliders.get(H)?.follow(D0,H); }
 
 // Radius and height of the shared turned-plinth surface, from base to top.
 export const PLINTH_PROFILE = [[.001,-.5],[.163,-.5],[.168,-.495],[.168,-.482],[.16,-.477],[.147,FLOOR_Y-.014],[.15,FLOOR_Y-.01],[.15,FLOOR_Y-.003],[.146,FLOOR_Y],[.001,FLOOR_Y]];
