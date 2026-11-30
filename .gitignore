@@ -2,3 +2,5 @@
 # serve.mjs 的 /__shot 每次覆盖写入的无头截图
 .shots/
 node_modules/
+# 子代理的独立工作区
+.claude/worktrees/
