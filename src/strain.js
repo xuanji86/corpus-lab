@@ -28,3 +28,14 @@ export function applyStrainShader(shader, uniform) {
       }
       #include <opaque_fragment>`);
 }
+
+// String/RegExp replacements into a three shader that must all apply: a renamed
+// three chunk fails loudly instead of silently rendering the plain material.
+export function patchShader(source, edits, owner) {
+  for (const [from, to] of edits) {
+    const next = source.replace(from, to);
+    if (next === source) throw Error(owner + ' shader: three chunk changed, cannot find ' + from);
+    source = next;
+  }
+  return source;
+}
