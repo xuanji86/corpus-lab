@@ -78,6 +78,8 @@ tools/                   构建脚本、检查、原始素材
 node tools/build-body.mjs
 ```
 
+衣物贴图的原图在 `tools/makehuman/clothes/` 各款目录里,页面用的是 `public/garments/` 下的 WebP。改了原图后删掉对应的 `.webp` 再跑上面的命令(需要 `cwebp`)。
+
 棉质套装的贴图从官方素材包重新生成(需要带 WebP 的 Pillow):`python3 tools/build-cotton-textures.py <解压目录>/clothes`。
 
 ## 许可

@@ -41,7 +41,7 @@ function knitTile() {
 }
 function textures(garment) {
   if (garmentMaps.has(garment)) return garmentMaps.get(garment);
-  const files = garment.maps ?? { diffuse:'./public/garments/bikinibra2.png', normal:'./public/garments/bikinibra2_normals.png' };
+  const files = garment.maps;
   if (!files.normal && !flatNormal) {
     flatNormal = new THREE.DataTexture(new Uint8Array([128,128,255,255]),1,1);
     flatNormal.needsUpdate = true;

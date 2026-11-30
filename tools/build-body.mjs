@@ -3,6 +3,7 @@
 // Adult female ("young" = 25 in MakeHuman's age scale), neck to feet, neck opening capped,
 // arms and hands kept and lowered to the sides. Breast modifiers are kept as sparse morph targets.
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
+import { execFileSync } from 'node:child_process';
 import { graftPelvis } from './build-pelvis.mjs';
 import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
@@ -369,11 +370,16 @@ function garment(id, dir, label, profile, closure, author = 'punkduck', shell = 
   orientCloth(gf,guv,verts.length);
   const material=fs.readFileSync(path.join(D,field(lines,'material')[0]),'utf8').split(/\r?\n/).map(l=>l.trim());
   const maps={};
-  // A texture may ship converted to WebP under the material's own name, and a bump map as the
-  // tangent-space normal map derived from it (tools/build-cotton-textures.py).
+  // A texture is served as WebP under the material's own name. One kept beside the garment's source
+  // files is converted here when its WebP is missing (delete the WebP to convert again; needs cwebp):
+  // lossy colour with sharp chroma (a normal map's x and y), lossless alpha, colour kept under
+  // transparent texels. A bump map ships as the tangent-space normal map derived from it
+  // (tools/build-cotton-textures.py).
   for (const [channel,key] of [['diffuse','diffuseTexture'],['normal','normalmapTexture'],['normal','bumpTexture'],['roughness','roughnessmapTexture']]) {
     const filename=field(material,key)[0]; if (!filename) continue;
     if (maps[channel]) throw Error(dir+': two '+channel+' textures');
+    const source=path.join(D,filename), served=path.join(here,'..','public/garments',id==='triangle'?'':id,filename.replace(/\.\w+$/,'.webp'));
+    if (fs.existsSync(source) && !fs.existsSync(served)) execFileSync('cwebp',['-quiet','-q','90','-alpha_q','100','-exact','-sharp_yuv','-m','6',source,'-o',served]);
     const local=[filename,filename.replace(/\.\w+$/,'.webp')].map(f=>path.posix.join('public/garments',id==='triangle'?'':id,f))
       .find(f=>fs.existsSync(path.join(here,'..',f)));
     if (!local) throw Error(dir+': missing '+channel+' texture '+filename);
