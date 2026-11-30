@@ -68,10 +68,10 @@ const fill = new THREE.DirectionalLight('#e7ece8', .65); fill.position.set(.85, 
 
 // The legged mesh stands directly on the shadow-catching floor.
 export const floor = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.ShadowMaterial({ opacity:.18 }));
-softboxShadow(key, floor.material);
+softboxShadow(key, floor.material, { gap: .0008 });
 export const shadowCatcher = floor.material;
 export const inspectionFloor = new THREE.MeshStandardMaterial({ color:'#536766', roughness:.91, envMapIntensity:.22 });
-softboxShadow(key, inspectionFloor);
+softboxShadow(key, inspectionFloor, { gap: .0008 });
 floor.rotation.x = -Math.PI / 2; floor.position.y = -.501; floor.receiveShadow = true; scene.add(floor);
 
 // The figure's own transform (moved by figure.js) and the glove (posed by input.js).

@@ -6,6 +6,7 @@ import {applyStrainShader,measureStrain} from './strain.js';
 import {getLegCollider} from './bra.js';
 import {splitBriefSeams,refinedSeams} from './legwear-tear.js';
 import {HosieryPressure} from './hosiery-pressure.js';
+import {makeHosieryMaterial} from './hosiery-material.js';
 
 const loader=new THREE.TextureLoader(), maps=new Map();
 function texture(path,color=false) {
@@ -219,27 +220,21 @@ export class Legwear {
       this.wholeIndex=g.index.array.slice();
       g.setAttribute('aRun',new THREE.BufferAttribute(new Float32Array(src.length),1).setUsage(THREE.DynamicDrawUsage));
     }
-    const blended=this.hose || asset.alphaMode==='sheer';
-    const m=new THREE.MeshPhysicalMaterial({ map:texture(asset.maps.diffuse,true),normalMap:asset.maps.normal?texture(asset.maps.normal):null,
-      normalScale:new THREE.Vector2(.68,.68), color:this.hose?'#22252a':'#ffffff',roughness:this.hose?.53:.79,sheen:this.hose?.42:.20,
-      sheenColor:this.hose?'#6e7584':'#d2d0ce',sheenRoughness:.65,side:THREE.FrontSide,transparent:blended,depthWrite:!blended,alphaTest:blended?.015:this.lace?.34:.11,alphaToCoverage:this.lace });
-    const hose=this.hose;
-    m.onBeforeCompile=shader=>{
-      applyStrainShader(shader,this.strainUniform);
-      shader.uniforms.uDensity=this.density;
-      shader.fragmentShader=shader.fragmentShader.replace('#include <common>','#include <common>\nuniform float uDensity;')
-        .replace('#include <map_fragment>',`#include <map_fragment>
+    const blended=this.hose || asset.alphaMode==='sheer',maps={map:texture(asset.maps.diffuse,true),normalMap:asset.maps.normal?texture(asset.maps.normal):null};
+    const m=this.hose?makeHosieryMaterial(this,g,maps):new THREE.MeshPhysicalMaterial({ ...maps,
+      normalScale:new THREE.Vector2(.68,.68), color:'#ffffff',roughness:.79,sheen:.20,
+      sheenColor:'#d2d0ce',sheenRoughness:.65,side:THREE.FrontSide,transparent:blended,depthWrite:!blended,alphaTest:blended?.015:this.lace?.34:.11,alphaToCoverage:this.lace });
+    if(!this.hose){
+      m.onBeforeCompile=shader=>{
+        applyStrainShader(shader,this.strainUniform);
+        shader.fragmentShader=shader.fragmentShader.replace('#include <map_fragment>',`#include <map_fragment>
           vec2 yarn=vMapUv*vec2(340.0,570.0);
           vec2 aa=1.0-smoothstep(vec2(.16),vec2(.57),fwidth(yarn));
           vec2 thread=cos(6.2831853*yarn)*aa;
-          diffuseColor.rgb*=1.0+.055*thread.x+.035*thread.y;
-          ${hose?`diffuseColor.a=1.0-pow(max(0.0,1.0-diffuseColor.a),uDensity);
-            diffuseColor.a*=1.0-.28*clamp(vStrain,0.0,1.0);
-            if(uShowStrain>.5)diffuseColor.a=.96;`:''}`);
-    };
-    const surfaceShader=m.onBeforeCompile;
-    if(hose)m.onBeforeCompile=shader=>{surfaceShader(shader);this.runs.shader(shader);};
-    m.customProgramCacheKey=()=>hose?'hosiery-weave':'briefs-weave';
+          diffuseColor.rgb*=1.0+.055*thread.x+.035*thread.y;`);
+      };
+      m.customProgramCacheKey=()=>'briefs-weave';
+    }
     this.mesh=new THREE.Mesh(g,m);this.mesh.name=this.pantyhose?'Pantyhose':this.hose?'Hosiery':asset.label;
     if(this.pantyhose)this.mesh.renderOrder=1;
     this.mesh.castShadow=!this.hose;this.mesh.receiveShadow=true;this.mesh.frustumCulled=false;

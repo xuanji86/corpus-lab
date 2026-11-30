@@ -1,5 +1,7 @@
 import * as THREE from 'three';
-import { applyStrainShader } from './strain.js';
+import { applyStrainShader, patchShader } from './strain.js';
+
+const patch = (source, edits) => patchShader(source, edits, 'skin');
 
 // Tileable height field -> tangent-space normal map. Pores, fine cross-hatched
 // skin lines and soft undulation; the areola samples it at a smaller scale.
@@ -53,45 +55,90 @@ export function makeSkinNormal(S = 512) {
   return t;
 }
 
+// Tileable pigment field for the skin shader (channels mean ≈ .5):
+// R haemoglobin blotches (centimetres), G melanin mottling, A surface oil.
+export function makeSkinTone(S = 256) {
+  const octaves = (a, b, ca, cb, seed) => { const x = periodicNoise(S, ca, seed), y = periodicNoise(S, cb, seed + 1); return x.map((v, i) => a * v + b * y[i]); };
+  const r = octaves(.65, .35, 6, 13, 31), g = octaves(.6, .4, 16, 37, 47), a = octaves(.7, .3, 9, 23, 61);
+  const data = new Uint8Array(S * S * 4);
+  for (let i = 0; i < S * S; i++) { data[4 * i] = 255 * r[i]; data[4 * i + 1] = 255 * g[i]; data[4 * i + 3] = 255 * a[i]; }
+  const t = new THREE.DataTexture(data, S, S, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+  t.needsUpdate = true;
+  return t;
+}
+
 // Physical skin over a photographed diffuse map (MakeHuman, CC0), tinted to the chosen tone.
+//
+// The atlas is ~1 texel/mm, so close views add procedural detail on top of it:
+// a finer octave of the relief normal, pigment variation and micro-cavities that
+// darken the albedo slightly and occlude specular. Lighting:
+// - diffuse: red light scatters under the skin past the micro relief and around
+//   the terminator; blue stays near the surface (per-channel normal blend and wrap);
+// - the key light's penumbra keeps red longest (light scattered in from the lit side);
+// - specular: a broad lobe plus a tight oily one, roughness varying with the oil field.
 export function makeSkinMaterial() {
   const m = new THREE.MeshPhysicalMaterial({
-    roughness: .51, ior: 1.4, specularIntensity: .9, normalMap: makeSkinNormal(), normalScale: new THREE.Vector2(.4, .4),
+    roughness: .55, ior: 1.4, specularIntensity: .9, normalMap: makeSkinNormal(), normalScale: new THREE.Vector2(.45, .45),
   });
-  const U = m.userData.uniforms = { uTint: { value: new THREE.Color(1, 1, 1) }, uAreola: { value: new THREE.Color('#b9776e') }, uAreolaDepth: { value: 1 } };
+  const U = m.userData.uniforms = { uTint: { value: new THREE.Color(1, 1, 1) }, uAreola: { value: new THREE.Color('#b9776e') }, uAreolaDepth: { value: 1 }, uSkinTone: { value: makeSkinTone() } };
   m.userData.uShowStrain = { value: 0 };
   m.onBeforeCompile = s => {
     Object.assign(s.uniforms, U);
     s.vertexShader = s.vertexShader
       .replace('#include <common>', '#include <common>\nattribute vec2 aMask; attribute float aFlush;\nvarying vec2 vMask; varying float vFlush;')
       .replace('#include <uv_vertex>', '#include <uv_vertex>\nvMask = aMask; vFlush = aFlush;');
-    const lights = THREE.ShaderChunk.lights_physical_pars_fragment.replace(
-      'reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );',
-      `// Broadband diffuse reflection plus wavelength-dependent spread at the terminator.
-  vec3 wrap = vec3(0.46, 0.20, 0.10);
-  vec3 divisor = 1.0 + wrap;
-  vec3 spread = max(vec3(dot(geometryNormal, directLight.direction)) + wrap, 0.0) / (divisor * divisor);
-  reflectedLight.directDiffuse += mix(vec3(dotNL), spread, 0.50) * directLight.color * BRDF_Lambert(material.diffuseColor);`);
-    const nmap = THREE.ShaderChunk.normal_fragment_maps.replace(
+    const lights = patch(THREE.ShaderChunk.lights_physical_pars_fragment, [
+      ['reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );',
+        `vec3 nl = mix( vec3( dot( skinSmoothNormal, directLight.direction ) ), vec3( dot( geometryNormal, directLight.direction ) ), vec3( 0.40, 0.70, 0.85 ) );
+  vec3 wrap = vec3( 0.50, 0.20, 0.09 );
+  vec3 spread = pow( max( nl + wrap, 0.0 ) / ( 1.0 + wrap ), vec3( 1.5 ) );
+  reflectedLight.directDiffuse += mix( vec3( dotNL ), spread, 0.6 ) * directLight.color * BRDF_Lambert( material.diffuseColor );`],
+      ['reflectedLight.directSpecular += irradiance * BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material );',
+        `PhysicalMaterial oily = material;
+  oily.roughness = max( material.roughness * 0.6, 0.14 );
+  reflectedLight.directSpecular += irradiance * mix( BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, material ),
+    BRDF_GGX( directLight.direction, geometryViewDir, geometryNormal, oily ), 0.1 );`],
+    ]);
+    const shadowed = patch(THREE.ShaderChunk.lights_fragment_begin, [[
+      /directLight\.color \*= \( directLight\.visible && receiveShadow \) \? (getShadow\( directionalShadowMap\[ i \][^;]*\)) : 1\.0;/,
+      'directLight.color *= ( directLight.visible && receiveShadow ) ? skinPenumbra( $1 ) : vec3( 1.0 );']]);
+    const nmap = patch(THREE.ShaderChunk.normal_fragment_maps, [[
       'vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;',
-      `vec3 mapN = skinDetail.rgb * 2.0 - 1.0;
-  mapN.xy += (skinRelief.rg * 2.0 - 1.0) * (0.18 + 0.50 * vMask.x);`);
-    s.fragmentShader = s.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform vec3 uTint; uniform vec3 uAreola; uniform float uAreolaDepth;\nvarying vec2 vMask; varying float vFlush;')
-      .replace('#include <map_fragment>', `#include <map_fragment>
+      `skinSmoothNormal = normal;
+  vec3 mapN = skinDetail.rgb * 2.0 - 1.0;
+  mapN.xy += ( skinMicro.rg * 2.0 - 1.0 ) * 0.45;
+  mapN.xy += ( skinRelief.rg * 2.0 - 1.0 ) * ( 0.18 + 0.50 * vMask.x );`]]);
+    s.fragmentShader = patch(s.fragmentShader, [
+      ['#include <common>', `#include <common>
+uniform vec3 uTint; uniform vec3 uAreola; uniform float uAreolaDepth; uniform sampler2D uSkinTone;
+varying vec2 vMask; varying float vFlush;
+vec3 skinSmoothNormal;
+float skinCavity;
+vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); }`],
+      ['#include <map_fragment>', `#include <map_fragment>
 	diffuseColor.rgb *= uTint;
-	vec4 skinDetail = texture2D(normalMap, vNormalMapUv);
-	vec4 skinRelief = texture2D(normalMap, vNormalMapUv * 0.293 + 0.31);
+	vec4 skinDetail = texture2D( normalMap, vNormalMapUv );
+	vec4 skinRelief = texture2D( normalMap, vNormalMapUv * 0.293 + 0.31 );
+	vec4 skinMicro = texture2D( normalMap, vNormalMapUv * 2.71 + vec2( 0.13, 0.57 ) );
+	vec4 tone = texture2D( uSkinTone, vNormalMapUv * 0.109 );
 	float grain = skinDetail.a;
+	skinCavity = smoothstep( 0.12, 0.5, mix( grain, skinMicro.a, 0.35 ) );
+	diffuseColor.rgb *= 1.0 + ( tone.r - 0.5 ) * vec3( 0.12, -0.04, -0.05 ) + ( tone.g - 0.5 ) * vec3( -0.06, -0.08, -0.11 );
+	diffuseColor.rgb *= mix( vec3( 0.93, 0.9, 0.9 ), vec3( 1.0 ), skinCavity );
 	vec3 areola = uAreola * uAreolaDepth; // deepens with the skin tone
 	diffuseColor.rgb = mix( diffuseColor.rgb, areola * (0.85 + 0.30 * grain), vMask.x * 0.82 );
 	diffuseColor.rgb = mix( diffuseColor.rgb, areola * vec3( 0.86, 0.74, 0.74 ), vMask.y * 0.55 );
-	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.24, 0.60, 0.58 ), vFlush * 0.9 );`)
-      .replace('#include <lights_physical_pars_fragment>', lights)
-      .replace('#include <normal_fragment_maps>', nmap)
-      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-  roughnessFactor = mix(roughnessFactor, 0.60, vMask.x) - 0.05 * vMask.y
-    + 0.32 * (0.5 - grain) + 0.20 * (0.5 - skinRelief.a);`);
+	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.24, 0.60, 0.58 ), vFlush * 0.9 );`],
+      ['#include <lights_physical_pars_fragment>', lights],
+      ['#include <lights_fragment_begin>', shadowed],
+      ['#include <normal_fragment_maps>', nmap],
+      ['#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+  roughnessFactor = mix( roughnessFactor, 0.60, vMask.x ) - 0.05 * vMask.y
+    + 0.32 * ( 0.5 - grain ) + 0.20 * ( 0.5 - skinRelief.a ) + 0.16 * ( 0.5 - tone.a );`],
+      ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
+  material.specularColor *= mix( 0.35, 1.0, skinCavity );`],
+    ]);
     applyStrainShader(s, m.userData.uShowStrain);
   };
   return m;
