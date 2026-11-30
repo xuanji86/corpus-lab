@@ -87,7 +87,7 @@ try {
 
   if(!argv.includes('--hand')) {
     await evaluate('document.querySelector("[data-frame=lower]").click(); __lab.tick(3,1/120)');
-    for(const id of ['sheer-stockings','sport-briefs','french-briefs','french-thong','string-2','string-4','pantyhose-01']) {
+    for(const id of ['sheer-stockings','sport-briefs','french-briefs','french-thong','cotton-briefs','string-2','string-4','pantyhose-01']) {
       const touch=id==='sheer-stockings'||id==='pantyhose-01';
       await redress(id);
       await call('Emulation.setTouchEmulationEnabled',{enabled:touch,maxTouchPoints:2});
@@ -247,8 +247,13 @@ function setupDamageProbe(){
         c.divideScalar(2*seam.pairs.length);g.mesh.localToWorld(c);
         // View the tear across the outside of the hip: the upper arm obscures
         // much of the actual side seam from the fixed frontal interaction view.
-        camera.position.copy(c).add(V().set(record.side*.38*Math.sin(1.84),.04,.38*Math.cos(1.84)));
-        camera.lookAt(c);camera.updateMatrixWorld();
+        // A low-cut brief's seam sits lower, behind the hanging hand: turn further
+        // behind until the seam's centre is the garment itself.
+        for(const yaw of [1.84,2.1,2.35,2.6]){
+          camera.position.copy(c).add(V().set(record.side*.38*Math.sin(yaw),.04,.38*Math.cos(yaw)));
+          camera.lookAt(c);camera.updateMatrixWorld();
+          const seen=mask(g,camera);if(seen.out[4*((seen.h>>1)*seen.w+(seen.w>>1))]===255)break;
+        }
       }
       record.camera=camera;record.mask=mask(g,camera);
     },

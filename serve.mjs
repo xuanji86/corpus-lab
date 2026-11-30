@@ -1,7 +1,7 @@
 // Minimal static server for local preview: node serve.mjs [port]
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 const root = path.dirname(url.fileURLToPath(import.meta.url)), port = +process.env.PORT || +process.argv[2] || 5178;
-const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.mp4': 'video/mp4', '.md': 'text/plain; charset=utf-8' };
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.mp4': 'video/mp4', '.md': 'text/plain; charset=utf-8' };
 http.createServer((req, res) => {
   // dev only: the page can post a canvas capture for headless visual checks (window.__lab.shot)
   if (req.method === 'POST' && req.url === '/__shot') {

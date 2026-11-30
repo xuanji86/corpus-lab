@@ -10,6 +10,9 @@ import { applyStrainShader, measureStrain } from './strain.js';
 // tie it behind the body are kept last in the index so they can vanish when it comes undone.
 const loader = new THREE.TextureLoader();
 const garmentMaps = new WeakMap();
+// Garment profiles whose surface is not the default satin-like knit (both outer fabrics apply these):
+// cotton jersey is matte, with almost no specular highlight and only a faint sheen.
+export const FINISH = { cotton: { roughness:.95, specularIntensity:.3, sheen:.14, sheenRoughness:.9 } };
 let knit, neutralStitches, flatNormal;
 // One interlocking knit repeat. RGB slopes and yarn height share a filtered fetch.
 function knitTile() {
@@ -184,7 +187,7 @@ class SewnShell {
     attr.needsUpdate=true;
   }
   tint(dye,profile) {
-    const backing = {soft:'#dbd2be', band:'#95a9be', sport:'#dbdfdf', molded:'#e4dfd7', lace:'#e4e4e4', sheer:'#161417'}[profile] || '#dbd2be';
+    const backing = {soft:'#dbd2be', band:'#95a9be', sport:'#dbdfdf', molded:'#e4dfd7', lace:'#e4e4e4', sheer:'#161417', cotton:'#b9c9e6'}[profile] || '#dbd2be';
     const c = new THREE.Color(dye==='print' ? backing : dye);
     if (this.lining.material.map) this.lining.material.color.set(dye === 'print' ? '#ffffff' : dye);
     else this.lining.material.color.copy(c).lerp(new THREE.Color(backing), .16);
@@ -286,7 +289,7 @@ export class BraView {
     g.setIndex(index);
     this.geometry = g;
     const { normal, knit, stitches, roughness } = textures(bra.G);
-    this.material = new THREE.MeshPhysicalMaterial({ roughness:roughness ? .92 : .68, roughnessMap:roughness, sheen:.48, sheenRoughness:.68, side:THREE.FrontSide, normalMap:normal, normalScale:new THREE.Vector2(.84, .84), polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2 });
+    this.material = new THREE.MeshPhysicalMaterial({ roughness:roughness ? .92 : .68, roughnessMap:roughness, sheen:.48, sheenRoughness:.68, side:THREE.FrontSide, normalMap:normal, normalScale:new THREE.Vector2(.84, .84), polygonOffset:true, polygonOffsetFactor:-2, polygonOffsetUnits:-2, ...FINISH[bra.G.profile] });
     this.material.userData.uShowStrain = { value: 0 };
     this.material.onBeforeCompile = s => {
       s.uniforms.uKnit = { value: knit }; s.uniforms.uStitches = { value: stitches };

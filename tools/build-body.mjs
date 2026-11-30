@@ -7,6 +7,7 @@ import { graftPelvis } from './build-pelvis.mjs';
 import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
 import { catmullClark, applyRows } from '../src/subdiv.js';
+import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
 const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
 const SCALE = .1; // decimetres -> metres
 
@@ -229,7 +230,67 @@ function splitSewnPanels(faces, verts, bind) {
   }
   return stitches;
 }
-function garment(id, dir, label, profile, closure, author = 'punkduck') {
+// Some MakeClothes garments (wolgade's) bind to hm08's helper-tights shell instead of the skin. The
+// shell has no faces here, so a fit could not walk from it: such a vertex is bound again to three skin
+// vertices, in one of two ways (garment(): shell).
+//   'bridge' (upper wear, whose cup fit expects a bridge): the shell spans the cleavage and moves
+//   forward with the breasts, the sternum under it does not, so the nearest skin triangle misses it
+//   by up to 67 mm (p95 48 mm) at the largest cup. Of the 30 nearest skin vertices the three are taken
+//   whose weighted motion best reproduces the shell's under the app's shape changes (every breast, rib
+//   and leg target, and the full and mature styles), with the rest place in the same fit at REST_WEIGHT
+//   so the offset stays short (p95 23 mm off at the largest cup, offsets under 12 mm). Weights sum to
+//   one, none below -0.3.
+//   'skin' (lower wear, which Legwear keeps on the skin): the nearest skin point, no offset. The shell
+//   stands up to 3 cm off the cleft of the buttocks, where a brief's back lies in it.
+// The build log prints the misses and offsets.
+// lazy: 30 candidates and one fixed rest weight (a 4060-triple search per vertex, ~15 s per garment);
+// widen the search or weight the rest place per region if a new garment's log shows larger misses.
+const nBody=F.reduce((m,f)=>Math.max(m,...f),0)+1, REST_WEIGHT=3;
+let shapeChanges=null, skinVertices=null, skinTriangles=null;
+const rebound=[], reboundLog=[]; // per re-bound vertex: its largest miss over the shape changes, and its offset (decimetres)
+function onSkin(x) {
+  skinTriangles??=F.filter(f=>f.every(v=>remap.has(v))).flatMap(f=>f.length===4?[[f[0],f[1],f[2]],[f[0],f[2],f[3]]]:[f])
+    .map(f=>({f,t:new Triangle(...f.map(v=>new Vector3(...V0[v])))}));
+  const p=new Vector3(...x), q=new Vector3(), w=new Vector3();
+  let best=Infinity, hit=null;
+  for (const {f,t} of skinTriangles) {
+    const d=t.closestPointToPoint(p,q).distanceToSquared(p);
+    if (d<best) { best=d; t.getBarycoord(q,w); hit=[...f,w.x,w.y,w.z]; }
+  }
+  rebound.push([0,Math.sqrt(best)]);
+  return hit;
+}
+function onBody(r,x) {
+  shapeChanges??=[...fs.readdirSync(path.join(MH,'targets')).map(f=>f.replace(/\.target$/,''))
+    .filter(n=>!/^(asian|caucasian|african|universal)-/.test(n)).map(n=>{const D=new Map(readTarget(n).map(([i,...d])=>[i,d]));return v=>D.get(v)??[0,0,0];}),
+    ...['full','mature'].map(id=>{const M=morph(profiles[id]);return v=>M[v].map((c,k)=>c-V0[v][k]);})];
+  skinVertices??=[...remap.keys()].filter(v=>v<nBody);
+  const rows=3*shapeChanges.length+3;
+  // a vertex's motion under each change, then its rest place (weighted): one flat row per axis
+  const motion=v=>Float64Array.from([...shapeChanges.flatMap(d=>d(v)),...V0[v].map(c=>REST_WEIGHT*c)]);
+  const shell=[0,1,2].map(k=>motion(r[k])), goal=shell[0].map((_,q)=>r[3]*shell[0][q]+r[4]*shell[1][q]+r[5]*shell[2][q]);
+  for (let a=0;a<3;a++) goal[rows-3+a]=REST_WEIGHT*x[a];
+  const near=skinVertices.map(v=>[v,(V0[v][0]-x[0])**2+(V0[v][1]-x[1])**2+(V0[v][2]-x[2])**2])
+    .sort((a,b)=>a[1]-b[1]).slice(0,30).map(([v])=>[v,motion(v)]);
+  let best=Infinity, hit=null;
+  for (let i=0;i<near.length;i++) for (let j=i+1;j<near.length;j++) for (let k=j+1;k<near.length;k++) {
+    // goal - A ≈ u (B - A) + t (C - A) over every row: 2x2 normal equations
+    const A=near[i][1],B=near[j][1],C=near[k][1];
+    let bb=0,bc=0,cc=0,gb=0,gc=0;
+    for (let q=0;q<rows;q++) { const b=B[q]-A[q],c=C[q]-A[q],g=goal[q]-A[q]; bb+=b*b;bc+=b*c;cc+=c*c;gb+=g*b;gc+=g*c; }
+    const det=bb*cc-bc*bc; if (det<1e-12) continue;
+    const u=(gb*cc-gc*bc)/det, t=(gc*bb-gb*bc)/det;
+    if (u< -.3 || t< -.3 || 1-u-t< -.3) continue;
+    let err=0;
+    for (let q=0;q<rows;q++) err+=(A[q]+u*(B[q]-A[q])+t*(C[q]-A[q])-goal[q])**2;
+    if (err<best) { best=err; hit=[near[i][0],near[j][0],near[k][0],1-u-t,u,t]; }
+  }
+  if (!hit) throw Error('No skin binding for a helper-bound garment vertex at '+x.map(v=>v.toFixed(2)));
+  const fit=[0,1,2].map(k=>motion(hit[k])), miss=s=>Math.hypot(...[0,1,2].map(a=>goal[3*s+a]-hit[3]*fit[0][3*s+a]-hit[4]*fit[1][3*s+a]-hit[5]*fit[2][3*s+a]));
+  rebound.push([Math.max(...shapeChanges.map((_,s)=>miss(s))),miss(shapeChanges.length)/REST_WEIGHT]);
+  return hit;
+}
+function garment(id, dir, label, profile, closure, author = 'punkduck', shell = 'bridge') {
   const D = path.join(MH, 'clothes', dir);
   const lines = fs.readFileSync(path.join(D, dir + '.mhclo'), 'utf8').split(/\r?\n/).map(l=>l.trim());
   const field = (ls, k) => (ls.find(l=>l.startsWith(k+' ')) || '').split(/\s+/).slice(1);
@@ -253,12 +314,22 @@ function garment(id, dir, label, profile, closure, author = 'punkduck') {
     if (/^[a-z_]/i.test(line)) { reading = /^verts(?:\s|$)/.test(line); continue; }
     if (!reading) continue;
     const r = line.split(/\s+/).map(Number);
-    if (r.length===1) {
-      const v=loose(r[0]); bind.push(v,v,v,1,0,0,0,0,0); continue;
+    if ((r.length!==1 && r.length!==6 && r.length!==9) || !r.every(Number.isFinite)) throw Error(dir+': invalid binding '+line);
+    if (r.length===1) r.push(r[0],r[0],1,0,0);
+    if (r.slice(0,3).some(v=>v>=nBody)) { // bound to MakeHuman's helper shell: see onBody
+      const x=[0,1,2].map(k=>r[3]*V0[r[0]][k]+r[4]*V0[r[1]][k]+r[5]*V0[r[2]][k]+(r[k+6]??0)*scale[k]), [a,b,c,...w]=shell==='skin'?onSkin(x):onBody(r,x);
+      bind.push(loose(a),loose(b),loose(c),...w.map(t=>+t.toFixed(6)));
+      for (let k=0;k<3;k++) bind.push(shell==='skin'?0:+((x[k]-w[0]*V0[a][k]-w[1]*V0[b][k]-w[2]*V0[c][k])*SCALE).toFixed(5));
+      continue;
     }
-    if ((r.length!==6 && r.length!==9) || !r.every(Number.isFinite)) throw Error(dir+': invalid binding '+line);
     bind.push(loose(r[0]),loose(r[1]),loose(r[2]),r[3],r[4],r[5]);
     for (let k=0;k<3;k++) bind.push(+((r[k+6]??0)*scale[k]*SCALE).toFixed(5));
+  }
+  if (rebound.length) {
+    const q=(list,f)=>(100*list.map(f).sort((a,b)=>a-b)[Math.floor(.95*(list.length-1))]).toFixed(1)+' / '+(100*Math.max(...list.map(f))).toFixed(1);
+    reboundLog.push(shell==='skin'?`${dir}: ${rebound.length} vertices laid on the skin; the shell stood p95/max ${q(rebound,e=>e[1])} mm off it`:
+      `${dir}: ${rebound.length} vertices bound to the skin again; shape-change miss p95/max ${q(rebound,e=>e[0])} mm, offset p95/max ${q(rebound,e=>e[1])} mm`);
+    rebound.length=0;
   }
   const verts=[], vt=[], gf=[], guv=[];
   for (const l of fs.readFileSync(path.join(D,field(lines,'obj_file')[0]),'utf8').split(/\r?\n/)) {
@@ -298,10 +369,14 @@ function garment(id, dir, label, profile, closure, author = 'punkduck') {
   orientCloth(gf,guv,verts.length);
   const material=fs.readFileSync(path.join(D,field(lines,'material')[0]),'utf8').split(/\r?\n/).map(l=>l.trim());
   const maps={};
-  for (const [channel,key] of [['diffuse','diffuseTexture'],['normal','normalmapTexture'],['roughness','roughnessmapTexture']]) {
+  // A texture may ship converted to WebP under the material's own name, and a bump map as the
+  // tangent-space normal map derived from it (tools/build-cotton-textures.py).
+  for (const [channel,key] of [['diffuse','diffuseTexture'],['normal','normalmapTexture'],['normal','bumpTexture'],['roughness','roughnessmapTexture']]) {
     const filename=field(material,key)[0]; if (!filename) continue;
-    const local=path.posix.join('public/garments',id==='triangle'?'':id,filename);
-    if (!fs.existsSync(path.join(here,'..',local))) throw Error(dir+': missing '+channel+' texture '+local);
+    if (maps[channel]) throw Error(dir+': two '+channel+' textures');
+    const local=[filename,filename.replace(/\.\w+$/,'.webp')].map(f=>path.posix.join('public/garments',id==='triangle'?'':id,f))
+      .find(f=>fs.existsSync(path.join(here,'..',f)));
+    if (!local) throw Error(dir+': missing '+channel+' texture '+filename);
     maps[channel]='./'+local;
   }
   const classic=id==='classic', mixed=id==='transparent';
@@ -318,6 +393,8 @@ function garment(id, dir, label, profile, closure, author = 'punkduck') {
 }
 while (arm.length < P.length) arm.push(0);
 const nSkin=P.length;
+// wolgade's cotton set (Underwear 01): the source files and textures are CC0.
+const wolgade={sourceUrl:packPage('01'),license:'CC0',licenseUrl:'https://creativecommons.org/publicdomain/zero/1.0/',credit:'wolgade · MakeHuman Community · CC0'};
 const bra=garment('triangle','punkduck_bikini02_bra','系带三角','soft','tie');
 const garments={
   bandeau:garment('bandeau','punkduck_bandeau_bikini_bra','印花抹胸','band','clasp'),
@@ -325,12 +402,14 @@ const garments={
   classic:garment('classic','joepal_plain_bra','经典模杯','molded','clasp','Joel Palmius'),
   french:garment('french','punkduck_french_lingerie_bra','法式文胸','lace','clasp'),
   transparent:garment('transparent','punkduck_transparent_bra','薄纱文胸','sheer','tie'),
+  'cotton-top':{...garment('cotton-top','wolgade_female_top_01','棉质背心','cotton','pullover','wolgade'),...wolgade},
 };
 
 const lowerGarments={
   'sport-briefs':{...garment('sport-briefs','punkduck_sport_briefs','运动内裤','stretch-knit','elastic'),category:'briefs'},
   'french-briefs':{...garment('french-briefs','punkduck_french_lingerie_mini_briefs','法式迷你内裤','lace','elastic'),category:'briefs'},
   'french-thong':{...garment('french-thong','punkduck_french_lingerie_thong','法式丁字裤','lace','elastic'),category:'briefs'},
+  'cotton-briefs':{...garment('cotton-briefs','wolgade_female_panties_01','棉质内裤','cotton','elastic','wolgade','skin'),category:'briefs',...wolgade},
   'string-2':{...garment('string-2','punkduck_string_2','细带丁字裤','sheer-knit','elastic'),category:'briefs',
     license:'CC BY 3.0 (MHCLO) / AGPL-3.0 (OBJ)',credit:'punkduck · MakeHuman Community · CC BY (catalog), CC BY 3.0 (MHCLO), AGPL-3.0 (OBJ)',
     meshLicense:'AGPL-3.0',meshLicenseUrl:'https://www.gnu.org/licenses/agpl-3.0.html',meshSourceUrl:'./tools/makehuman/clothes/punkduck_string_2/string2.obj'},
@@ -671,6 +750,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
   const bb = [0, 1, 2].map(k => [Math.min(...P.map(p => p[k])) * SCALE, Math.max(...P.map(p => p[k])) * SCALE].map(x => x.toFixed(3)));
   console.log(`pelvic detail vertices ${P.length-pelvis.start}; loose garment anchors ${pelvis.start-nSkin}; verts ${P.length} faces ${faces.length} caps ${JSON.stringify(caps)} bbox ${JSON.stringify(bb)} -> ${(fs.statSync(file).size / 1024).toFixed(0)} KB`);
   for (const [k, t] of Object.entries(targets)) console.log(' ', k.padEnd(24), t.idx.length);
-  for (const line of legLog) console.log(' ', line);
+  for (const line of [...reboundLog,...legLog]) console.log(' ', line);
   for (const [dest] of styleFiles) console.log(' ', path.basename(dest), (fs.statSync(dest).size / 1024).toFixed(0), 'KB');
 }

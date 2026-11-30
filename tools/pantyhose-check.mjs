@@ -104,7 +104,7 @@ export async function pantyhoseTrial(evaluate,call){
     const [seatAlpha,legAlpha]=await evaluate('pantyhoseProbe.originalAlpha()');
     assert.ok(seatAlpha>legAlpha+30 && legAlpha>25 && legAlpha<135,'The actual donor UVs must preserve sheer legs and the denser reinforced top.');
     await click('beltChoices','suspender-belt');
-    for(const brief of ['french-briefs','french-thong','string-2','string-4']) {
+    for(const brief of ['french-briefs','french-thong','string-2','string-4','cotton-briefs']) {
       await click('briefChoices',brief);const pair=[];
       for(const yaw of [0,Math.PI,Math.PI-.50]){
         pair.push(await evaluate('pantyhoseProbe.mask("pantyhose-01",'+JSON.stringify(brief)+','+yaw+',0)'));
