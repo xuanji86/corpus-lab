@@ -13,7 +13,7 @@ import { applyRows } from '../subdiv.js';
 import { nippleParams, nippleHeight, rng } from '../paint.js';
 import { Soft, projectFingerPads } from '../soft.js';
 import { Bra, RadiusMap, followLegs } from '../bra.js';
-import { makeSkinMaterial, setSkinTone } from '../skin.js';
+import { makeSkinMaterial, setSkinBody, setSkinTone } from '../skin.js';
 import { BraView } from '../braView.js';
 import { measureStrain } from '../strain.js';
 import { softboxShadow } from '../studio-shadow.js';
@@ -58,6 +58,7 @@ skinGeo.setAttribute('aFlush', new THREE.BufferAttribute(new Float32Array(NR), 1
 skinGeo.setAttribute('aStrain', new THREE.BufferAttribute(new Float32Array(NR), 1).setUsage(THREE.DynamicDrawUsage));
 skinGeo.setAttribute('uv', new THREE.BufferAttribute(H.render.uv, 2));
 skinGeo.setAttribute('aMask', new THREE.BufferAttribute(new Float32Array(2 * NR), 2));
+setSkinBody(skinMat, skinGeo, H);
 const skin = new THREE.Mesh(skinGeo, skinMat); skin.castShadow = skin.receiveShadow = true; skin.frustumCulled = false; body.add(skin);
 const proxyGeo = new THREE.BufferGeometry();
 proxyGeo.setIndex(H.faces1.flatMap(f => [f[0], f[1], f[2], f[0], f[2], f[3]])); // Arms occlude the cloth even though they cannot be grabbed.

@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
+import { accumulateNormals, smooth } from './human.js';
+import { applyRows } from './subdiv.js';
+import { rng } from './paint.js';
 
 const patch = (source, edits) => patchShader(source, edits, 'skin');
 
@@ -68,11 +71,89 @@ export function makeSkinTone(S = 256) {
   return t;
 }
 
+// Tileable smooth 3D noise, four independent channels (mean ≈ .5), sampled with the skin's rest position:
+// detail anchored to the body itself has no UV seams and no visible tiling on the atlas islands.
+export function makeSkinNoise3D(S = 64, cells = 16) {
+  const data = new Uint8Array(S * S * S * 4), g = new Float32Array(cells ** 3), m = cells - 1;
+  const f = Float32Array.from({ length: S }, (_, i) => { const t = i / S * cells % 1; return t * t * (3 - 2 * t); }), c0 = Int32Array.from({ length: S }, (_, i) => Math.floor(i / S * cells));
+  for (let ch = 0; ch < 4; ch++) {
+    let s = 7919 * (ch + 1); for (let i = 0; i < g.length; i++) g[i] = (s = (s * 16807) % 2147483647) / 2147483647;
+    for (let z = 0; z < S; z++) for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      const x0 = c0[x], y0 = c0[y], z0 = c0[z], x1 = (x0 + 1) & m, y1 = (y0 + 1) & m, z1 = (z0 + 1) & m, u = f[x], v = f[y], w = f[z];
+      const G = (a, b, c) => g[(c * cells + b) * cells + a], L = (a, b, t) => a + (b - a) * t;
+      const n = L(L(L(G(x0, y0, z0), G(x1, y0, z0), u), L(G(x0, y1, z0), G(x1, y1, z0), u), v), L(L(G(x0, y0, z1), G(x1, y0, z1), u), L(G(x0, y1, z1), G(x1, y1, z1), u), v), w);
+      data[4 * ((z * S + y) * S + x) + ch] = 255 * n;
+    }
+  }
+  const t = new THREE.Data3DTexture(data, S, S, S);
+  t.wrapS = t.wrapT = t.wrapR = THREE.RepeatWrapping; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = true; t.unpackAlignment = 1; t.needsUpdate = true;
+  return t;
+}
+
+// Per drawn vertex: the rest position the 3D detail hangs on, and body regions from the rig weights and
+// landmarks (x: knees and elbows, rough with creases; y: breasts and belly, fine; z: hands; w: thin skin
+// where veins show). Plus a sparse grid of moles and freckles at seeded surface points. The drawn mesh
+// keeps its vertices across body styles and sliders, so this is done once.
+export function setSkinBody(material, geometry, H) {
+  const n3 = H.n3, P = H.base3, L = H.landmarks, src = H.render.src, NR = src.length;
+  const lift = w => applyRows(H.S3, applyRows(H.S2, w, new Float32Array(H.n2), 1), new Float32Array(n3), 1);
+  const arm = lift(H.arm1), leg = H.leg1 ? lift(H.leg1) : new Float32Array(n3), N = new Float32Array(3 * n3);
+  accumulateNormals(H.faces3, null, P, N, Uint32Array.from({ length: n3 }, (_, i) => i));
+  const knee = L.leftKnee.position, elbow = L.leftElbow.position, wrist = L.leftWrist.position, hip = L.leftHip.position;
+  const tips = [1, -1].map(s => Array.from(P.subarray(3 * H.tip[s], 3 * H.tip[s] + 3)));
+  const near = (c, a, b, x) => 1 - smooth(a, b, Math.abs(x - c));
+  const zone = new Float32Array(4 * n3);
+  for (let v = 0; v < n3; v++) {
+    const x = P[3 * v], y = P[3 * v + 1], z = P[3 * v + 2], s = x >= 0 ? 1 : -1, out = s * N[3 * v], nz = N[3 * v + 2];
+    const a = arm[v], l = Math.min(1, Math.abs(leg[v])), t = tips[x >= 0 ? 0 : 1];
+    const hand = a * (1 - smooth(wrist[1] - .035, wrist[1] + .005, y));
+    const rough = Math.max(l * near(knee[1], .03, .075, y), a * near(elbow[1], .025, .06, y) * smooth(elbow[2] + .01, elbow[2] - .025, z));
+    const fine = (1 - a) * (1 - l) * smooth(-.2, .5, nz) * smooth(hip[1], hip[1] + .08, y);
+    const d = Math.hypot(x - t[0], y - t[1], z - t[2]), thigh = (hip[1] - y) / (hip[1] - knee[1]);
+    const veins = Math.max((1 - a) * (1 - smooth(.05, .11, d)) * smooth(t[1] - .03, t[1] + .025, y), // the upper breast
+      l * near(.35, .25, .45, thigh) * smooth(.1, .6, -out), // the inner thigh
+      hand * smooth(.1, .6, out), // the back of the hand
+      a * near(wrist[1] + .05, .025, .06, y) * smooth(.1, .6, nz - .5 * out)); // the inner wrist
+    zone[4 * v] = rough; zone[4 * v + 1] = fine; zone[4 * v + 2] = hand; zone[4 * v + 3] = veins;
+  }
+  const rest = new Float32Array(3 * NR), zones = new Float32Array(4 * NR);
+  for (let r = 0; r < NR; r++) { const v = src[r]; for (let k = 0; k < 3; k++) rest[3 * r + k] = P[3 * v + k]; for (let k = 0; k < 4; k++) zones[4 * r + k] = zone[4 * v + k]; }
+  geometry.setAttribute('aRest', new THREE.BufferAttribute(rest, 3));
+  geometry.setAttribute('aZone', new THREE.BufferAttribute(zones, 4));
+
+  // Moles and freckles: one per 2 cm grid cell at most; each cell holds the spot (centre, radius; freckles
+  // negative) whose disc reaches into it. Points are face centres picked by area, off the areolae.
+  const cell = .02, lo = H.bounds.min.map(c => c - cell), dim = H.bounds.max.map((c, k) => Math.ceil((c + cell - lo[k]) / cell));
+  const grid = new Float32Array(4 * dim[0] * dim[1] * dim[2]), F = H.faces3, rnd = rng(20240917);
+  const area = f => { const p = k => P.subarray(3 * f[k], 3 * f[k] + 3), A = p(0), B = p(1), C = p(2); const u = [0, 1, 2].map(k => B[k] - A[k]), w = [0, 1, 2].map(k => C[k] - A[k]); return Math.hypot(u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]); };
+  const MOLES = 24, FRECKLES = 70; // lazy: a fixed count for every body style, could scale with the surface area
+  for (let placed = 0, tries = 0; placed < MOLES + FRECKLES && tries < 20000; tries++) {
+    const f = F[Math.floor(rnd() * F.length)]; if (rnd() > area(f) / 4e-5) continue;
+    const c = [0, 1, 2].map(k => f.reduce((sum, v) => sum + P[3 * v + k], 0) / f.length);
+    if (tips.some(t => Math.hypot(c[0] - t[0], c[1] - t[1], c[2] - t[2]) < .05)) continue;
+    const mole = placed < MOLES, r = mole ? .0005 + .001 * rnd() ** 2 : .0006 + .0007 * rnd();
+    // freckles gather on the shoulders, upper chest and upper back
+    if (!mole && rnd() > smooth(L.leftUnderbust.position[1] - .05, L.leftShoulder.position[1], c[1])) continue;
+    const e = 2 * r, cells = []; // the drawn disc: up to 1.45 r of soft edge, stretched by up to 1/0.8 (skin.js shader)
+    for (const dx of [-e, e]) for (const dy of [-e, e]) for (const dz of [-e, e]) cells.push([c[0] + dx, c[1] + dy, c[2] + dz].map((q, k) => Math.floor((q - lo[k]) / cell)));
+    const ids = [...new Set(cells.map(([i, j, k]) => (k * dim[1] + j) * dim[0] + i))];
+    if (ids.some(i => grid[4 * i + 3] !== 0)) continue;
+    for (const i of ids) grid.set([...c, mole ? r : -r], 4 * i);
+    placed++;
+  }
+  const spots = new THREE.Data3DTexture(grid, ...dim);
+  spots.type = THREE.FloatType; spots.minFilter = spots.magFilter = THREE.NearestFilter; spots.unpackAlignment = 1; spots.needsUpdate = true;
+  Object.assign(material.userData.uniforms, { uSpots: { value: spots }, uSpotOrigin: { value: new THREE.Vector3(...lo) }, uSpotCell: { value: cell } });
+}
+
 // Physical skin over a photographed diffuse map (MakeHuman, CC0), tinted to the chosen tone.
 //
 // The atlas is ~1 texel/mm, so close views add procedural detail on top of it:
 // a finer octave of the relief normal, pigment variation and micro-cavities that
-// darken the albedo slightly and occlude specular. Lighting:
+// darken the albedo slightly and occlude specular. On the rest position (setSkinBody), fading out
+// with distance: blood and melanin mottling, veins under thin skin, moles and freckles, pores and
+// creases that change with the region (knees, elbows, hands, breasts and belly) and roughness with it. Lighting:
 // - diffuse: red light scatters under the skin past the micro relief and around
 //   the terminator; blue stays near the surface (per-channel normal blend and wrap);
 // - the key light's penumbra keeps red longest (light scattered in from the lit side);
@@ -81,13 +162,14 @@ export function makeSkinMaterial() {
   const m = new THREE.MeshPhysicalMaterial({
     roughness: .55, ior: 1.4, specularIntensity: .9, normalMap: makeSkinNormal(), normalScale: new THREE.Vector2(.45, .45),
   });
-  const U = m.userData.uniforms = { uTint: { value: new THREE.Color(1, 1, 1) }, uAreola: { value: new THREE.Color('#b9776e') }, uAreolaDepth: { value: 1 }, uSkinTone: { value: makeSkinTone() } };
+  const U = m.userData.uniforms = { uTint: { value: new THREE.Color(1, 1, 1) }, uAreola: { value: new THREE.Color('#b9776e') }, uAreolaDepth: { value: 1 }, uSkinTone: { value: makeSkinTone() },
+    uNoise3: { value: makeSkinNoise3D() }, uPale: { value: 1 }, uDetail: { value: 1 } }; // uDetail: 0 drops the rest-space detail (before/after views)
   m.userData.uShowStrain = { value: 0 };
   m.onBeforeCompile = s => {
     Object.assign(s.uniforms, U);
     s.vertexShader = s.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 aMask; attribute float aFlush;\nvarying vec2 vMask; varying float vFlush;')
-      .replace('#include <uv_vertex>', '#include <uv_vertex>\nvMask = aMask; vFlush = aFlush;');
+      .replace('#include <common>', '#include <common>\nattribute vec2 aMask; attribute float aFlush; attribute vec3 aRest; attribute vec4 aZone;\nvarying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone;')
+      .replace('#include <uv_vertex>', '#include <uv_vertex>\nvMask = aMask; vFlush = aFlush; vRest = aRest; vZone = aZone;');
     const lights = patch(THREE.ShaderChunk.lights_physical_pars_fragment, [
       ['reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );',
         `vec3 nl = mix( vec3( dot( skinSmoothNormal, directLight.direction ) ), vec3( dot( geometryNormal, directLight.direction ) ), vec3( 0.40, 0.70, 0.85 ) );
@@ -108,13 +190,34 @@ export function makeSkinMaterial() {
       `skinSmoothNormal = normal;
   vec3 mapN = skinDetail.rgb * 2.0 - 1.0;
   mapN.xy += ( skinMicro.rg * 2.0 - 1.0 ) * 0.45;
-  mapN.xy += ( skinRelief.rg * 2.0 - 1.0 ) * ( 0.18 + 0.50 * vMask.x );`]]);
+  mapN.xy += ( skinRelief.rg * 2.0 - 1.0 ) * ( 0.18 + 0.50 * vMask.x );
+  mapN.xy *= 1.0 + uDetail * ( 0.55 * vZone.x - 0.1 * vZone.y + 0.2 * vZone.z );`],
+      ['normal = normalize( tbn * mapN );', `normal = normalize( tbn * mapN );
+  // creases as a rest-space height gradient: transverse folds over knees and elbows, a fine crosshatch on the hands
+  vec3 skinGrad = vec3( 0.0 );
+  if ( vZone.x + vZone.z > 0.01 ) {
+    // rows undulate over centimetres and break into pieces of one or two centimetres
+    float warp = ( skinN1.a - 0.5 ) * 1.2, warp2 = ( skinN2.a - 0.5 ) * 1.5;
+    skinGrad += vZone.x * 0.5 * smoothstep( 0.4, 0.7, skinN2.b ) * skinFold( vRest.y, 330.0, warp ) * vec3( 0.0, 1.0, 0.0 );
+    skinGrad += vZone.x * 0.3 * smoothstep( 0.45, 0.7, skinN2.a ) * skinFold( vRest.y + 0.3 * vRest.x, 520.0, warp * 1.3 + 0.3 ) * vec3( 0.29, 0.96, 0.0 );
+    skinGrad += vZone.z * ( 0.15 + 0.15 * smoothstep( 0.3, 0.6, skinN2.b ) ) * ( skinFold( vRest.y + 0.8 * vRest.z, 720.0, warp2 ) * vec3( 0.0, 0.78, 0.62 )
+      + 0.7 * skinFold( vRest.y - 0.8 * vRest.z, 610.0, warp * 2.0 + 0.5 ) * vec3( 0.0, 0.78, -0.62 ) );
+  }
+  vec3 skinGradV = normalMatrix * skinGrad * uDetail;
+  normal = normalize( normal - ( skinGradV - dot( skinGradV, normal ) * normal ) );`]]);
     s.fragmentShader = patch(s.fragmentShader, [
       ['#include <common>', `#include <common>
 uniform vec3 uTint; uniform vec3 uAreola; uniform float uAreolaDepth; uniform sampler2D uSkinTone;
-varying vec2 vMask; varying float vFlush;
+uniform sampler3D uNoise3, uSpots; uniform vec3 uSpotOrigin; uniform float uSpotCell, uPale, uDetail; uniform mat3 normalMatrix;
+varying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone;
 vec3 skinSmoothNormal;
-float skinCavity;
+float skinCavity, skinPx;
+const mat3 SKIN_ROT = mat3( 0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64 );
+// slope of a row of thin grooves along x (metres), \`freq\` per metre; fades before the rows alias
+float skinFold( float x, float freq, float warp ) {
+  float d = fract( x * freq + warp ) - 0.5;
+  return 5.0 * d * exp( -70.0 * d * d ) * ( 1.0 - smoothstep( 0.25, 0.5, skinPx * freq ) );
+}
 vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); }`],
       ['#include <map_fragment>', `#include <map_fragment>
 	diffuseColor.rgb *= uTint;
@@ -126,6 +229,28 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
 	skinCavity = smoothstep( 0.12, 0.5, mix( grain, skinMicro.a, 0.35 ) );
 	diffuseColor.rgb *= 1.0 + ( tone.r - 0.5 ) * vec3( 0.12, -0.04, -0.05 ) + ( tone.g - 0.5 ) * vec3( -0.06, -0.08, -0.11 );
 	diffuseColor.rgb *= mix( vec3( 0.93, 0.9, 0.9 ), vec3( 1.0 ), skinCavity );
+	// colour detail on the rest position (metres): seamless across the atlas islands, untiled, and gone
+	// by the time a pixel covers a few millimetres, so the full figure keeps the photographed colour
+	skinPx = max( length( dFdx( vRest ) ), length( dFdy( vRest ) ) );
+	float skinNear = uDetail * ( 1.0 - smoothstep( 0.0004, 0.0012, skinPx ) ), skinMid = uDetail * ( 1.0 - smoothstep( 0.0012, 0.004, skinPx ) );
+	vec4 skinN1 = texture( uNoise3, vRest * 3.1 ); // 2 cm cells
+	vec4 skinN2 = texture( uNoise3, SKIN_ROT * vRest * 8.9 + 0.37 ); // 7 mm
+	vec4 skinN3 = texture( uNoise3, SKIN_ROT * SKIN_ROT * vRest * 20.8 + 0.71 ); // 3 mm
+	// blood (red) in millimetre and centimetre patches, melanin (yellow-brown) broadly; the blood fades on dark skin
+	diffuseColor.rgb *= 1.0 + skinMid * uPale * ( skinN2.g - 0.5 ) * vec3( 0.10, -0.03, -0.04 )
+		+ skinNear * uPale * ( skinN3.r - 0.5 ) * vec3( 0.11, -0.02, -0.04 ) + skinMid * ( skinN1.g - 0.5 ) * vec3( 0.03, 0.0, -0.06 );
+	// veins under thin skin: pieces of a level set of two octaves (whole level sets close into rings), soft, blue-grey
+	float vein = smoothstep( 0.0, 1.0, 1.0 - abs( skinN1.r + 0.45 * skinN2.r - 0.725 ) * 12.0 ) * smoothstep( 0.35, 0.6, skinN1.b );
+	diffuseColor.rgb *= 1.0 - vein * vZone.w * skinMid * uPale * vec3( 0.10, 0.075, 0.025 );
+	// moles and freckles (setSkinBody): the spot whose disc reaches this 2 cm cell
+	vec4 spot = texelFetch( uSpots, clamp( ivec3( floor( ( vRest - uSpotOrigin ) / uSpotCell ) ), ivec3( 0 ), textureSize( uSpots, 0 ) - 1 ), 0 );
+	if ( spot.w != 0.0 ) {
+		float sr = abs( spot.w ), sd = length( vRest - spot.xyz ) * ( 1.0 + 0.4 * ( skinN3.g - 0.5 ) ), aa = max( skinPx, sr * 0.45 );
+		float sm = uDetail * ( 1.0 - smoothstep( sr - aa, sr + aa, sd ) ) * ( 1.0 - smoothstep( 0.4, 1.0, skinPx / sr ) );
+		vec3 ink = spot.w > 0.0 ? mix( vec3( 0.68, 0.56, 0.50 ), vec3( 0.50, 0.38, 0.33 ), smoothstep( 0.0007, 0.0014, sr ) )
+			: mix( vec3( 0.97, 0.95, 0.93 ), vec3( 0.86, 0.78, 0.70 ), uPale );
+		diffuseColor.rgb *= mix( vec3( 1.0 ), ink, sm );
+	}
 	vec3 areola = uAreola * uAreolaDepth; // deepens with the skin tone
 	diffuseColor.rgb = mix( diffuseColor.rgb, areola * (0.85 + 0.30 * grain), vMask.x * 0.82 );
 	diffuseColor.rgb = mix( diffuseColor.rgb, areola * vec3( 0.86, 0.74, 0.74 ), vMask.y * 0.55 );
@@ -135,7 +260,9 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
       ['#include <normal_fragment_maps>', nmap],
       ['#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
   roughnessFactor = mix( roughnessFactor, 0.60, vMask.x ) - 0.05 * vMask.y
-    + 0.32 * ( 0.5 - grain ) + 0.20 * ( 0.5 - skinRelief.a ) + 0.16 * ( 0.5 - tone.a );`],
+    + 0.32 * ( 0.5 - grain ) + 0.20 * ( 0.5 - skinRelief.a ) + 0.16 * ( 0.5 - tone.a )
+    // drier knees, elbows and hands, smoother breasts and belly, oil varying over centimetres
+    + uDetail * ( 0.07 * vZone.x - 0.02 * vZone.y + 0.04 * vZone.z + 0.10 * ( texture( uNoise3, SKIN_ROT * vRest * 1.3 ).b - 0.5 ) );`],
       ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
   material.specularColor *= mix( 0.35, 1.0, skinCavity );`],
     ]);
@@ -167,6 +294,7 @@ export async function setSkinTone(material, hex) {
   state.requestedTone = hex;
   if (!material.map) uniforms.uTint.value.set(hex);
   uniforms.uAreolaDepth.value = Math.min(1.1, Math.max(.3, (lin(lum) / .5) ** .75));
+  uniforms.uPale.value = Math.min(1, Math.max(0, (lin(lum) - .03) / .45)); // how much blood and veins show through
   try {
     const { tex, mean } = await loadSkin(SKINS.find(([, min]) => lum >= min)[0]);
     if (state.requestedTone !== hex) return;
