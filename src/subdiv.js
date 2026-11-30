@@ -2,53 +2,98 @@
 // Original vertices keep their indices. With a refinement mask, neighbouring faces
 // share edge samples across resolutions and every retained vertex uses the full stencil.
 export function catmullClark(nIn, faces, uvs, refineVerts, faceOffsets) {
-  const edgeId = new Map(), edges = [];
-  const key = (a, b) => a < b ? a * nIn + b : b * nIn + a;
-  const vFaces = Array.from({ length: nIn }, () => []), vEdges = Array.from({ length: nIn }, () => []);
-  const fine = refineVerts && faces.map(f => f.some(v => refineVerts[v]));
-  const faceEdges = faces.map((f, fi) => f.map((a, k) => {
-    vFaces[a].push(fi);
-    const b = f[(k + 1) % f.length], kk = key(a, b); let e = edgeId.get(kk);
-    if (e === undefined) { e = edges.length; edgeId.set(kk, e); edges.push({ a, b, f: [] }); vEdges[a].push(e); vEdges[b].push(e); }
-    edges[e].f.push(fi); return e;
-  }));
-  const split = edges.map(e => !fine || e.f.some(fi => fine[fi]));
-  let n = nIn;
-  const center = Int32Array.from(faceEdges, face => !fine || face.some(e => split[e]) ? n++ : -1);
-  const middle = Int32Array.from(split, yes => yes ? n++ : -1);
-  const rowStart = new Uint32Array(n + 1), cols = [], weights = [], row = new Map();
-  const add = (v, w) => row.set(v, (row.get(v) || 0) + w);
-  const addFace = (fi, w) => { const f = faces[fi]; w /= f.length; for (const v of f) add(v, w); };
-  function finish(vertex) {
-    for (const [v, w] of row) { cols.push(v); weights.push(w); }
-    rowStart[vertex + 1] = cols.length; row.clear();
+  const nF = faces.length;
+  // Corners in face order; edges numbered by first appearance, found through a
+  // per-vertex chain keyed on the lower endpoint.
+  let corners = 0; for (let fi = 0; fi < nF; fi++) corners += faces[fi].length;
+  const faceStart = new Uint32Array(nF + 1), cornerEdge = new Int32Array(corners), cornerVert = new Int32Array(corners);
+  const head = new Int32Array(nIn).fill(-1), chain = new Int32Array(corners), ea = new Int32Array(corners), eb = new Int32Array(corners), lo = new Int32Array(corners), hi = new Int32Array(corners);
+  const edgeFaces = new Uint32Array(corners), vFaceCount = new Uint32Array(nIn + 1);
+  let nE = 0, c = 0;
+  for (let fi = 0; fi < nF; fi++) {
+    const f = faces[fi], L = f.length; faceStart[fi] = c;
+    for (let k = 0; k < L; k++, c++) {
+      const a = f[k], b = f[(k + 1) % L], x = a < b ? a : b, y = a < b ? b : a;
+      vFaceCount[a + 1]++; cornerVert[c] = a;
+      let e = head[x]; while (e >= 0 && hi[e] !== y) e = chain[e];
+      if (e < 0) { e = nE++; ea[e] = a; eb[e] = b; lo[e] = x; hi[e] = y; chain[e] = head[x]; head[x] = e; }
+      edgeFaces[e]++; cornerEdge[c] = e;
+    }
   }
+  faceStart[nF] = c;
+  // edge -> incident faces, vertex -> incident faces, vertex -> edges (all in creation order)
+  const efStart = new Uint32Array(nE + 1); for (let e = 0; e < nE; e++) efStart[e + 1] = efStart[e] + edgeFaces[e];
+  const efList = new Uint32Array(efStart[nE]), efFill = efStart.slice(0, nE);
+  for (let i = 0; i < nIn; i++) vFaceCount[i + 1] += vFaceCount[i];
+  const vfStart = vFaceCount, vfList = new Uint32Array(vfStart[nIn]), vfFill = vfStart.slice(0, nIn);
+  for (let fi = 0; fi < nF; fi++) {
+    const f = faces[fi];
+    for (let k = 0, q = faceStart[fi]; k < f.length; k++, q++) { efList[efFill[cornerEdge[q]]++] = fi; vfList[vfFill[f[k]]++] = fi; }
+  }
+  const veStart = new Uint32Array(nIn + 1);
+  for (let e = 0; e < nE; e++) { veStart[ea[e] + 1]++; veStart[eb[e] + 1]++; }
+  for (let i = 0; i < nIn; i++) veStart[i + 1] += veStart[i];
+  const veList = new Uint32Array(veStart[nIn]), veFill = veStart.slice(0, nIn);
+  for (let e = 0; e < nE; e++) { veList[veFill[ea[e]]++] = e; veList[veFill[eb[e]]++] = e; }
+
+  let fine = null;
+  if (refineVerts) { fine = new Uint8Array(nF); for (let fi = 0; fi < nF; fi++) fine[fi] = faces[fi].some(v => refineVerts[v]) ? 1 : 0; }
+  const split = new Uint8Array(nE);
+  for (let e = 0; e < nE; e++) {
+    if (!fine) { split[e] = 1; continue; }
+    for (let q = efStart[e]; q < efStart[e + 1]; q++) if (fine[efList[q]]) { split[e] = 1; break; }
+  }
+  let n = nIn;
+  const center = new Int32Array(nF), middle = new Int32Array(nE);
+  for (let fi = 0; fi < nF; fi++) {
+    let yes = !fine;
+    for (let q = faceStart[fi]; !yes && q < faceStart[fi + 1]; q++) yes = split[cornerEdge[q]] === 1;
+    center[fi] = yes ? n++ : -1;
+  }
+  for (let e = 0; e < nE; e++) middle[e] = split[e] ? n++ : -1;
+
+  // Rows accumulate in insertion order, summed in double precision and rounded once.
+  const rowStart = new Uint32Array(n + 1), acc = new Float64Array(nIn), stamp = new Int32Array(nIn).fill(-1), touched = new Int32Array(nIn);
+  let cap = 16 * n + 16, cols = new Uint32Array(cap), weights = new Float64Array(cap), used = 0, count = 0, row = 0;
+  const add = (v, w) => { if (stamp[v] !== row) { stamp[v] = row; acc[v] = 0; touched[count++] = v; } acc[v] += w; };
+  const addFace = (fi, w) => { const q0 = faceStart[fi], q1 = faceStart[fi + 1]; w /= q1 - q0; for (let q = q0; q < q1; q++) add(cornerVert[q], w); };
+  const finish = vertex => {
+    if (used + count > cap) {
+      cap = 2 * (used + count);
+      const c2 = new Uint32Array(cap), w2 = new Float64Array(cap); c2.set(cols.subarray(0, used)); w2.set(weights.subarray(0, used)); cols = c2; weights = w2;
+    }
+    for (let k = 0; k < count; k++) { const v = touched[k]; cols[used] = v; weights[used++] = acc[v]; }
+    rowStart[vertex + 1] = used; count = 0; row++;
+  };
   for (let v = 0; v < nIn; v++) {
-    const k = vFaces[v].length, ve = vEdges[v], boundary = ve.filter(e => edges[e].f.length === 1);
+    const k = vfStart[v + 1] - vfStart[v], e0 = veStart[v], e1 = veStart[v + 1];
+    let boundary = 0;
+    for (let q = e0; q < e1; q++) { const e = veList[q]; if (efStart[e + 1] - efStart[e] === 1) boundary++; }
     if (!k) add(v, 1);
-    else if (boundary.length) {
-      add(v, 1 - .125 * boundary.length);
-      for (const e of boundary) add(edges[e].a === v ? edges[e].b : edges[e].a, .125);
+    else if (boundary) {
+      add(v, 1 - .125 * boundary);
+      for (let q = e0; q < e1; q++) { const e = veList[q]; if (efStart[e + 1] - efStart[e] === 1) add(ea[e] === v ? eb[e] : ea[e], .125); }
     } else {
       add(v, (k - 2) / k);
-      for (const fi of vFaces[v]) addFace(fi, 1 / (k * k));
-      for (const e of ve) add(edges[e].a === v ? edges[e].b : edges[e].a, 1 / (k * k));
+      for (let q = vfStart[v]; q < vfStart[v + 1]; q++) addFace(vfList[q], 1 / (k * k));
+      for (let q = e0; q < e1; q++) { const e = veList[q]; add(ea[e] === v ? eb[e] : ea[e], 1 / (k * k)); }
     }
     finish(v);
   }
-  for (let fi = 0; fi < faces.length; fi++) if (center[fi] >= 0) { addFace(fi, 1); finish(center[fi]); }
-  for (let e = 0; e < edges.length; e++) if (middle[e] >= 0) {
-    const { a, b, f } = edges[e];
-    if (f.length === 2) { add(a, .25); add(b, .25); addFace(f[0], .25); addFace(f[1], .25); }
+  for (let fi = 0; fi < nF; fi++) if (center[fi] >= 0) { addFace(fi, 1); finish(center[fi]); }
+  for (let e = 0; e < nE; e++) if (middle[e] >= 0) {
+    const a = ea[e], b = eb[e], f0 = efStart[e];
+    if (efStart[e + 1] - f0 === 2) { add(a, .25); add(b, .25); addFace(efList[f0], .25); addFace(efList[f0 + 1], .25); }
     else { add(a, .5); add(b, .5); }
     finish(middle[e]);
   }
   const outF = [], outUV = uvs ? [] : null;
-  faces.forEach((f, fi) => {
+  for (let fi = 0; fi < nF; fi++) {
+    const f = faces[fi];
     if (faceOffsets) faceOffsets[fi] = outF.length;
     const ci = center[fi], uv = uvs && uvs[fi], L = f.length;
-    if (ci < 0) { outF.push(f); if (uv) outUV.push(uv); return; }
-    const mid = faceEdges[fi].map(e => middle[e]);
+    if (ci < 0) { outF.push(f); if (uv) outUV.push(uv); continue; }
+    const mid = new Array(L); for (let k = 0; k < L; k++) mid[k] = middle[cornerEdge[faceStart[fi] + k]];
     const avg = uv && [uv.reduce((s, q) => s + q[0], 0) / L, uv.reduce((s, q) => s + q[1], 0) / L];
     const midUV = uv && uv.map((q, k) => { const next = uv[(k + 1) % L]; return [(q[0] + next[0]) / 2, (q[1] + next[1]) / 2]; });
     for (let k = 0; k < L; k++) {
@@ -64,9 +109,9 @@ export function catmullClark(nIn, faces, uvs, refineVerts, faceOffsets) {
         if (uv) outUV.push([uv[k], uv[next], avg]);
       }
     }
-  });
-  if (faceOffsets) faceOffsets[faces.length] = outF.length;
-  return { n, faces: outF, uvs: outUV, rowStart, col: Uint32Array.from(cols), w: Float32Array.from(weights) };
+  }
+  if (faceOffsets) faceOffsets[nF] = outF.length;
+  return { n, faces: outF, uvs: outUV, rowStart, col: cols.slice(0, used), w: new Float32Array(weights.subarray(0, used)) };
 }
 
 // out (stride s) = S * inp. Keep intermediate sums in registers, rounding once per sample.

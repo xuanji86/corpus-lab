@@ -38,36 +38,103 @@ function tapeMesh(H,detail) {
   if(levels[detail])return levels[detail];
   const fine=detail===3,n=fine?H.n3:H.n1,P=fine?neutral.base3:neutral.base1,faces=fine?H.faces3:H.faces1;
   const arm=fine ? applyRows(H.S3,applyRows(H.S2,H.arm1,new Float32Array(H.n2),1),new Float32Array(H.n3),1) : H.arm1;
-  const tip=neutral.base1[3*H.tip[1]+1],keys=new Set();
+  const tip=neutral.base1[3*H.tip[1]+1];
+  // Unique edges in order of first appearance, found through a chain per lower vertex.
+  const head=new Int32Array(n).fill(-1),next=[],lo=[],hi=[];
+  const add=(a,b)=>{
+    const x=Math.min(a,b),y=Math.max(a,b);
+    for(let e=head[x];e>=0;e=next[e])if(hi[e]===y)return;
+    next.push(head[x]);head[x]=lo.length;lo.push(x);hi.push(y);
+  };
   for(const f of faces){
-    if(f.some(v=>arm[v]>.45) || f.every(v=>P[3*v+1]<tip-.22) || f.every(v=>P[3*v+1]>tip+.11))continue;
-    for(let k=1;k+1<f.length;k++)for(const [a,b] of [[f[0],f[k]],[f[k],f[k+1]],[f[k+1],f[0]]]){
-      keys.add(Math.min(a,b)*n+Math.max(a,b));
-    }
+    let armed=false,below=true,above=true;
+    for(const v of f){if(arm[v]>.45)armed=true;if(!(P[3*v+1]<tip-.22))below=false;if(!(P[3*v+1]>tip+.11))above=false;}
+    if(armed || below || above)continue;
+    for(let k=1;k+1<f.length;k++){add(f[0],f[k]);add(f[k],f[k+1]);add(f[k+1],f[0]);}
   }
-  const tape={a:Uint32Array.from(keys,k=>3*Math.floor(k/n)),b:Uint32Array.from(keys,k=>3*(k%n))};
+  const tape={a:Uint32Array.from(lo,x=>3*x),b:Uint32Array.from(hi,y=>3*y)};
   levels[detail]=tape;return tape;
 }
 
 // The perimeter of the convex hull of an actual horizontal section is the
 // length of a taut tape. It bridges the cleavage and spinal hollow, excluding arms.
+let sectionRun=new Uint32Array(1024),sectionX=new Float64Array(1024),sectionZ=new Float64Array(1024),sectionKey=new Float64Array(1024),sectionOrder=new Uint32Array(1024),sectionHull=new Uint32Array(2048);
+function sectionPoints(tape,P,y,edges) {
+  const X=sectionX,Z=sectionZ;let n=0;
+  const visit=i=>{
+    const a=tape.a[i],b=tape.b[i],ay=P[a+1],by=P[b+1];if((ay<y)===(by<y))return;
+    const t=(y-ay)/(by-ay);X[n]=P[a]+t*(P[b]-P[a]);Z[n++]=P[a+2]+t*(P[b+2]-P[a+2]);
+  };
+  if(edges)for(let q=edges[0];q<edges[1];q++)visit(tape.bin[q]);
+  else for(let i=0;i<tape.a.length;i++)visit(i);
+  return n;
+}
 export function section(tape,P,y) {
-  const points=[];
-  for(let i=0;i<tape.a.length;i++){
-    const a=tape.a[i],b=tape.b[i],ay=P[a+1],by=P[b+1];if((ay<y)===(by<y))continue;
-    const t=(y-ay)/(by-ay);points.push({x:P[a]+t*(P[b]-P[a]),z:P[a+2]+t*(P[b+2]-P[a+2])});
+  if(sectionX.length<tape.a.length){
+    sectionX=new Float64Array(tape.a.length);sectionZ=new Float64Array(tape.a.length);sectionKey=new Float64Array(tape.a.length);
+    sectionOrder=new Uint32Array(tape.a.length);sectionHull=new Uint32Array(2*tape.a.length+2);
   }
-  points.sort((a,b)=>a.x-b.x||a.z-b.z);
-  const cross=(a,b,c)=>(b.x-a.x)*(c.z-a.z)-(b.z-a.z)*(c.x-a.x),h=[];
-  for(const p of points){while(h.length>=2&&cross(h[h.length-2],h[h.length-1],p)<=0)h.pop();h.push(p);}
-  const lower=h.length;
-  for(let i=points.length-2;i>=0;i--){const p=points[i];while(h.length>lower&&cross(h[h.length-2],h[h.length-1],p)<=0)h.pop();h.push(p);}
-  let length=0;for(let i=1;i<h.length;i++)length+=Math.hypot(h[i].x-h[i-1].x,h[i].z-h[i-1].z);
+  const X=sectionX,Z=sectionZ;
+  // A binned slab lists, per height band, every edge that can cross it.
+  const k=tape.bin && y>=tape.y0 && y<=tape.y1 ? Math.min(tape.bins-1,Math.floor((y-tape.y0)/tape.dy)) : -1;
+  let n=sectionPoints(tape,P,y,k>=0?[tape.binStart[k],tape.binStart[k+1]]:null);
+  const order=sectionOrder.subarray(0,n);
+  // Order by x, then z among equal x (+0 and -0 compare equal). Points equal in
+  // both are identical, so their order is immaterial. Finite samples sort x natively.
+  let finite=true;for(let i=0;i<n;i++)if(!Number.isFinite(X[i])||!Number.isFinite(Z[i])){finite=false;break;}
+  if(finite){
+    const keys=sectionKey.subarray(0,n),run=sectionRun.length>=n?sectionRun.subarray(0,n):(sectionRun=new Uint32Array(sectionX.length)).subarray(0,n);
+    keys.set(X.subarray(0,n));keys.sort();run.fill(0);
+    for(let i=0;i<n;i++){
+      let lo=0,hi=n-1;const x=X[i];
+      while(lo<hi){const mid=(lo+hi)>>1;if(keys[mid]<x)lo=mid+1;else hi=mid;}
+      order[lo+run[lo]++]=i;
+    }
+    for(let g=0;g<n;g++)if(run[g]>1){
+      for(let i=g+1;i<g+run[g];i++){const p=order[i];let j=i;while(j>g&&Z[order[j-1]]-Z[p]>0){order[j]=order[j-1];j--;}order[j]=p;}
+    }
+  }else{
+    // Non-finite samples make the comparison inconsistent: keep the original edge order.
+    if(k>=0)n=sectionPoints(tape,P,y,null);
+    const all=sectionOrder.subarray(0,n);
+    for(let i=0;i<n;i++)all[i]=i;
+    all.sort((a,b)=>X[a]-X[b]||Z[a]-Z[b]);
+  }
+  const h=sectionHull;let m=0;
+  const cross=(a,b,c)=>(X[b]-X[a])*(Z[c]-Z[a])-(Z[b]-Z[a])*(X[c]-X[a]);
+  for(let i=0;i<n;i++){const p=sectionOrder[i];while(m>=2&&cross(h[m-2],h[m-1],p)<=0)m--;h[m++]=p;}
+  const lower=m;
+  for(let i=n-2;i>=0;i--){const p=sectionOrder[i];while(m>lower&&cross(h[m-2],h[m-1],p)<=0)m--;h[m++]=p;}
+  let length=0;for(let i=1;i<m;i++)length+=Math.hypot(X[h[i]]-X[h[i-1]],Z[h[i]]-Z[h[i-1]]);
   return 100*length;
 }
 
+// File the tape edges that can cross a height in [y0,y1] by height band. An edge
+// crossing y has min < y <= max, so its band range covers the band of y; section()
+// still applies its own test. Without numeric bounds it scans the whole tape.
+let slabEdge=new Uint32Array(1024),slabLo=new Int32Array(1024),slabHi=new Int32Array(1024);
+function tapeBands(tape,P,y0,y1) {
+  if(!(y1>y0))return tape;
+  if(slabEdge.length<tape.a.length){slabEdge=new Uint32Array(tape.a.length);slabLo=new Int32Array(tape.a.length);slabHi=new Int32Array(tape.a.length);}
+  const bins=64,dy=(y1-y0)/bins,binStart=new Uint32Array(bins+1);
+  let n=0;
+  for(let i=0;i<tape.a.length;i++){
+    const ay=P[tape.a[i]+1],by=P[tape.b[i]+1];
+    if((ay<y0&&by<y0) || (!(ay<y1)&&!(by<y1)))continue;
+    if(Number.isNaN(ay)||Number.isNaN(by))return tape;
+    const lo=Math.max(0,Math.min(bins-1,Math.floor(((ay<by?ay:by)-y0)/dy))),hi=Math.max(0,Math.min(bins-1,Math.floor(((ay<by?by:ay)-y0)/dy)));
+    slabEdge[n]=i;slabLo[n]=lo;slabHi[n++]=hi;
+    for(let k=lo;k<=hi;k++)binStart[k+1]++;
+  }
+  for(let k=0;k<bins;k++)binStart[k+1]+=binStart[k];
+  const bin=new Uint32Array(binStart[bins]),fill=binStart.slice(0,bins);
+  for(let q=0;q<n;q++)for(let k=slabLo[q];k<=slabHi[q];k++)bin[fill[k]++]=slabEdge[q];
+  return {a:tape.a,b:tape.b,bins,y0,y1,dy,binStart,bin};
+}
 function fullest(t,P,lo,hi) {
   const step=Math.max(.001,(hi-lo)/10);let bust=-Infinity,y=lo;
+  let top=hi;for(let i=0;i<=10;i++)top=Math.max(top,lo+i*step);
+  t=tapeBands(t,P,Math.min(lo,hi),top);
   for(let i=0;i<=10;i++){const h=lo+i*step,v=section(t,P,h);if(v>bust){bust=v;y=h;}}
   for(const fraction of [.4,.14]){
     const old=y;

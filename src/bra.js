@@ -179,22 +179,22 @@ function foldClearance(bra,shape,cloth) {
     const cx=P[3*H.tip[sd]];
     for(let i=0;i<7;i++){stations.push(cx*(.54+i*.11));folds.push(Infinity);hems.push(Infinity);}
   }
-  const trace=(positions,faces,body)=>{
+  const {mob,base}=sim, settled=i=>Math.hypot(P[3*i]-base[3*i],P[3*i+1]-base[3*i+1],P[3*i+2]-base[3*i+2])<.012;
+  const trace=(z,faces,body)=>{
     const low=body?folds:hems;
     for(const f of faces)for(let j=1;j+1<f.length;j++){
-      const vs=[f[0],f[j],f[j+1]],o=vs.map(v=>3*v),[a,b,c]=o;
-      const z=positions;
+      const i0=f[0],i1=f[j],i2=f[j+1],a=3*i0,b=3*i1,c=3*i2;
       if(Math.max(z[a+2],z[b+2],z[c+2])<.055)continue;
       const sd=z[a]>0?1:-1;
       if(Math.min(z[a+1],z[b+1],z[c+1])>P[3*H.tip[sd]+1]-.01)continue;
       if(body){
-        if(vs.every(i=>sim.mob[i]<.22))continue;
-        if(vs.every(i=>Math.hypot(...[0,1,2].map(k=>z[3*i+k]-sim.base[3*i+k]))<.012))continue;
+        if(mob[i0]<.22 && mob[i1]<.22 && mob[i2]<.22)continue;
+        if(settled(i0) && settled(i1) && settled(i2))continue;
         const ux=z[b]-z[a],uy=z[b+1]-z[a+1],uz=z[b+2]-z[a+2],vx=z[c]-z[a],vy=z[c+1]-z[a+1],vz=z[c+2]-z[a+2];
         const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
         if(ny>=-.45*Math.hypot(nx,ny,nz))continue;
       }
-      for(let e=0;e<3;e++){const a=o[e],b=o[(e+1)%3],ax=z[a],dx=z[b]-ax;if(!dx)continue;
+      for(let e=0;e<3;e++){const a=e===0?3*i0:e===1?3*i1:3*i2,b=e===0?3*i1:e===1?3*i2:3*i0,ax=z[a],dx=z[b]-ax;if(!dx)continue;
         for(let s=sd===1?0:7;s<(sd===1?7:14);s++){const t=(stations[s]-ax)/dx;if(t<0||t>1)continue;
           if(z[a+2]+t*(z[b+2]-z[a+2])<.055)continue;
           low[s]=Math.min(low[s],z[a+1]+t*(z[b+1]-z[a+1]));

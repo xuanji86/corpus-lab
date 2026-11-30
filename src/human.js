@@ -52,6 +52,21 @@ function faceCSR(n, faces) { // vertex -> incident faces
 // Incident faces extend outside a partial update. Cache which corners it owns so
 // repeated updates never add to the already-normalised normals of the neighbours.
 const normalCorners = new WeakMap();
+// Corner indices of a triangle/quad mesh, four per face (-1 marks a triangle).
+// Face lists are never edited after they are built; other polygons keep the generic loop.
+const packed = new WeakMap();
+export function packedFaces(faces) {
+  let flat = packed.get(faces);
+  if (flat !== undefined && (flat === null || flat.length === 4 * faces.length)) return flat;
+  flat = new Int32Array(4 * faces.length);
+  for (let i = 0; i < faces.length; i++) {
+    const f = faces[i];
+    if (f.length !== 3 && f.length !== 4) { flat = null; break; }
+    flat[4 * i] = f[0]; flat[4 * i + 1] = f[1]; flat[4 * i + 2] = f[2]; flat[4 * i + 3] = f.length === 4 ? f[3] : -1;
+  }
+  packed.set(faces, flat);
+  return flat;
+}
 export function accumulateNormals(faces, faceList, P, N, verts) {
   let corners;
   if (faceList || verts.length !== N.length / 3) {
@@ -67,6 +82,8 @@ export function accumulateNormals(faces, faceList, P, N, verts) {
       normalCorners.set(key, { verts, faces, corners });
     }
   }
+  const flat = packedFaces(faces);
+  if (flat && (ArrayBuffer.isView(verts) || Array.isArray(verts))) return packedNormals(flat, faceList, P, N, verts, corners);
   for (const v of verts) { const o = 3 * v; N[o] = N[o + 1] = N[o + 2] = 0; }
   const count = faceList ? faceList.length : faces.length;
   for (let i = 0; i < count; i++) {
@@ -79,6 +96,28 @@ export function accumulateNormals(faces, faceList, P, N, verts) {
   }
   for (const v of verts) {
     const o = 3 * v, x = N[o], y = N[o + 1], z = N[o + 2], length = Math.sqrt(x * x + y * y + z * z) || 1;
+    N[o] = x / length; N[o + 1] = y / length; N[o + 2] = z / length;
+  }
+}
+
+// The same sums as the generic loop, corner by corner in face order.
+function packedNormals(flat, faceList, P, N, verts, corners) {
+  for (let j = 0; j < verts.length; j++) { const o = 3 * verts[j]; N[o] = N[o + 1] = N[o + 2] = 0; }
+  const count = faceList ? faceList.length : flat.length / 4;
+  for (let i = 0; i < count; i++) {
+    const q = 4 * (faceList ? faceList[i] : i), d = flat[q + 3], a = 3 * flat[q], b = 3 * flat[q + 1], c = 3 * flat[q + 2];
+    let u, v, origin;
+    if (d >= 0) { u = c; v = 3 * d; origin = b; } else { u = b; v = c; origin = a; }
+    const ux = P[u] - P[a], uy = P[u + 1] - P[a + 1], uz = P[u + 2] - P[a + 2];
+    const vx = P[v] - P[origin], vy = P[v + 1] - P[origin + 1], vz = P[v + 2] - P[origin + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, bits = corners ? corners[i] : 15;
+    if (bits & 1) { N[a] += nx; N[a + 1] += ny; N[a + 2] += nz; }
+    if (bits & 2) { N[b] += nx; N[b + 1] += ny; N[b + 2] += nz; }
+    if (bits & 4) { N[c] += nx; N[c + 1] += ny; N[c + 2] += nz; }
+    if (d >= 0 && bits & 8) { const o = 3 * d; N[o] += nx; N[o + 1] += ny; N[o + 2] += nz; }
+  }
+  for (let j = 0; j < verts.length; j++) {
+    const o = 3 * verts[j], x = N[o], y = N[o + 1], z = N[o + 2], length = Math.sqrt(x * x + y * y + z * z) || 1;
     N[o] = x / length; N[o + 1] = y / length; N[o + 2] = z / length;
   }
 }
@@ -142,25 +181,31 @@ export function prepareHuman(j) {
 
   // UV islands share positions and normals, but need separate render vertices. Search
   // only the UVs at this source vertex; most have one, even on a high-detail mesh.
-  const first = new Int32Array(S3.n).fill(-1), next = [], src = [], uv = [], corners = [];
-  S3.faces.forEach((face, fi) => {
-    const c = face.map((v, k) => {
-      const [u, t] = S3.uvs[fi][k];
+  let cornerCount = 0; for (const face of S3.faces) cornerCount += face.length;
+  const first = new Int32Array(S3.n).fill(-1), next = new Int32Array(cornerCount), src = new Uint32Array(cornerCount), uv = new Float64Array(2 * cornerCount);
+  const corners = new Uint32Array(6 * S3.faces.length), c = [0, 0, 0, 0];
+  let count = 0, nc = 0;
+  for (let fi = 0; fi < S3.faces.length; fi++) {
+    const face = S3.faces[fi], faceUV = S3.uvs[fi];
+    for (let k = 0; k < face.length; k++) {
+      const v = face[k], u = faceUV[k][0], t = faceUV[k][1];
       let r = first[v];
       while (r >= 0 && (Math.abs(uv[2 * r] - u) > 1e-7 || Math.abs(uv[2 * r + 1] - t) > 1e-7)) r = next[r];
-      if (r < 0) { r = src.length; next.push(first[v]); first[v] = r; src.push(v); uv.push(u, t); }
-      return r;
-    });
-    corners.push(c[0], c[1], c[2]); if (c.length === 4) corners.push(c[0], c[2], c[3]);
-  });
-  const wide = src.reduce((sum, v) => sum + H.wide3.mask[v], 0), rank = new Uint32Array(src.length);
-  const renderSrc = new Uint32Array(src.length), renderUV = new Float32Array(2 * src.length);
+      if (r < 0) { r = count++; next[r] = first[v]; first[v] = r; src[r] = v; uv[2 * r] = u; uv[2 * r + 1] = t; }
+      c[k] = r;
+    }
+    corners[nc++] = c[0]; corners[nc++] = c[1]; corners[nc++] = c[2];
+    if (face.length === 4) { corners[nc++] = c[0]; corners[nc++] = c[2]; corners[nc++] = c[3]; }
+  }
+  let wide = 0; for (let old = 0; old < count; old++) wide += H.wide3.mask[src[old]];
+  const rank = new Uint32Array(count), renderSrc = new Uint32Array(count), renderUV = new Float32Array(2 * count);
   let mobile = 0, fixed = wide;
-  for (let old = 0; old < src.length; old++) {
+  for (let old = 0; old < count; old++) {
     const v = src[old], r = H.wide3.mask[v] ? mobile++ : fixed++;
     rank[old] = r; renderSrc[r] = v; renderUV[2 * r] = uv[2 * old]; renderUV[2 * r + 1] = uv[2 * old + 1];
   }
-  H.render = { src: renderSrc, uv: renderUV, index: Uint32Array.from(corners, r => rank[r]), wide };
+  const index = new Uint32Array(nc); for (let i = 0; i < nc; i++) index[i] = rank[corners[i]];
+  H.render = { src: renderSrc, uv: renderUV, index, wide };
   // level-3 vertex -> render vertices
   { const rs = H.render.src, start = new Uint32Array(S3.n + 1); for (const v of rs) start[v + 1]++; for (let i = 0; i < S3.n; i++) start[i + 1] += start[i];
     const fill = start.slice(0, S3.n), list = new Uint32Array(rs.length); rs.forEach((v, r) => { list[fill[v]++] = r; }); H.v3r = { start, list }; }
@@ -457,7 +502,20 @@ export function buildBody(H, p) {
   }else{const n0=bake(rawN,fit.scale,p.turn);nat=refine(H,n0);nat.p0=n0;}
   const s0=bake(rawS,fit.scale,.4*p.turn),sup=refine(H,s0);sup.p0=s0;
   const measurements={...fit.measurements};
-  const flat=ref.wall;
+  const flat=ref.wall, n1 = H.n1, mob = H.mob1;
+  const { baseN, side, edges, tris, origin } = chestFrame(H, flat);
+  // lax: how loose the envelope is. Tissue that has dropped and emptied its upper pole hangs from stretched skin.
+  const lax = clamp(.75 * p.sag + .25 * (1 - p.upper), 0, 1);
+  const sim = { n: n1, restN: nat.p1, restS: sup.p1, base: flat.p1, baseN, mob, side, lax, edges, tris, origin, tip: H.tip, areola: p.areola === undefined ? 0 : areolaRadius(p) };
+  return { sim, nat, sup, flat, measurements };
+}
+
+// The chest wall, its normals and the simulation topology are shared by every
+// shape of one body. Callers treat these arrays as read-only.
+const chestFrames = new WeakMap();
+function chestFrame(H, flat) {
+  const cached = chestFrames.get(flat);
+  if (cached && cached.faces === H.faces1 && cached.mob === H.mob1 && cached.tip === H.tip) return cached;
   const n1 = H.n1, all1 = Uint32Array.from({ length: n1 }, (_, i) => i);
   const baseN = new Float32Array(3 * n1); accumulateNormals(H.faces1, null, flat.p1, baseN, all1);
   const side = new Int8Array(n1); for (let i = 0; i < n1; i++) side[i] = flat.p1[3 * i] >= 0 ? 1 : -1;
@@ -471,10 +529,9 @@ export function buildBody(H, p) {
   }
   const origin = {};
   for (const s of [1, -1]) { const o = 3 * H.tip[s]; origin[s] = [flat.p1[o] - baseN[o] * .03, flat.p1[o + 1] - baseN[o + 1] * .03, flat.p1[o + 2] - baseN[o + 2] * .03]; }
-  // lax: how loose the envelope is. Tissue that has dropped and emptied its upper pole hangs from stretched skin.
-  const lax = clamp(.75 * p.sag + .25 * (1 - p.upper), 0, 1);
-  const sim = { n: n1, restN: nat.p1, restS: sup.p1, base: flat.p1, baseN, mob, side, lax, edges, tris, origin, tip: H.tip, areola: p.areola === undefined ? 0 : areolaRadius(p) };
-  return { sim, nat, sup, flat, measurements };
+  const frame = { faces: H.faces1, mob, tip: H.tip, baseN, side, edges, tris, origin };
+  chestFrames.set(flat, frame);
+  return frame;
 }
 
 // A MakeHuman garment follows the body: every vertex is a weighted point of three level-0 body vertices plus an offset.
@@ -537,6 +594,19 @@ function innerChart(H,shape) {
 export function closestSkinVertex(H, P, x, y, z, seed) {
   const {faces3,vf3}=H;
   let v=H.skinSeeds.get(seed)??seed,o=3*v,best=(x-P[o])**2+(y-P[o+1])**2+(z-P[o+2])**2;
+  const flat=packedFaces(faces3);
+  if(flat)for(;;){
+    const previous=v;
+    for(let j=vf3.start[previous];j<vf3.start[previous+1];j++){
+      const f=4*vf3.list[j];
+      for(let c=0;c<4;c++){
+        const k=flat[f+c];if(k<0)break;
+        o=3*k;const d=(x-P[o])**2+(y-P[o+1])**2+(z-P[o+2])**2;
+        if(d<best){best=d;v=k;}
+      }
+    }
+    if(previous===v)return v;
+  }
   for(;;){
     const previous=v;
     for(let j=vf3.start[previous];j<vf3.start[previous+1];j++)for(const k of faces3[vf3.list[j]]){
@@ -547,6 +617,10 @@ export function closestSkinVertex(H, P, x, y, z, seed) {
   }
 }
 
+function unstrappedRows(cage,mob) {
+  if(cage.unstrappedMob!==mob){cage.unstrapped=Uint8Array.from(cage.seeds,v=>1-smooth(.12,.5,mob[v])===0);cage.unstrappedMob=mob;}
+  return cage.unstrapped;
+}
 // The cloth solver carries the control cage, while the visible fabric is subdivided.
 // Correct the cage only where samples of that smoothed cloth cut into this body shape.
 export function fitWornGarment(H, G, shape, out = new Float32Array(3 * G.n), {strapsOnly=false}={}) {
@@ -572,16 +646,26 @@ export function fitWornGarment(H, G, shape, out = new Float32Array(3 * G.n), {st
   const P=shape.p3, {faces3,vf3}=H;
   const bridge=strapsOnly?null:innerChart(H,shape);
   const p=new Vector3(), tri=new Triangle(), closest=new Vector3(), normal=new Vector3(), hit=new Vector3();
+  const topRight=shape.p1[3*H.tip[1]+1], topLeft=shape.p1[3*H.tip[-1]+1], band=G.profile==='band';
+  // A strap weight is a finite height ramp times this mobility factor. Where the
+  // factor is zero, a finite height alone settles that the sample is no strap.
+  const unstrapped=strapsOnly && !band && Number.isFinite(topRight) && Number.isFinite(topLeft) ? unstrappedRows(cage,H.mob1) : null;
   for(let pass=0;pass<3;pass++) {
     let largest=0;
     for(let i=0;i<S.n;i++) {
       const start=S.rowStart[i], end=S.rowStart[i+1];
-      p.set(0,0,0);
-      for(let j=start;j<end;j++) {
-        const o=3*S.col[j], w=S.w[j]; p.x+=w*out[o]; p.y+=w*out[o+1]; p.z+=w*out[o+2];
+      let x=0,y=0,z=0;
+      if(unstrapped && unstrapped[i]) {
+        for(let j=start;j<end;j++)y+=S.w[j]*out[3*S.col[j]+1];
+        if(Number.isFinite(y))continue;
+        y=0;
       }
-      const top=shape.p1[3*H.tip[p.x>=0?1:-1]+1];
-      const strap=G.profile==='band'?0:smooth(top+.025,top+.065,p.y)*(1-smooth(.12,.5,H.mob1[seeds[i]]));
+      for(let j=start;j<end;j++) {
+        const o=3*S.col[j], w=S.w[j]; x+=w*out[o]; y+=w*out[o+1]; z+=w*out[o+2];
+      }
+      p.set(x,y,z);
+      const top=p.x>=0?topRight:topLeft;
+      const strap=band?0:smooth(top+.025,top+.065,p.y)*(1-smooth(.12,.5,H.mob1[seeds[i]]));
       if(strapsOnly && strap<=0)continue;
       // Walk only the connected donor patch. This keeps an underarm seam on the torso
       // and keeps a cup on its own breast when opposite surfaces come close.

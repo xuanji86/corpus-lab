@@ -42,7 +42,9 @@ export class Soft {
     // skin between each point and where it is fixed to the chest (shortest way over the surface): what there is to stretch
     this.span = new Float32Array(n).fill(1e9); for (const i of this.statics) this.span[i] = 0;
     { const R = g.restN, len = Float32Array.from(this.ea, (a, e) => { const b = this.eb[e]; return Math.hypot(R[3 * a] - R[3 * b], R[3 * a + 1] - R[3 * b + 1], R[3 * a + 2] - R[3 * b + 2]); }), S = this.span;
-      for (let pass = 0, moved = true; moved && pass < 200; pass++) { moved = false; for (let e = 0; e < ne; e++) { const a = this.ea[e], b = this.eb[e], l = len[e]; if (S[a] + l < S[b]) { S[b] = S[a] + l; moved = true; } else if (S[b] + l < S[a]) { S[a] = S[b] + l; moved = true; } } } }
+      // A stored sum can round up, so the test may keep rewriting equal values. A pass
+      // that changes no stored value repeats forever: stop there, with the same result.
+      for (let pass = 0, changed = true; changed && pass < 200; pass++) { changed = false; for (let e = 0; e < ne; e++) { const a = this.ea[e], b = this.eb[e], l = len[e]; if (S[a] + l < S[b]) { const old = S[b]; S[b] = S[a] + l; if (S[b] !== old) changed = true; } else if (S[b] + l < S[a]) { const old = S[a]; S[a] = S[b] + l; if (S[a] !== old) changed = true; } } } }
     this.kS = [1, 1];
     this.origin = g.origin;
     this.pins = null; this.pusher = null; this.squeeze = null; this.awake = 2; this.speed = 0;

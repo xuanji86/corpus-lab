@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { applyRows } from './subdiv.js';
 import { clothStencil } from './cup-surface.js';
-import { accumulateNormals } from './human.js';
+import { accumulateNormals, packedFaces } from './human.js';
 import { projectFingerPads } from './soft.js';
 import { applyStrainShader, measureStrain } from './strain.js';
 
@@ -359,12 +359,17 @@ export class BraView {
       box.expandByScalar(.065); // upper cup and strap near the gathering hand
     }
     let penetrating = false;
-    const firstFit = !this.fitted;
+    const firstFit = !this.fitted, slack = bra.bandFit==='loose' || bra.bandFit==='open';
+    // An empty box holds no finite point. With an affine inverse, a finite
+    // sample stays finite, so distant samples can be skipped before transforming.
+    const ie = inverse.elements, skipFar = !firstFit && !slack && box.isEmpty() &&
+      ie[3] === 0 && ie[7] === 0 && ie[11] === 0 && ie[15] === 1 && ie.every(Number.isFinite);
+    const flat = packedFaces(faces3);
     for (let i = 0; i < A.n; i++) {
       let v = skinVertex[i]; if (v < 0) continue;
       const o = 3*i;
+      if (skipFar && !this.nearSkin[i] && Number.isFinite(mid[o]) && Number.isFinite(mid[o+1]) && Number.isFinite(mid[o+2])) continue;
       clothPoint.fromArray(mid,o).applyMatrix4(inverse);
-      const slack=bra.bandFit==='loose' || bra.bandFit==='open';
       if (!firstFit && !slack && !this.nearSkin[i] && !box.containsPoint(clothPoint)) continue;
       let attached=true;
       if (bra.state !== 'on') {
@@ -375,7 +380,19 @@ export class BraView {
       let best = (x-skin[3*v])**2 + (y-skin[3*v+1])**2 + (z-skin[3*v+2])**2;
       // Walk the live surface from the last closest point. Staying on connected
       // faces prevents a cup edge from snapping onto the opposite breast or arm.
-      for (;;) {
+      if (flat) for (;;) {
+        const old = v;
+        for (let q = vf3.start[old]; q < vf3.start[old+1]; q++) {
+          const f = 4*vf3.list[q];
+          for (let c = 0; c < 4; c++) {
+            const k = flat[f+c]; if (k < 0) break;
+            const j = 3*k, d = (x-skin[j])**2 + (y-skin[j+1])**2 + (z-skin[j+2])**2;
+            if (d < best) { best = d; v = k; }
+          }
+        }
+        if (v === old) break;
+      }
+      else for (;;) {
         const old = v;
         for (let q = vf3.start[old]; q < vf3.start[old+1]; q++) {
           const face = faces3[vf3.list[q]];
@@ -423,31 +440,34 @@ export class BraView {
           point.fromArray(mid,3*v).applyMatrix4(inv);
           if (Math.hypot(point.x-cx,point.y-cy) < .075 && Math.abs(point.z-cz) < .06) near[v]=1;
         }
-        patch = { faces:this.faces.filter(f=>f.every(v=>near[v])), relative:new Map() };
-        for (let v=0; v<near.length; v++) if (near[v]) patch.relative.set(v,new THREE.Vector3());
+        const verts=[];
+        for (let v=0; v<near.length; v++) if (near[v]) verts.push(v);
+        patch = { faces:this.faces.filter(f=>f.every(v=>near[v])), verts:Uint32Array.from(verts), relative:new Float64Array(3*near.length) };
         this.frontCups.set(side,patch);
       }
-      for (const [v,q] of patch.relative) {
-        q.fromArray(mid,3*v).applyMatrix4(inv); q.x-=cx; q.y-=cy; q.z-=cz;
+      // Cloth positions relative to the apex, in body space, indexed by cloth vertex.
+      const R=patch.relative;
+      for (const v of patch.verts) {
+        point.fromArray(mid,3*v).applyMatrix4(inv); R[3*v]=point.x-cx; R[3*v+1]=point.y-cy; R[3*v+2]=point.z-cz;
       }
       let top=-Infinity, influence=0;
-      const weight=q=>Math.exp(-(q.x*q.x+q.y*q.y)/.0008);
+      const weight=v=>Math.exp(-(R[3*v]*R[3*v]+R[3*v+1]*R[3*v+1])/.0008);
       for (const f of patch.faces) {
-        const a=patch.relative.get(f[0]);
+        const a=3*f[0], ax=R[a], ay=R[a+1], az=R[a+2];
         for(let k=1;k+1<f.length;k++){
-          const b=patch.relative.get(f[k]), c=patch.relative.get(f[k+1]);
-          const dx=b.x-a.x, dy=b.y-a.y, ex=c.x-a.x, ey=c.y-a.y, det=dx*ey-dy*ex;
+          const b=3*f[k], c=3*f[k+1];
+          const dx=R[b]-ax, dy=R[b+1]-ay, ex=R[c]-ax, ey=R[c+1]-ay, det=dx*ey-dy*ex;
           if(det<=1e-12)continue;
-          const u=(a.y*ex-a.x*ey)/det, v=(a.x*dy-a.y*dx)/det, w=1-u-v;
+          const u=(ay*ex-ax*ey)/det, v=(ax*dy-ay*dx)/det, w=1-u-v;
           if(Math.min(u,v,w)<-1e-6)continue;
-          const z=a.z*w+b.z*u+c.z*v;
-          if(z>top){top=z;influence=weight(a)*w+weight(b)*u+weight(c)*v;}
+          const z=az*w+R[b+2]*u+R[c+2]*v;
+          if(z>top){top=z;influence=weight(f[0])*w+weight(f[k])*u+weight(f[k+1])*v;}
         }
       }
       if(top>=.0015 || top<-.04 || influence<.05)continue;
       const lift=(.0015-top)/influence, e=bodyMatrix.elements;
-      for(const [v,q] of patch.relative) {
-        const d=lift*weight(q), o=3*v;
+      for(const v of patch.verts) {
+        const d=lift*weight(v), o=3*v;
         mid[o]+=e[8]*d;mid[o+1]+=e[9]*d;mid[o+2]+=e[10]*d;
       }
     }
