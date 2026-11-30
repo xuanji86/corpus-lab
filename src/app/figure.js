@@ -411,6 +411,8 @@ function updateBody(dt) {
 // tissue, the cloth, the cuffs and their pressure): writeReaction() adds the refined offsets to the drawn
 // skin, Legwear bends its fabric with the skin it lies on (Legwear.warp), the picking proxy and the
 // loose-garment leg collider (followLegs) move with them, and a grip on moving legwear holds its place.
+// The soft tissue of the buttocks and thighs (low) is drawn through the same offsets: its rest follows the
+// posture (followPosture), and its lag behind it joins the refined offsets.
 // zero: the last full write had no posture (only the lower tissue moved the legs)
 const react = { pose: null, warp: null, version: 0, written: false, zero: false, armsOut: false, stale: false, rest: null, last: new Float64Array(9) };
 const reactPose = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
@@ -534,6 +536,27 @@ function placeLow() {
   let first = Infinity, last = -1;
   for (const v of corners) for (let q = H.v3r.start[v]; q < H.v3r.start[v + 1]; q++) { first = Math.min(first, H.v3r.list[q]); last = Math.max(last, H.v3r.list[q]); }
   lowState.rows = { start: first, count: last - first + 1 };
+  // the reaction entries under the tissue (followPosture)
+  const under = new Set(); for (const i of low.active) for (let k = H.S1.rowStart[i]; k < H.S1.rowStart[i + 1]; k++) if (R.at[H.S1.col[k]] >= 0) under.add(R.at[H.S1.col[k]]);
+  lowState.entries = Uint32Array.from(under); lowState.D0 = new Float32Array(3 * H.n0); lowState.posed = false;
+}
+// The pull reaction's posture moves the legs under the tissue (its level-0 offsets, drawn by writeReaction).
+// Each step the tissue's rest moves with them, so it lags and swings as it does when the whole body moves;
+// its displacement from that rest is what writeReaction adds to the posture.
+function followPosture() {
+  const pose = react.pose, R0 = low.g.restN, L = low.restL;
+  if (!pose) {
+    if (lowState.posed) for (const i of low.active) { const o = 3 * i; L[o] = R0[o]; L[o + 1] = R0[o + 1]; L[o + 2] = R0[o + 2]; }
+    lowState.posed = false; return;
+  }
+  const D = lowState.D0, S = H.S1;
+  reactionOffsets(H, pose, D, lowState.entries);
+  for (const i of low.active) {
+    let x = 0, y = 0, z = 0;
+    for (let k = S.rowStart[i]; k < S.rowStart[i + 1]; k++) { const c = 3 * S.col[k], w = S.w[k]; x += w * D[c]; y += w * D[c + 1]; z += w * D[c + 2]; }
+    const o = 3 * i; L[o] = R0[o] + x; L[o + 1] = R0[o + 1] + y; L[o + 2] = R0[o + 2] + z;
+  }
+  lowState.posed = true;
 }
 // The lower tissue alone moved, over legs otherwise at rest (react.zero): only its own skin is rewritten.
 function writeLow(W) {
@@ -726,6 +749,7 @@ export function beginFrame() { changes.skin = changes.cloth = changes.lower = ch
 export function stepBody(STEP) {
   const moving = updateBody(STEP);
   if (moving) { soft.wake(1); low?.wake(1); }
+  if (low) followPosture();
   const target = bra.support, rate = 11 - 5 * Math.min(1.2, params.size);
   for (let s = 0; s < 2; s++) supDisplay[s] += (target[s] - supDisplay[s]) * (1-Math.exp(-STEP*rate));
   if (soft.setSupport(supDisplay[0], supDisplay[1])) { strainRestDirty = true; changes.skin = true; }

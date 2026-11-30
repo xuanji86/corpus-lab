@@ -77,10 +77,10 @@ try {
     await evaluate(`${OUTFITS[outfit].map(([g, v]) => choose(g, v)).join(';')}; ${legs ? `__lab.setLegs(${JSON.stringify(legs)});` : ''} __lab.tick(300, 1/120); 0`);
   }
   const TOOLS = { push: '#toolPush', hold: '#toolHold', squeeze: '#toolSqueeze' };
-  // Step until the tissue is asleep (at most 10 s); with the time it took.
+  // Step until the tissue is asleep and the body back from any pull reaction (at most 10 s); with the time it took.
   async function settle() {
     let t = 0;
-    for (; t < 10 && !await evaluate('__lab.low.awake <= 0'); t += .5) await tick(60);
+    for (; t < 10 && !await evaluate('__lab.low.awake <= 0 && !__lab.reaction.drawn'); t += .5) await tick(60);
     return { ...await evaluate('slp.rest()'), seconds: t };
   }
   const results = [];
@@ -127,6 +127,26 @@ try {
     assert.equal(under, 0, outfit + ': fabric drawn under the swinging skin');
     assert.ok(settled.asleep && !settled.on && settled.rows && settled.residual === 0 && settled.seconds < 5, outfit + ': the bounce must settle exactly at rest. ' + JSON.stringify(settled));
     console.log(outfit, 'bounce: peak', peak.toFixed(2), 'mm at', (peakAt * 2 / 120).toFixed(2), 's, fabric vertices checked', checked, ', under skin', under, ', asleep exactly at rest', (1 + settled.seconds).toFixed(1), 's after the bounce');
+  }
+  if (!only) {
+    // a pull on the stocking: the body reacts (app/reflex.js) and the buttocks and thighs follow it
+    await dress('stockings');
+    await evaluate('click("#toolPinch"); slp.camera("thigh", 0, 1.3); __lab.tick(2, 1/120); slp.remember(); 0');
+    const grip = await evaluate('slp.stocking()');
+    await mouse('down', grip); await tick(4);
+    let swing = 0, posed = 0, under = 0;
+    for (let i = 1; i <= 24; i++) {
+      await mouse("move", { x: grip.x + 3 * i, y: grip.y - i }); await tick(4);
+      const m = await evaluate('({ ...slp.swing(), posed: __lab.reflex.posture.left })'); swing = Math.max(swing, m.disp); posed = Math.max(posed, m.posed); under = Math.max(under, m.under);
+    }
+    await tick(60); await mouse("up", { x: grip.x + 72, y: grip.y - 24 });
+    for (let k = 0; k < 30; k++) { await tick(2); const m = await evaluate('slp.swing()'); swing = Math.max(swing, m.disp); under = Math.max(under, m.under); }
+    if (shots) await capture('stockings-pull-rebound');
+    const settled = await settle();
+    assert.ok(posed > .3 && swing > .5, 'A strong stocking pull must make the body react and the tissue follow. ' + JSON.stringify({ posed, swing }));
+    assert.equal(under, 0, 'Fabric drawn under the reacting, swinging skin');
+    assert.ok(settled.asleep && !settled.on && !settled.drawn && settled.rows, 'After the pull everything must come back to rest. ' + JSON.stringify(settled));
+    console.log('stocking pull: reaction weight', posed.toFixed(2), '· tissue swing', swing.toFixed(2), 'mm · fabric under skin', under, '· back at rest');
   }
   if (shots && !only) {
     // side views, and two lower-body presets from behind and the side
@@ -192,6 +212,16 @@ function setupSoftLowerProbe() {
         }
       }
       return 1000 * most;
+    },
+    // a visible point of the left stocking 13 cm below its top, toward the front
+    stocking() {
+      const g = l.legwear.get('sheer-stockings'), P = g.pos, height = g.tops[0] - .13;
+      const ids = Array.from({ length: g.asset.n }, (_, i) => i).filter(i => P[3 * i] > .02).sort((a, b) => Math.abs(P[3 * a + 1] - height) - .3 * P[3 * a + 2] - Math.abs(P[3 * b + 1] - height) + .3 * P[3 * b + 2]);
+      for (const i of ids) {
+        const w = g.mesh.localToWorld(g.drawnPoint(i, new T.Vector3())), p = pixel(w), hit = l.pickAt(p.x, p.y);
+        if (hit?.kind === 'legwear' && hit.layer === 'sheer-stockings' && document.elementFromPoint(p.x, p.y) === canvas) return p;
+      }
+      throw Error('No visible stocking');
     },
     // whether lower wear lies over the soft part (then only a press reaches it)
     covered(part) {

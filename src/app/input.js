@@ -75,7 +75,8 @@ function midpoint() {
 }
 export function updateToolHint() {
   const framing = view.getFraming();
-  let text=framing==='lower' ? '向下拉袜口或腰边，向外扯可撕开' : toolHints[tool];
+  // a press goes through the lower wear to the tissue: only the other tools pull at it
+  let text=framing==='lower' && tool!=='push' ? '向下拉袜口或腰边，向外扯可撕开' : toolHints[tool];
   if(framing==='lower' && [...figure.legwear.values()].some(g=>g.mesh.visible && g.tears))
     text='在「下装」里点已穿的同款可复原';
   if (drag?.kind==='legwear') {
