@@ -18,12 +18,144 @@
 // (world vertical projected onto the surface), so highlights stretch into the
 // long soft band typical of stockings. The knit is drawn as jersey loops whose
 // contrast fades to its mean once a loop is smaller than a pixel.
+//
+// Patterned hose (fishnet, lace) is knitted as a tube: a fixed number of wales
+// around the leg and courses running down it. measureTube recovers those tube
+// coordinates from the worn mesh, so the pattern wraps without a seam, its cells
+// widen with the leg (large at the thigh, small at the ankle) and follow the
+// stocking round the heel to the toe. The shader measures the cells against the
+// rendered surface, so the body's stretch and a live pull open the mesh further.
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
 import { fitGarment } from './human.js';
 import { applyRows } from './subdiv.js';
 
 const WALE = .00065, COURSE = .00048; // metres per loop, slightly enlarged so close views resolve them
+
+// cells: repeats around a 36 cm calf (kept on every figure: a fuller leg stretches the same knit);
+// yarn: half-width in metres; ply: twists per cell side. Lace: hexagonal tulle cells, motif every 25 cells.
+export const HOSE_PATTERNS = {
+  none: null,
+  small: { net: 1, cells: 72, yarn: .00027, ply: 4 },
+  medium: { net: 1, cells: 40, yarn: .00037, ply: 7 },
+  large: { net: 1, cells: 22, yarn: .0005, ply: 11 },
+  lace: { net: 2, cells: 200, yarn: .00006, ply: 0 },
+};
+const CALF = .36, DENSITY = .30 + 2.75 * .65 * .65; // circumference of a square cell; the density the yarn widths are given at
+// The pattern starts below the welt each asset's texture draws (lace top, waistband): the texture v
+// where it turns plain, and a second v for the u range of a panel whose band was laid out lower
+// (the pantyhose's centre panel). Above the toe the yarn is reinforced (geodesic metres from its tip).
+const WELT = { 'sheer-stockings': [.8275, 0, 0, 0], 'pantyhose-01': [.8625, .532, .663, .845] }, TOE = .045;
+
+const NET_COMMON = `
+uniform float uNetCells, uNetYarn, uNetPly; uniform vec4 uNetWelt; varying vec3 vNet0, vNet1; varying vec2 vNetEdge;`;
+// In: diffuseColor with the sheer knit's alpha. Out: diffuseColor, and for later chunks netTilt (a
+// tangent lean of the normal), netYarnDir (the surface gradient across the top yarn, for its
+// anisotropic glint) and netGaps (how much of the sheer knit's between-fibre glint remains).
+const NET_FRAGMENT = `
+  vec3 netTilt = vec3( 0.0 ), netYarnDir = vec3( 0.0 );
+  float netGaps = 1.0;
+  if ( uShowStrain < 0.5 ) {
+    vec3 vNet = vNetEdge.y < 0.0 ? vNet1 : vNet0;
+    vec3 n = normalize( vNormal ), px = dFdx( - vViewPosition ), py = dFdy( - vViewPosition );
+    vec3 r1 = cross( py, n ), r2 = cross( n, px );
+    float det = dot( px, r1 );
+    det = abs( det ) < 1e-14 ? 1e-14 : det;
+    // Wales: the angle about the tube's axis, differentiated analytically so its wrap leaves no seam.
+    float rr = max( dot( vNet.xy, vNet.xy ), 1e-12 );
+    vec2 c = uNetCells * vec2( atan( vNet.y, vNet.x ) * 0.15915494, vNet.z );
+    vec2 cx = uNetCells * vec2( ( vNet.x * dFdx( vNet.y ) - vNet.y * dFdx( vNet.x ) ) / rr * 0.15915494, dFdx( vNet.z ) );
+    vec2 cy = uNetCells * vec2( ( vNet.x * dFdy( vNet.y ) - vNet.y * dFdy( vNet.x ) ) / rr * 0.15915494, dFdy( vNet.z ) );
+    vec3 gu = ( r1 * cx.x + r2 * cy.x ) / det, gv = ( r1 * cx.y + r2 * cy.y ) / det; // cells per metre of the drawn surface
+    float pxM = max( length( px ), length( py ) );
+    // Yarn half-width: the density slider thickens it, stretch (the body's and a live pull) thins it,
+    // and a round cord seen obliquely covers more of the surface behind it.
+    float yarnW = uNetYarn * sqrt( uDensity / ${DENSITY.toFixed(6)} ) * inversesqrt( max( vStretch, 0.25 ) * ( 1.0 + clamp( vStrain, 0.0, 1.0 ) ) )
+      * inversesqrt( max( abs( dot( n, normalize( vViewPosition ) ) ), 0.2 ) );
+    float welt = vMapUv.x > uNetWelt.y && vMapUv.x < uNetWelt.z ? uNetWelt.w : uNetWelt.x;
+    float mask = ( 1.0 - smoothstep( welt - fwidth( vMapUv.y ), welt, vMapUv.y ) ) * smoothstep( 0.0, 0.002, vNetEdge.x );
+    float cover, shade = 1.0, res;
+    #if HOSE_NET == 1
+      // Fishnet: two families of diagonal yarns, a = u + v and b = u - v, knotted where they cross.
+      float a = c.x + c.y, b = c.x - c.y;
+      vec3 ga = gu + gv, gb = gu - gv;
+      float la = max( length( ga ), 1e-6 ), lb = max( length( gb ), 1e-6 );
+      float fa = max( abs( cx.x + cx.y ) + abs( cy.x + cy.y ), 1e-6 ), fb = max( abs( cx.x - cx.y ) + abs( cy.x - cy.y ), 1e-6 );
+      float wa = yarnW * la, wb = yarnW * lb, sa = fract( a + 0.5 ) - 0.5, sb = fract( b + 0.5 ) - 0.5;
+      res = 1.0 - smoothstep( 0.3, 0.6, max( fa, fb ) );
+      float ca = 1.0 - smoothstep( wa - 0.5 * fa, wa + 0.5 * fa, abs( sa ) );
+      float cb = 1.0 - smoothstep( wb - 0.5 * fb, wb + 0.5 * fb, abs( sb ) );
+      vec3 ta = ga / la, tb = gb / lb;
+      float cosab = clamp( dot( ta, tb ), -0.95, 0.95 );
+      float na = sa / la, nb = sb / lb;
+      vec3 toNode = ( ( na - cosab * nb ) * ta + ( nb - cosab * na ) * tb ) / ( 1.0 - cosab * cosab );
+      float knotR = 1.75 * yarnW, knotD = length( toNode );
+      float ck = 1.0 - smoothstep( knotR - pxM, knotR + pxM, knotD );
+      // Below a pixel per cell the net is its mean coverage: no moire, no shimmer.
+      float mean = 1.0 - ( 1.0 - min( 2.0 * wa, 1.0 ) ) * ( 1.0 - min( 2.0 * wb, 1.0 ) );
+      cover = 0.97 * mix( mean, max( 1.0 - ( 1.0 - ca ) * ( 1.0 - cb ), ck ), res );
+      // Round, plied cords: the normal leans across the yarn on top and domes over the knot.
+      float ha = clamp( sa / max( wa, 1e-5 ), -1.0, 1.0 ), hb = clamp( sb / max( wb, 1e-5 ), -1.0, 1.0 );
+      bool aTop = abs( ha ) < abs( hb );
+      float h = aTop ? ha : hb;
+      vec3 across = ( aTop ? ta : tb ) * h, along = aTop ? tb - ta * cosab : ta - tb * cosab;
+      float twist = sin( 6.2831853 * uNetPly * ( aTop ? b : a ) ) * ( 1.0 - h * h );
+      float knot = smoothstep( 1.1 * knotR, 0.55 * knotR, knotD );
+      netTilt = res * mix( 0.8 * across + 0.2 * twist * normalize( along ), 0.8 * toNode / knotR, knot );
+      netYarnDir = res * ( 1.0 - knot ) * ( aTop ? ta : tb );
+      shade = mix( 1.0, mix( 0.55 + 0.45 * sqrt( 1.0 - h * h ), 1.0, knot ) * ( 1.0 + 0.06 * twist ), res );
+    #else
+      // Lace: hexagonal tulle of fine threads, with corded flowers, buds and a vine worked into it.
+      vec2 hs = vec2( 1.0, 1.7320508 );
+      vec4 hc = floor( vec4( c, c - vec2( 0.5, 1.0 ) ) / hs.xyxy ) + 0.5;
+      vec4 hq = vec4( c - hc.xy * hs, c - ( hc.zw + 0.5 ) * hs );
+      vec2 q = abs( dot( hq.xy, hq.xy ) < dot( hq.zw, hq.zw ) ? hq.xy : hq.zw );
+      float toThread = 0.5 - max( dot( q, hs * 0.5 ), q.x );
+      float f = max( abs( cx.x ) + abs( cy.x ), abs( cx.y ) + abs( cy.y ) ) + 1e-6; // cells per pixel
+      float tw = yarnW * length( gu );
+      res = 1.0 - smoothstep( 0.25, 0.6, f );
+      float tulle = mix( 1.0 - pow( max( 1.0 - 2.0 * tw, 0.0 ), 2.0 ), 1.0 - smoothstep( tw - 0.5 * f, tw + 0.5 * f, toThread ), res );
+      // Motifs on a brick repeat (25 cells, so 8 round the leg), each flower turned and sized by its own hash.
+      const float K = 25.0, KV = 22.0;
+      float row = floor( c.y / KV ), shift = mod( row, 2.0 ) * 0.5 * K;
+      float hash = fract( sin( mod( floor( ( c.x - shift ) / K ), 8.0 ) * 12.9898 + row * 78.233 ) * 43758.5453 );
+      vec2 m = vec2( mod( c.x - shift, K ) - 0.5 * K, c.y - ( row + 0.5 ) * KV );
+      float ang = atan( m.y, m.x ) + 1.2566 * hash, rad = length( m ), R = 5.6 + 1.4 * hash;
+      float dFlower = rad - R * ( 0.42 + 0.58 * sqrt( abs( cos( 2.5 * ang ) ) ) ), dHeart = rad - 0.26 * R;
+      vec2 bm = vec2( abs( m.x ) - 0.5 * K, m.y );
+      float dBud = length( bm ) - 2.6 * ( 0.55 + 0.45 * pow( abs( cos( 1.5 * atan( bm.y, bm.x ) + 1.5708 ) ), 0.7 ) );
+      float wave = 6.2831853 / K, amp = 3.8;
+      float dVine = abs( m.y - amp * sin( wave * m.x ) ) * inversesqrt( 1.0 + pow( amp * wave * cos( wave * m.x ), 2.0 ) );
+      vec2 lq = vec2( abs( m.x ) - 0.25 * K - 0.6, m.y * sign( m.x ) - amp - 1.6 );
+      lq = mat2( 0.83, 0.56, -0.56, 0.83 ) * lq;
+      float dLeaf = ( length( lq / vec2( 0.95, 2.3 ) ) - 1.0 ) * 0.95;
+      float aa = 0.5 * f, cord = 5.0 * tw;
+      float inFlower = 1.0 - smoothstep( -aa, aa, dFlower ), inBud = 1.0 - smoothstep( -aa, aa, dBud );
+      float inLeaf = 1.0 - smoothstep( -aa, aa, dLeaf ), inHeart = 1.0 - smoothstep( -aa, aa, dHeart );
+      // Cloth-stitch fill: a fine grid, denser than the tulle; each petal and leaf keeps an open vein.
+      float fs = 3.0 * f, grid = min( abs( fract( 3.0 * c.x ) - 0.5 ), abs( fract( 3.0 * c.y ) - 0.5 ) );
+      float cloth = mix( 0.59, 1.0 - smoothstep( 0.18 - 0.5 * fs, 0.18 + 0.5 * fs, grid ), 1.0 - smoothstep( 0.25, 0.6, fs ) );
+      float vein = ( 1.0 - smoothstep( 0.18 - aa, 0.18 + aa, rad * abs( sin( 2.5 * ang ) ) / 2.5 ) ) * step( 0.36 * R, rad ) * step( rad, 0.8 * R );
+      vein = max( vein * inFlower, inLeaf * ( 1.0 - smoothstep( 0.15 - aa, 0.15 + aa, abs( lq.x ) ) ) * step( abs( lq.y ), 1.7 ) );
+      float fill = max( max( inFlower, inBud ), inLeaf ) * ( 0.55 + 0.35 * cloth ) * ( 1.0 - 0.6 * vein );
+      float outside = 1.0 - max( max( inFlower, inBud ), inLeaf );
+      float cords = max( max( 1.0 - smoothstep( cord - aa, cord + aa, abs( dFlower ) ), 1.0 - smoothstep( cord - aa, cord + aa, abs( dHeart ) ) ),
+        max( max( 1.0 - smoothstep( 0.8 * cord - aa, 0.8 * cord + aa, abs( dBud ) ), 1.0 - smoothstep( 0.7 * cord - aa, 0.7 * cord + aa, abs( dLeaf ) ) ),
+          ( 1.0 - smoothstep( 0.8 * cord - aa, 0.8 * cord + aa, dVine ) ) * outside ) );
+      cover = max( max( tulle, fill ), max( cords, 0.95 * inHeart ) );
+      // The cords stand proud of the tulle.
+      float relief = cords * 1.6 * cord / max( length( gu ), 1e-6 ) * smoothstep( 1.0, 3.0, cord / f );
+      netTilt = - ( r1 * dFdx( relief ) + r2 * dFdy( relief ) ) / det;
+      netTilt *= min( 1.0, 0.8 * inversesqrt( max( dot( netTilt, netTilt ), 1e-8 ) ) );
+      shade = 1.0 - 0.1 * fill * ( 1.0 - cords );
+    #endif
+    // Pantyhose: the two leg tubes are sewn up the centre.
+    float seam = 1.0 - smoothstep( 0.0011 - pxM, 0.0011 + pxM, abs( vNetEdge.y ) );
+    diffuseColor.a = max( mix( diffuseColor.a, cover, mask ), 0.95 * seam );
+    diffuseColor.rgb *= mix( 1.0, shade, mask );
+    netTilt *= mask * ( 1.0 - seam ); netYarnDir *= mask * ( 1.0 - seam );
+    netGaps = 1.0 - mask * res;
+  }`;
 
 // layer: the Legwear under construction (refined pattern, fitted rest, density and strain uniforms, runs).
 export function makeHosieryMaterial(layer, geometry, { map, normalMap }) {
@@ -34,17 +166,20 @@ export function makeHosieryMaterial(layer, geometry, { map, normalMap }) {
     side: THREE.FrontSide, transparent: true, depthWrite: false, alphaTest: .015,
   });
   const uniforms = { uDensity: layer.density, uKnit: { value: new THREE.Vector2(perU / WALE, perV / COURSE) } };
+  const net = { uNetCells: { value: 1 }, uNetYarn: { value: 0 }, uNetPly: { value: 0 }, uNetWelt: { value: new THREE.Vector4(...WELT[layer.asset.id] ?? [2, 0, 0, 0]) } };
+  m.userData.hosiery = { layer, net };
   m.onBeforeCompile = shader => {
+    const kind = m.defines.HOSE_NET ?? 0;
     applyStrainShader(shader, layer.strainUniform);
-    Object.assign(shader.uniforms, uniforms);
+    Object.assign(shader.uniforms, uniforms, kind ? net : {});
     shader.vertexShader = patchShader(shader.vertexShader, [
-      ['#include <common>', '#include <common>\nattribute float aStretch; varying float vStretch;'],
-      ['#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch;'],
+      ['#include <common>', '#include <common>\nattribute float aStretch; varying float vStretch;' + (kind ? '\nattribute vec3 aNet0, aNet1; attribute vec2 aNetEdge; varying vec3 vNet0, vNet1; varying vec2 vNetEdge;' : '')],
+      ['#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch;' + (kind ? '\nvNet0 = aNet0; vNet1 = aNet1; vNetEdge = aNetEdge;' : '')],
     ], 'hosiery');
     shader.fragmentShader = patchShader(shader.fragmentShader, [
       ['#include <common>', `#include <common>
 uniform float uDensity; uniform vec2 uKnit; varying float vStretch;
-float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }`],
+float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` + (kind ? NET_COMMON : '')],
       ['#include <map_fragment>', `#include <map_fragment>
   // Jersey loops: two yarn legs per stitch lean into a V; courses stagger slightly.
   vec2 knit = vMapUv * uKnit;
@@ -58,7 +193,7 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }`]
   diffuseColor.rgb *= mix( 1.0, 0.9 + 0.2 * yarn, resolved );
   float depth = - log( max( 1.0 - diffuseColor.a, 1e-4 ) ) * uDensity * 0.8;
   depth *= loops / ( max( vStretch, 0.25 ) * pow( 1.0 + clamp( vStrain, 0.0, 1.0 ), 1.5 ) );
-  diffuseColor.a = uShowStrain > 0.5 ? 0.96 : 1.0 - exp( - depth );`],
+  diffuseColor.a = uShowStrain > 0.5 ? 0.96 : 1.0 - exp( - depth );` + (kind ? NET_FRAGMENT : '')],
       ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
   #ifdef USE_SHEEN
     material.sheenColor *= 0.4 + 0.6 * diffuseColor.rgb; // dyed fibre: a black knit glints grey, not silver
@@ -77,15 +212,140 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }`]
     float faceOn = diffuseColor.a;
     diffuseColor.a = 1.0 - pow( 1.0 - min( faceOn, 0.9999 ), 1.0 / facing );
     // Fibres reflect where they are, but a glancing highlight reads across the gaps too.
-    outgoingLight += totalSpecular * ( inversesqrt( max( diffuseColor.a, 0.02 ) ) - 1.0 );
+    outgoingLight += totalSpecular * ( inversesqrt( max( diffuseColor.a, 0.02 ) ) - 1.0 )${kind ? ' * netGaps' : ''};
   }
   #include <opaque_fragment>`],
+      ...kind ? [
+        ['#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+  normal = normalize( normal * sqrt( max( 1.0 - dot( netTilt, netTilt ), 0.0 ) ) + netTilt );`],
+        ['#include <lights_fragment_begin>', `
+  // The yarn on top glints along its own length.
+  if ( dot( netYarnDir, netYarnDir ) > 1e-8 ) {
+    vec3 t = cross( normal, netYarnDir );
+    if ( dot( t, t ) > 1e-8 ) { material.anisotropyT = normalize( t ); material.anisotropyB = cross( normal, material.anisotropyT ); }
+  }
+  #include <lights_fragment_begin>`],
+      ] : [],
     ], 'hosiery');
     layer.runs?.shader(shader);
   };
-  m.customProgramCacheKey = () => 'hosiery-sheer';
+  m.customProgramCacheKey = () => 'hosiery-sheer' + (m.defines.HOSE_NET ? '-net' + m.defines.HOSE_NET : '');
   geometry.setAttribute('aStretch', new THREE.BufferAttribute(stretch, 1));
   return m;
+}
+
+// Pattern ('none', 'small', 'medium', 'large', 'lace') and gloss (0 matte, .5 as modelled, 1 glossy).
+export function setHosieryLook(layer, { pattern = 'none', gloss = .5 }) {
+  const m = layer.mesh.material, { net } = m.userData.hosiery, p = HOSE_PATTERNS[pattern] ?? null;
+  if (p && !layer.mesh.geometry.attributes.aNet0) measureTube(layer);
+  const kind = p?.net ?? 0;
+  if ((m.defines.HOSE_NET ?? 0) !== kind) {
+    if (kind) m.defines.HOSE_NET = kind; else delete m.defines.HOSE_NET;
+    m.needsUpdate = true;
+  }
+  if (p) { net.uNetCells.value = p.cells; net.uNetYarn.value = p.yarn; net.uNetPly.value = p.ply; }
+  // Below .5 toward a matte microfibre, above toward a wet-look glossy nylon; .5 is exactly the modelled knit.
+  const toward = (matte, modelled, glossy) => gloss < .5 ? matte + (modelled - matte) * gloss / .5 : modelled + (glossy - modelled) * (gloss - .5) / .5;
+  m.roughness = toward(.62, .36, .18);
+  m.specularIntensity = toward(.22, .5, 1);
+  m.sheen = toward(.45, .3, .22);
+  m.sheenRoughness = toward(.75, .5, .32);
+  m.anisotropy = toward(.45, .7, .8);
+}
+
+// Tube coordinates of the knit, per render vertex (computed once, the first time a pattern is chosen).
+// Courses are the geodesic depth below the top edge; the centroid of each course traces the tube's
+// axis (down the leg, round the heel, along the foot) and carries a frame without twist. Wales are
+// the angle about that axis, so a whole number of cells closes round the leg without a seam.
+// aNet0 / aNet1: (x, y) about the axis in that frame and the course position (square cells on a 36 cm
+// calf, slightly taller than wide below it), for the tube on +x and on -x. Pantyhose are two leg tubes
+// sewn up the centre, so each fragment takes the tube on its own side of x = 0.
+// aNetEdge: metres above the reinforced toe, and the rest x.
+function measureTube(layer) {
+  const F = layer.fine, P = layer.fineWorn, n = F.n, src = layer.src, BIN = .004;
+  const next = Array.from({ length: n }, () => []), uses = new Map();
+  const link = (a, b) => { const l = Math.hypot(P[3 * a] - P[3 * b], P[3 * a + 1] - P[3 * b + 1], P[3 * a + 2] - P[3 * b + 2]); next[a].push(b, l); next[b].push(a, l); };
+  for (const f of F.faces) {
+    for (let k = 0; k < f.length; k++) {
+      const a = f[k], b = f[(k + 1) % f.length], key = Math.min(a, b) * n + Math.max(a, b);
+      if (!uses.has(key)) link(a, b);
+      uses.set(key, (uses.get(key) ?? 0) + 1);
+    }
+    if (f.length === 4) { link(f[0], f[2]); link(f[1], f[3]); } // diagonals: graph distance then strays less from the true geodesic
+  }
+  // Dijkstra from the open top edge (the only boundary of a stocking or pantyhose).
+  const depth = new Float64Array(n).fill(Infinity), heap = [];
+  const push = (d, v) => { heap.push([d, v]); for (let i = heap.length - 1; i > 0;) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+  const pop = () => {
+    const top = heap[0], last = heap.pop();
+    if (heap.length) { heap[0] = last; for (let i = 0; ;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (r < heap.length && heap[r][0] < heap[m][0]) m = r; if (m === i) break; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } }
+    return top;
+  };
+  for (const [key, count] of uses) if (count === 1) for (const v of [Math.floor(key / n), key % n]) if (depth[v]) { depth[v] = 0; push(0, v); }
+  while (heap.length) {
+    const [d, v] = pop(); if (d > depth[v]) continue;
+    const list = next[v];
+    for (let k = 0; k < list.length; k += 2) { const e = d + list[k + 1], u = list[k]; if (e < depth[u]) { depth[u] = e; push(e, u); } }
+  }
+  // Graph paths still zigzag over irregular patches (the instep): relax the courses toward their neighbours' mean.
+  for (let pass = 0, tmp = new Float64Array(n); pass < 40; pass++) {
+    for (let v = 0; v < n; v++) {
+      const list = next[v]; if (!depth[v] || !Number.isFinite(depth[v])) { tmp[v] = depth[v]; continue; }
+      let s = 0, w = 0; for (let k = 0; k < list.length; k += 2) { const u = list[k]; if (Number.isFinite(depth[u])) { s += depth[u]; w++; } }
+      tmp[v] = w ? .5 * depth[v] + .5 * s / w : depth[v];
+    }
+    depth.set(tmp);
+  }
+  const bins = Math.ceil(Math.max(...depth.filter(Number.isFinite)) / BIN) + 2;
+  const tubes = [0, 1].map(side => {
+    const sum = new Float64Array(4 * bins), on = v => (P[3 * v] < 0) === Boolean(side);
+    let deepest = 0;
+    for (let v = 0; v < n; v++) if (on(v) && Number.isFinite(depth[v])) {
+      const i = Math.round(depth[v] / BIN) * 4; deepest = Math.max(deepest, depth[v]);
+      sum[i] += P[3 * v]; sum[i + 1] += P[3 * v + 1]; sum[i + 2] += P[3 * v + 2]; sum[i + 3]++;
+    }
+    // Course centroids, gaps filled from the nearest course, then smoothed over ~3.6 cm.
+    let centre = Array.from({ length: bins }, (_, i) => sum[4 * i + 3] ? new THREE.Vector3(sum[4 * i], sum[4 * i + 1], sum[4 * i + 2]).divideScalar(sum[4 * i + 3]) : null);
+    for (let i = 0; i < bins; i++) if (!centre[i]) centre[i] = (centre.slice(0, i).reverse().find(Boolean) ?? centre.slice(i).find(Boolean)).clone();
+    const smooth = list => list.map((_, i) => { const s = new THREE.Vector3(); let w = 0; for (let k = -4; k <= 4; k++) { const j = i + k; if (j >= 0 && j < bins) { s.add(list[j]); w++; } } return s.divideScalar(w); });
+    centre = smooth(smooth(centre));
+    const axis = smooth(centre.map((c, i) => new THREE.Vector3().subVectors(centre[Math.min(i + 1, bins - 1)], centre[Math.max(i - 1, 0)]))).map(a => a.normalize());
+    // A frame carried down the axis without twist, starting from the front.
+    const ref = [], other = [];
+    for (let i = 0; i < bins; i++) {
+      const r = (i ? ref[i - 1].clone() : new THREE.Vector3(0, 0, 1)), a = axis[i];
+      ref.push(r.addScaledVector(a, -a.dot(r)).normalize());
+      other.push(new THREE.Vector3().crossVectors(a, ref[i]).multiplyScalar(side ? -1 : 1));
+    }
+    // Course girth sets the course spacing: taller cells where the knit is narrower, like a worn net.
+    const girth = new Float64Array(bins), seen = new Float64Array(bins), d = new THREE.Vector3();
+    for (let v = 0; v < n; v++) if (on(v) && Number.isFinite(depth[v])) {
+      const i = Math.round(depth[v] / BIN); d.fromArray(P, 3 * v).sub(centre[i]);
+      girth[i] += Math.hypot(d.dot(ref[i]), d.dot(other[i])); seen[i]++;
+    }
+    const course = new Float64Array(bins);
+    for (let i = 0, last = CALF; i + 1 < bins; i++) {
+      if (seen[i]) last = 2 * Math.PI * girth[i] / seen[i];
+      course[i + 1] = course[i] + BIN / Math.sqrt(Math.max(last, .05) / CALF) / CALF;
+    }
+    return { centre, ref, other, course, deepest };
+  });
+  const nets = [new Float32Array(3 * src.length), new Float32Array(3 * src.length)], edge = new Float32Array(2 * src.length);
+  const p = new THREE.Vector3(), c = new THREE.Vector3(), r = new THREE.Vector3(), o = new THREE.Vector3();
+  src.forEach((v, i) => {
+    const d = Number.isFinite(depth[v]) ? depth[v] : 0, t = Math.min(d / BIN, bins - 1.001), k = Math.floor(t), f = t - k;
+    p.fromArray(P, 3 * v);
+    tubes.forEach((tube, side) => {
+      c.lerpVectors(tube.centre[k], tube.centre[k + 1], f); r.lerpVectors(tube.ref[k], tube.ref[k + 1], f); o.lerpVectors(tube.other[k], tube.other[k + 1], f);
+      c.subVectors(p, c);
+      nets[side].set([c.dot(r), c.dot(o), tube.course[k] + (tube.course[k + 1] - tube.course[k]) * f], 3 * i);
+    });
+    edge.set([tubes[P[3 * v] < 0 ? 1 : 0].deepest - d - TOE, P[3 * v]], 2 * i);
+  });
+  const g = layer.mesh.geometry;
+  g.setAttribute('aNet0', new THREE.BufferAttribute(nets[0], 3));
+  g.setAttribute('aNet1', new THREE.BufferAttribute(nets[1], 3));
+  g.setAttribute('aNetEdge', new THREE.BufferAttribute(edge, 2));
 }
 
 // Per render vertex area stretch against the standard figure, and the metres
