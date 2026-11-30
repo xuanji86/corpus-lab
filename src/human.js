@@ -209,6 +209,7 @@ export function prepareHuman(j) {
   // Render order: the reshapable (wide) vertices first, then the skin a pull reaction moves (legs, then
   // forearms), then the rest; each upload stays one contiguous range.
   H.reaction = j.reaction && H.n0 === j.pos.length / 3 && Number.isFinite(j.feetY) ? prepareReaction(H, j.reaction) : null;
+  H.legAsset = j.legShapes && H.reaction ? j.legShapes.ends : null; // decoded on first use: legShapes(H)
   const moved = H.reaction?.normalMask, turned = H.reaction?.armMask, groups = [0, 0, 0, 0];
   const group = v => H.wide3.mask[v] ? 0 : moved?.[v] ? 1 : turned?.[v] ? 2 : 3;
   for (let old = 0; old < count; old++) groups[group(src[old])]++;
@@ -388,8 +389,131 @@ export function applyBodyStyle(H, id, asset) {
     asset.reaction.pullRight?.length===standard.reaction.right0.length ?
     {...standard.reaction,pull:spreadPull(standard.reaction.idx.length,standard.reaction.pullAt,standard.reaction.pull0,own),
       right:spreadPull(standard.reaction.idx.length,standard.reaction.rightAt,standard.reaction.right0,asset.reaction.pullRight)} : null;
+  view.legAsset=view.reaction && standard.legAsset && asset.legShapes ? asset.legShapes.ends : null;
   refineBase(view);
   setBodyMeasurements(view,asset,SHIFT_Y+vertical);
+  return view;
+}
+
+// ---- lower-body sliders (tools/build-body.mjs: LEG_SHAPES, legEnds) --------------------------------
+// Each slider runs -1..1 between two ends built against the posed body: level-0 offsets, how far the
+// soles move (leg length), the moved joint markers and the change of the full-load pull reaction.
+export const LEG_KEYS = ['hips', 'buttocks', 'thigh', 'calf', 'length'];
+export const LEG_PRESETS = {
+  standard:  { hips: 0, buttocks: 0, thigh: 0, calf: 0, length: 0 },
+  hourglass: { hips: .6, buttocks: .5, thigh: .2, calf: 0, length: .2 },
+  pear:      { hips: .9, buttocks: .4, thigh: .8, calf: .3, length: -.3 },
+  athletic:  { hips: -.2, buttocks: .7, thigh: .3, calf: .6, length: .3 },
+  slim:      { hips: -.6, buttocks: -.5, thigh: -.8, calf: -.6, length: .4 },
+};
+// The ends of body.json or of a style file (integers, 10 µm; a style's are differences from `base`), dense.
+function legEnds(H, ends, base = null) {
+  const m = H.reaction.idx.length, moved = new Uint8Array(H.n0), out = {};
+  const add = (gaps, ints, into, n) => {
+    for (let j = 0, k = 0; j < gaps.length; j++) {
+      k += gaps[j]; if (!(k < n) || !Number.isFinite(ints[3 * j] + ints[3 * j + 1] + ints[3 * j + 2])) throw new Error('Invalid lower-body shape entry ' + k);
+      for (let c = 0; c < 3; c++) into[3 * k + c] += ints[3 * j + c] * 1e-5;
+    }
+    return into;
+  };
+  for (const key of LEG_KEYS) out[key] = ends[key].map((e, s) => {
+    const b = base?.[key][s], d = add(e.idx, e.d, b ? b.d.slice() : new Float32Array(3 * H.n0), H.n0), landmarks = { ...b?.landmarks };
+    for (const [name, v] of Object.entries(e.landmarks)) landmarks[name] = v.map((x, c) => x * 1e-5 + (landmarks[name]?.[c] ?? 0));
+    for (let i = 0; i < H.n0; i++) if (d[3 * i] || d[3 * i + 1] || d[3 * i + 2]) moved[i] = 1;
+    return { d, landmarks, feet: e.feet * 1e-5 + (b?.feet ?? 0), pull: add(e.pull.at, e.pull.d, b ? b.pull.slice() : new Float32Array(3 * m), m),
+      right: add(e.pullRight.at, e.pullRight.d, b ? b.right.slice() : new Float32Array(3 * m), m) };
+  });
+  out.moved = Uint32Array.from(moved.keys()).filter(i => moved[i]);
+  return out;
+}
+// Per side: the vertices that turn with the forearm at the elbow and their share (the pull reaction's),
+// and the hip and thigh vertices within 4 cm of the hand: [vertex, horizontal direction to the nearest
+// hand point, that point's distance from the elbow].
+const clearances = new WeakMap();
+function handClearance(H) {
+  if (clearances.has(H)) return clearances.get(H);
+  const R = H.reaction, P = H.base0, L = H.landmarks, out = [];
+  for (const [side, wrist, elbow] of [[1, 'leftWrist', 'leftElbow'], [-1, 'rightWrist', 'rightElbow']]) {
+    const c = L[elbow].position, top = L[wrist].position[1], arm = [], share = [], hand = [], near = [];
+    for (let k = 0; k < R.idx.length; k++) {
+      const v = R.idx[k], w = side * P[3 * v] > 0 ? R.arm[side > 0 ? k : R.mirror[k]] : 0; if (!w) continue;
+      arm.push(v); share.push(w); if (w > .95 && P[3 * v + 1] < top + .01) hand.push(v);
+    }
+    for (let v = 0; v < H.n0; v++) {
+      const o = 3 * v, y = P[o + 1]; if (H.arm0[v] >= .05 || side * P[o] <= 0 || y < top - .25 || y > top + .08) continue;
+      let best = .04 ** 2, q = -1;
+      for (const h of hand) { const d = (P[3 * h] - P[o]) ** 2 + (P[3 * h + 1] - y) ** 2 + (P[3 * h + 2] - P[o + 2]) ** 2; if (d < best) { best = d; q = h; } }
+      if (q < 0) continue;
+      const dx = P[3 * q] - P[o], dz = P[3 * q + 2] - P[o + 2], l = Math.hypot(dx, dz) || 1;
+      near.push([v, dx / l, dz / l, Math.hypot(P[3 * q] - c[0], P[3 * q + 1] - c[1], P[3 * q + 2] - c[2])]);
+    }
+    out.push({ arm: Uint32Array.from(arm), share: Float32Array.from(share), near, elbow: c, wrist });
+  }
+  clearances.set(H, out);
+  return out;
+}
+// The decoded slider ends of a body (any view of a style; null without them).
+const decodedEnds = new WeakMap();
+export function legShapes(H) {
+  const ends = H.legAsset, standard = H.standard;
+  if (!ends) return null;
+  if (!decodedEnds.has(ends)) decodedEnds.set(ends, legEnds(standard, ends, ends === standard.legAsset ? null : legShapes(standard)));
+  return decodedEnds.get(ends);
+}
+// The body with lower-body slider values (legs: { hips, buttocks, thigh, calf, length }, each -1..1; zero
+// or missing keeps the shape): each end's offsets by the slider's share, opposing skin kept from crossing
+// the mirror plane (the buttock cleft), and the whole body set back on the floor after a change of leg length.
+// All zero returns the body itself. Shares the topology, bindings and caches keyed on them, like a body style.
+const legViews = new WeakMap();
+export function withLegs(H, legs) {
+  const src = H.legSource ?? H, shapes = legShapes(src);
+  if (!shapes || !LEG_KEYS.some(k => legs?.[k])) return src;
+  const tag = LEG_KEYS.map(k => legs[k] || 0).join('/'), last = legViews.get(src);
+  if (last?.tag === tag) return last.view;
+  const base0 = src.base0.slice(), R = src.reaction, pull = R.pull.slice(), right = R.right.slice(), marks = {};
+  let feet = 0;
+  for (const key of LEG_KEYS) {
+    const s = clamp(legs[key] || 0, -1, 1); if (!s) continue;
+    const e = shapes[key][s > 0 ? 1 : 0], w = Math.abs(s);
+    for (let o = 0; o < base0.length; o++) base0[o] += w * e.d[o];
+    for (let o = 0; o < pull.length; o++) { pull[o] += w * e.pull[o]; right[o] += w * e.right[o]; }
+    for (const [name, v] of Object.entries(e.landmarks)) marks[name] = v.map((x, c) => w * x + (marks[name]?.[c] ?? 0));
+    feet += w * e.feet;
+  }
+  // As between the breasts (buildBody): the last few millimetres toward the mirror plane compress smoothly.
+  for (const v of shapes.moved) {
+    const o = 3 * v, x0 = src.base0[o], side = Math.sign(x0); if (!side) continue;
+    const gap = Math.min(.006, .35 * Math.abs(x0)), d = side * base0[o];
+    if (d < gap) base0[o] = side * gap * Math.exp(d / gap - 1);
+  }
+  // A hand hangs beside its hip and thigh: as far as any point of them comes nearer, the forearm swings
+  // away at the elbow (as under the pull reaction, figure.js), so the hand keeps its clearance.
+  for (const side of handClearance(src)) {
+    let turn = 0, ux = 0, uz = 0;
+    for (const [p, dx, dz, r] of side.near) {
+      const o = 3 * p, t = ((base0[o] - src.base0[o]) * dx + (base0[o + 2] - src.base0[o + 2]) * dz) / r;
+      if (t > turn) { turn = t; ux = dx; uz = dz; }
+    }
+    if (!turn) continue;
+    // toward the hand (ux, uz): about the horizontal axis (-uz, 0, ux) through the elbow
+    const c = side.elbow, ax = -uz, az = ux, swing = (P, o, w) => {
+      const a = w * turn, cs = Math.cos(a), sn = Math.sin(a), x = P[o] - c[0], y = P[o + 1] - c[1], z = P[o + 2] - c[2], d = (ax * x + az * z) * (1 - cs);
+      P[o] = c[0] + x * cs - az * y * sn + ax * d; P[o + 1] = c[1] + y * cs + (az * x - ax * z) * sn; P[o + 2] = c[2] + z * cs + ax * y * sn + az * d;
+    };
+    for (let j = 0; j < side.arm.length; j++) swing(base0, 3 * side.arm[j], side.share[j]);
+    const at = src.landmarks[side.wrist].position, wrist = marks[side.wrist] ??= [0, 0, 0], q = at.map((x, k) => x + wrist[k]);
+    swing(q, 0, 1); for (let k = 0; k < 3; k++) wrist[k] = q[k] - at[k];
+  }
+  for (let o = 1; o < base0.length; o += 3) base0[o] -= feet;
+  const view = { ...src, base0, legs: Object.fromEntries(LEG_KEYS.map(k => [k, legs[k] || 0])), legSource: src, reaction: { ...R, pull, right } };
+  refineBase(view);
+  view.landmarks = Object.fromEntries(Object.entries(src.landmarks).map(([name, { vertex, position }]) =>
+    [name, { vertex, position: position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? feet : 0)) }]));
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
+  view.bounds = { min, max, height: max[1] - min[1] };
+  view.pelvisY = view.landmarks.pelvis?.position[1] ?? src.pelvisY;
+  legViews.set(src, { tag, view });
   return view;
 }
 

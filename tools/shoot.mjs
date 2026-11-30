@@ -67,7 +67,36 @@ POSE.push(
   ['bare-front', desktop, `${pick('bodyStyles', 'standard')}`, 2500],
   ['bare-front', desktop, '__lab.bra.release(); __lab.tick(600, 1/120); click("[data-view=front]")'],
   ['bare-armpit', desktop, aim('[.13,.26,0]', 55, -5, .7)]);
-const shots = process.argv[4] === 'pose' ? POSE : VIEWS;
+// The lower-body sliders:   node tools/shoot.mjs <url> <outDir> legs
+// Each slider end on the standard body, each preset on every style (front, back, side), two outfits on
+// four shapes, and the groove under the brief leg openings on and off up close.
+const square = { width: 1000, height: 1000, deviceScaleFactor: 1, mobile: false };
+const LEG_PRESET_VALUES = { standard: [0, 0, 0, 0, 0], hourglass: [.6, .5, .2, 0, .2], pear: [.9, .4, .8, .3, -.3], athletic: [-.2, .7, .3, .6, .3], slim: [-.6, -.5, -.8, -.6, .4] };
+const legs = v => `__lab.setLegs(${JSON.stringify(Object.fromEntries(['hips', 'buttocks', 'thigh', 'calf', 'length'].map((k, i) => [k, v[i] ?? 0])))})`;
+// one fixed camera for every shape, so changes of girth and length read directly
+const views = (name, setup, settle) => [['front', 0], ['back', 180], ['side', 90]].map(([v, yaw], i) => [name + '-' + v, square, (i ? '' : setup + '; ') + aim('[0,-.21,0]', yaw, 2, 3.4), i ? 400 : settle]);
+// the left leg opening of the briefs up close: its rearmost, outermost and foremost point
+const hem = (pick, yaw, dist) => aim(`(()=>{const S=__lab.legwear.get('sport-briefs').cuffPressure.segments.filter(s=>s.side>0);return Array.from(S.reduce((a,s)=>${pick}?s:a).A).map((v,i)=>v+(i===1?-.01:0));})()`, yaw, -4, dist);
+const LEGS = [['ui-build', square, `${pick('bodyStyles', 'standard')}; panelToggle.click(); click("[data-tab=build]")`, 2500],
+  ['ui-phone-build', phone, `click("[data-tab=build]"); document.body.classList.contains("panel-closed") && panelToggle.click(); click('#legPresets [data-v="pear"]')`, 1200],
+  ['ui-phone-build-end', phone, 'document.querySelector("#panel .scroll").scrollTop=380'],
+  ['slider-panel-closed', square, 'closePanel.click()', 800], // the canvas resize would reframe the next shot
+  ...views('slider-standard-0', `${pick('hoseChoices', 'none')}; ${legs([])}`, 800)];
+['hips', 'buttocks', 'thigh', 'calf', 'length'].forEach((k, i) => { for (const s of [-1, 1]) LEGS.push(...views(`slider-${k}-${s > 0 ? 'max' : 'min'}`, legs(Object.assign([0, 0, 0, 0, 0], { [i]: s })), 800)); });
+for (const style of ['standard', 'full', 'mature']) {
+  LEGS.push([`preset-${style}-loaded`, square, pick('bodyStyles', style), 2500]); // the new style reframes the view once loaded
+  for (const [preset, v] of Object.entries(LEG_PRESET_VALUES)) LEGS.push(...views(`preset-${style}-${preset}`, legs(v), 800));
+}
+LEGS.push(['outfit-standard-loaded', square, pick('bodyStyles', 'standard'), 2500]);
+for (const [outfit, hose] of [['stockings', 'sheer-stockings'], ['pantyhose', 'pantyhose-01']]) for (const [shape, v] of [['default', []], ['pear', LEG_PRESET_VALUES.pear], ['all-max', [1, 1, 1, 1, 1]], ['all-min', [-1, -1, -1, -1, -1]]])
+  LEGS.push([`outfit-${outfit}-${shape}-front`, square, `${pick('briefChoices', 'sport-briefs')}; ${pick('hoseChoices', hose)}; ${legs(v)}; ` + aim('[0,-.21,0]', 0, 2, 3.4), 1500],
+    [`outfit-${outfit}-${shape}-back`, square, aim('[0,-.21,0]', 180, 2, 3.4)], [`outfit-${outfit}-${shape}-thighs`, square, aim(thighs, 25, -8, .8)]);
+for (const [shape, v] of [['default', []], ['full-hips', [1, 1, 1, 0, 0]]]) for (const on of [true, false])
+  LEGS.push([`groove-${shape}-${on ? 'on' : 'off'}-back`, square, `${pick('hoseChoices', 'none')}; ${legs(v)}; __lab.setLegOpeningMarks(${on}); ${hem('s.A[2]<a.A[2]', 175, .34)}`, 1200],
+    [`groove-${shape}-${on ? 'on' : 'off'}-side`, square, hem('s.A[0]>a.A[0]', 95, .34)], [`groove-${shape}-${on ? 'on' : 'off'}-front`, square, hem('s.A[2]>a.A[2]', 15, .34)]);
+// [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
+const picked = process.argv.slice(5), all = process.argv[4] === 'pose' ? POSE : process.argv[4] === 'legs' ? LEGS : VIEWS;
+const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]
 // Real pointer drags on each garment (frames driven by hand), from the front and three-quarter view:

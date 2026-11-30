@@ -1,7 +1,7 @@
 // Panel, toolbar, tabs and stage buttons: builds the choice chips and swatches and wires every control
 // to the figure / view / input / stage operations. Reflects state back through syncUI and the change notifications.
 import { US_CUPS } from '../cup-size.js';
-import { bodyBands, CUPS } from '../human.js';
+import { bodyBands, CUPS, LEG_KEYS, LEG_PRESETS } from '../human.js';
 import { setSideLight, onChange } from './stage.js';
 import * as figure from './figure.js';
 import * as view from './view.js';
@@ -12,6 +12,7 @@ const { params, lowerSelection, lowerDyes } = figure;
 const $ = id => document.getElementById(id);
 const SHAPE_NAMES = { round: '圆润', teardrop: '水滴', bell: '钟形', conical: '锥形', eastwest: '外扩', relaxed: '自然下垂' };
 const NIPPLE_NAMES = { protrude: '凸起', flat: '扁平', puffy: '乳晕隆起', inverted: '内陷', long: '长' };
+const LEG_NAMES = { standard: '标准', hourglass: '沙漏', pear: '梨形', athletic: '运动', slim: '纤细' };
 const AREOLA = ['#e2b2a8', '#d4958c', '#c07c74', '#a7655a', '#8a5444', '#6a3f31', '#4a2c22'];
 const SKINS = ['#f4dccb', '#ecc7ad', '#e0b293', '#c99572', '#a87452', '#83563a', '#5c3b27'];
 const BRAS = ['#23494d', 'print', '#1c1a1f', '#f1ece4', '#9b1b2c', '#e7a9b6', '#26406a', '#4b2c5c']; // 'print': the garment's own printed fabric
@@ -79,6 +80,11 @@ export function syncUI(sliders = true) {
   for (const [id, key] of [['areolaColors','areolaColor'], ['skins','skin']]) {
     document.querySelector('#' + id + ' input').value = params[key];
   }
+  for (const input of document.querySelectorAll('#panel input[type=range][data-leg]')) {
+    if (sliders) input.value = params.legs[input.dataset.leg];
+    input.setAttribute('aria-valuetext', showFill(input));
+  }
+  for (const b of document.querySelectorAll('#legPresets .chip')) b.setAttribute('aria-pressed', LEG_KEYS.every(k => LEG_PRESETS[b.dataset.v][k] === params.legs[k]));
 }
 
 // ---- builders ------------------------------------------------------------------
@@ -129,6 +135,10 @@ async function switchBody(id) {
   }
 }
 chips($('bodyStyles'), Object.fromEntries(Object.entries(figure.H.bodyStyles).map(([id,s])=>[id,s.label])), switchBody);
+chips($('legPresets'), LEG_NAMES, k => figure.setLegs(LEG_PRESETS[k]));
+for (const input of document.querySelectorAll('#panel input[type=range][data-leg]')) {
+  input.oninput = () => { figure.setLegs({ [input.dataset.leg]: +input.value }); syncUI(false); };
+}
 const bands=[32,34,36,38,40,42,44,46];
 const bodyBandGroup=$('bands'),allowed=bodyBands();
 chips(bodyBandGroup,Object.fromEntries(allowed.map(n=>[n,String(n)])),value=>{

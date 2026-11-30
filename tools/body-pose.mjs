@@ -81,10 +81,11 @@ export function symmetric(entries){return entries.flatMap(e=>e.bone.endsWith('.L
 // palm turned toward the thigh and the fingers loosely curled. Per body style:
 //   forearmOut  forearm off vertical, so the hand rests beside, not in, the thigh
 //   toeOut      each foot turned out about the vertical at the ankle
+//   legOut      each leg turned out at the hip (less adduction), the foot rolled back flat
 // The upper arm keeps the 11 degrees off vertical it had before the legs were posed:
 // the US band grading (withBand) avoids widening the ribs where the elbow sits, so
 // moving the elbow would change every graded torso and cup fit.
-export function restPose({forearmOut=4,toeOut=4}={}) {
+export function restPose({forearmOut=4,toeOut=4,legOut=0}={}) {
   const H=11*deg, O=forearmOut*deg, F=10*deg;
   return symmetric([
     {bone:'upperarm01.L', to:'lowerarm01.L', aim:[Math.sin(H),-Math.cos(H),0], extra:{'shoulder01.L':.3}},
@@ -97,6 +98,7 @@ export function restPose({forearmOut=4,toeOut=4}={}) {
     {bone:'upperleg02.L', axis:[0,0,-1], angle:6},
     {bone:'lowerleg01.L', axis:[0,0,1], angle:5},
     {bone:'foot.L', axis:[0,1,0], angle:toeOut},
+    ...(legOut?[{bone:'upperleg01.L', axis:[0,0,1], angle:legOut},{bone:'foot.L', axis:[0,0,-1], angle:legOut}]:[]),
     ...[2,3,4,5].flatMap(f=>[
       {bone:`finger${f}-1.L`, curl:6},{bone:`finger${f}-2.L`, curl:12},{bone:`finger${f}-3.L`, curl:6},
       {bone:`finger${f}-1.L`, spread:4*[0,1,.3,-.4,-1][f-1]}]),

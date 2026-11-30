@@ -5,6 +5,8 @@
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { graftPelvis } from './build-pelvis.mjs';
 import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry } from './body-pose.mjs';
+import { intrusion } from './pose-metrics.mjs';
+import { catmullClark, applyRows } from '../src/subdiv.js';
 const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
 const SCALE = .1; // decimetres -> metres
 
@@ -53,7 +55,17 @@ for(const sd of ['L','R']) {
   for(let i=0;i<wa.length;i++) armW[i]=Math.max(armW[i],Math.min(1,wa[i]));
 }
 const joint=rig.joint;
-export function morph(profile) {
+// Lower-body measures (MakeHuman measure/ and buttocks/ targets, CC0). A slider value s in -1..1
+// applies the decr target by -s*range[0] or the incr target by s*range[1]; leg length moves the
+// thigh and the shin together. The ends on the standard body (tools/check-legs.mjs prints all styles):
+// hip girth 85.5 / 93.0 / 102.1 cm, buttocks 1.4 cm flatter / 1.2 cm fuller, largest thigh girth
+// 48.5 / 51.8 / 56.3 cm, calf about -4 / +4.5 cm, hip joint 4.7 cm lower / higher above the floor.
+// Like the macros they act on the unposed donor, so the stance (and its moved knee and ankle
+// joints) carries them.
+export const LEG_SHAPES={hips:['measure-hips-circ'],buttocks:['buttocks-volume'],thigh:['measure-thigh-circ'],
+  calf:['measure-calf-circ'],length:['measure-upperleg-height','measure-lowerleg-height']};
+export const LEG_RANGE={hips:[.85,.5],buttocks:[1,.8],thigh:[1,.8],calf:[.45,.45],length:[.35,.25]};
+export function morph(profile,legs={}) {
   const points=donor.map(p=>p.slice()), blend=profile.blend??0, age=profile.age??0;
   applyTarget(points,'universal-female-young-averagemuscle-averageweight',1-blend);
   if(blend)applyTarget(points,'universal-female-'+profile.macro,blend);
@@ -61,6 +73,8 @@ export function morph(profile) {
     applyTarget(points,ethnicity+'-female-young',(1-age)/3);
     applyTarget(points,ethnicity+'-female-old',age/3);
   }
+  for(const [key,s] of Object.entries(legs))if(s)for(const name of LEG_SHAPES[key])
+    applyTarget(points,name+(s>0?'-incr':'-decr'),Math.abs(s)*LEG_RANGE[key][s>0?1:0]);
   return points;
 }
 const adjacency=donor.map(()=>[]);
@@ -71,14 +85,27 @@ const ramp=(a,b,x)=>{const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2
 // The style's static stance, then any further joint rotations (see tools/body-pose.mjs).
 // `extra` is a second pass: its axes and aims are in the stance's frame, and the
 // stance's own aims cannot undo a rotation it adds to a parent bone.
-export function adult(profile,extra=[]) {
-  const points=morph(profile);
-  poseVertices(points,rig,restPose(profile.pose));
+// How the stance makes room for lower-body slider values: each slider end's fit (endFit, below),
+// scaled by the slider and summed. Degrees of leg turn-out, decimetres of lift.
+const NO_FIT={abduct:0,lift:0};
+function legFit(profile,legs) {
+  let fit=NO_FIT;
+  for(const [key,s] of Object.entries(legs))if(s){
+    const end=endFit(profile,key,Math.sign(s));fit={...fit};
+    for(const k in fit)fit[k]+=Math.abs(s)*end[k];
+  }
+  return fit;
+}
+// legs: lower-body slider values (LEG_RANGE). fit: how the stance makes room for them (legFit).
+export function adult(profile,extra=[],legs={},fit=legFit(profile,legs)) {
+  const points=morph(profile,legs);
+  poseVertices(points,rig,restPose(fit.abduct?{...profile.pose,legOut:fit.abduct}:profile.pose));
   // A fuller chest meets the hanging upper arm below the armpit: flatten the arm's inner
   // skin against it. The armpit crease itself (within 10 cm of the shoulder) is left alone.
   const crease=joint(points,'upperarm01.L____head')[1]-1;
   pressOut(points,F,i=>points[i][1]<crease?ramp(.5,.9,upperArm[i]):0,
     i=>upperArm[i]<.05&&thighs[i]<.3&&points[i][1]<crease+.3,{clear:.025,reach:.2,adjacency});
+  if(fit.lift)for(let i=0;i<points.length;i++)points[i][1]-=fit.lift*thighs[i];
   if(extra.length)poseVertices(points,rig,extra);
   return points;
 }
@@ -337,6 +364,8 @@ for (const name of [...TARGETS,...['underbust','bust','waist'].map(key=>'measure
 }
 
 const meters=v=>+(v*SCALE).toFixed(5);
+const LANDMARK_BONES={pelvis:'root',leftHip:'upperleg01.L',rightHip:'upperleg01.R',leftKnee:'lowerleg01.L',rightKnee:'lowerleg01.R',leftAnkle:'foot.L',rightAnkle:'foot.R',
+  leftShoulder:'upperarm01.L',rightShoulder:'upperarm01.R',leftElbow:'lowerarm01.L',rightElbow:'lowerarm01.R',leftWrist:'wrist.L',rightWrist:'wrist.R'};
 function measurements(pos,posed) {
   const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
   let leftSole=-1,rightSole=-1;
@@ -347,8 +376,7 @@ function measurements(pos,posed) {
     else if(rightSole<0 || p[1]<pos[rightSole][1])rightSole=i;
   }
   const landmarks={};
-  for(const [name,bone]of Object.entries({pelvis:'root',leftHip:'upperleg01.L',rightHip:'upperleg01.R',leftKnee:'lowerleg01.L',rightKnee:'lowerleg01.R',leftAnkle:'foot.L',rightAnkle:'foot.R',
-    leftShoulder:'upperarm01.L',rightShoulder:'upperarm01.R',leftElbow:'lowerarm01.L',rightElbow:'lowerarm01.R',leftWrist:'wrist.L',rightWrist:'wrist.R'})) {
+  for(const [name,bone]of Object.entries(LANDMARK_BONES)) {
     const p=joint(posed,bone+'____head');
     let vertex=0,distance=Infinity;
     for(let i=0;i<nSkin;i++) {
@@ -389,9 +417,9 @@ function pack(posed,rest) {
 // joint rotations applied on top of it:
 //   bodyPositions('full',[{bone:'lowerleg01.L',bend:25}])
 // Subtract bodyPositions(id) for per-vertex offsets from the static stance.
-export function bodyPositions(id='standard',extra=[]) {
+export function bodyPositions(id='standard',extra=[],legs={}) {
   if(!Object.hasOwn(profiles,id))throw Error('Unknown body style: '+id);
-  const pos=pack(adult(profiles[id],extra),morph(profiles[id])), out=new Float64Array(3*pos.length);
+  const pos=pack(adult(profiles[id],extra,legs),morph(profiles[id],legs)), out=new Float64Array(3*pos.length);
   pos.forEach((p,i)=>{for(let k=0;k<3;k++)out[3*i+k]=p[k]*SCALE;});
   return out;
 }
@@ -419,10 +447,10 @@ export const bodyStyleIds=Object.keys(profiles);
 // 20° knee); store the half-load pose as well (quadratic blend) if the reaction must bend much further.
 export const PULL={tilt:3.5,flex:10,knee:20,twist:3,adduct:1}; // degrees
 const DEG=Math.PI/180; export const TAPER=[.02,.10]; // y (m): above this the waist blends into the still trunk
-const posedJoint=(id,bone)=>joint(adult(profiles[id]),bone+'____head').map(x=>x*SCALE);
-export function pullPose(id,plantar=0,p=PULL) {
+const posedJoint=(id,bone,legs={})=>joint(adult(profiles[id],[],legs),bone+'____head').map(x=>x*SCALE);
+export function pullPose(id,plantar=0,p=PULL,legs={}) {
   // the planted hip swings a little with the pelvis: turn that leg back so its foot stays put
-  const c=posedJoint(id,'spine05'), hip=posedJoint(id,'upperleg01.R'), ankle=posedJoint(id,'foot.R');
+  const c=posedJoint(id,'spine05',legs), hip=posedJoint(id,'upperleg01.R',legs), ankle=posedJoint(id,'foot.R',legs);
   const a=-p.tilt*DEG, dx=hip[0]-c[0], dy=hip[1]-c[1], slide=dx*Math.cos(a)-dy*Math.sin(a)-dx;
   const plant=-slide/Math.hypot(hip[0]-ankle[0],hip[1]-ankle[1])/DEG;
   return [
@@ -452,16 +480,17 @@ function mirrorMap(rest) {
   return out;
 }
 const smoothstep=(a,b,x)=>{const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t);};
-function pullField(id) {
-  const rest=bodyPositions(id), n=rest.length/3, feet=Math.min(...Array.from({length:n},(_,i)=>rest[3*i+1]));
-  const ankle=posedJoint(id,'foot.L'), foot=s=>Array.from({length:n},(_,i)=>i).filter(i=>s*rest[3*i]>0 && rest[3*i+1]<feet+.09);
+// legs: lower-body slider values; near: a known ankle angle to search around (degrees).
+function pullField(id,legs={},near=null) {
+  const rest=bodyPositions(id,[],legs), n=rest.length/3, feet=Math.min(...Array.from({length:n},(_,i)=>rest[3*i+1]));
+  const ankle=posedJoint(id,'foot.L',legs), foot=s=>Array.from({length:n},(_,i)=>i).filter(i=>s*rest[3*i]>0 && rest[3*i+1]<feet+.09);
   const fore=foot(1).filter(i=>rest[3*i+2]>ankle[2]+.03), planted=foot(-1);
   const lowest=(P,list)=>Math.min(...list.map(i=>P[3*i+1]));
   // forefoot on the floor: as low as the planted sole (the toe-down branch falls monotonically)
-  let lo=-20,hi=40,pos;
-  for(let k=0;k<22;k++){const m=(lo+hi)/2;pos=bodyPositions(id,pullPose(id,m));if(lowest(pos,fore)>lowest(pos,planted))lo=m;else hi=m;}
-  const plantar=+((lo+hi)/2).toFixed(3); pos=bodyPositions(id,pullPose(id,plantar));
-  const mirrored=bodyPositions(id,pullPose(id,plantar).map(mirrorEntry)), field=new Float64Array(3*n), right=new Float64Array(3*n);
+  let lo=near===null?-20:near-8,hi=near===null?40:near+8,pos;
+  for(let k=0;k<(near===null?22:16);k++){const m=(lo+hi)/2;pos=bodyPositions(id,pullPose(id,m,PULL,legs),legs);if(lowest(pos,fore)>lowest(pos,planted))lo=m;else hi=m;}
+  const plantar=+((lo+hi)/2).toFixed(3); pos=bodyPositions(id,pullPose(id,plantar,PULL,legs),legs);
+  const mirrored=bodyPositions(id,pullPose(id,plantar,PULL,legs).map(mirrorEntry),legs), field=new Float64Array(3*n), right=new Float64Array(3*n);
   for(let i=0;i<n;i++){const t=1-smoothstep(TAPER[0],TAPER[1],rest[3*i+1]);for(let k=0;k<3;k++){field[3*i+k]=t*(pos[3*i+k]-rest[3*i+k]);right[3*i+k]=t*(mirrored[3*i+k]-rest[3*i+k]);}}
   return {plantar,field,right,rest};
 }
@@ -505,7 +534,7 @@ const reaction=(()=>{
   const own=[...idx.keys()].filter(k=>idx[k]>=pelvis.start&&at.includes(k));
   const rights=id=>own.flatMap(k=>[0,1,2].map(c=>q(fields[id].right[3*idx[k]+c])));
   const right0=rights('standard'), right=id=>id==='standard'?right0:rights(id).map((d,j)=>d-right0[j]);
-  return {idx,mirror,pull,right,
+  return {idx,mirror,pull,right,at,own,q,
     asset:{pose:PULL,plantar:fields.standard.plantar,idx:idx.map((v,k)=>k?v-idx[k-1]:v),
       leg:idx.map(i=>share(legShare[i])),foot:idx.map(i=>share(footShare[i])),arm:idx.map(i=>share(armShare[i])),
       pullAt:at.map((k,j)=>j?k-at[j-1]:k),pull:standard,rightAt:own.map((k,j)=>j?k-own[j-1]:k),pullRight:right0}};
@@ -523,6 +552,80 @@ for(const [id,profile]of Object.entries(profiles)) {
   styleFiles.push([path.join(stylesDir,id+'.json'),data]);
   bodyStyles[id]={label:profile.label,url:'./public/bodies/'+id+'.json',feetY:meta.feetY,bounds:meta.bounds};
 }
+
+// ---- lower-body measures: room in the stance, and the slider ends shipped per style -----------------
+// A fuller thigh closes the gap between the legs: at each slider end the legs turn out at the hip until
+// the thighs keep the room they had (at most 9 mm: two hosiery layers and their cuffs, with a margin),
+// and a girth end that moved the soles (it moved the knee joints) sets the legs back on the style's
+// floor. Leg length keeps the soles where they land: the runtime (src/human.js: withLegs) stands the
+// whole body back on the floor, and swings each hand clear of the hip and thigh beside it.
+// lazy: fits are solved at single-slider ends and summed for combinations (tools/check-legs.mjs checks
+// every corner of the slider box); solve combined ends if a corner ever runs out of room.
+const fits=new Map(), fitRest=new Map();
+let surface1=null;
+function contacts(profile,legs,fit) {
+  surface1??=(()=>{const S=catmullClark(P.length,faces);return {S,leg:applyRows(S,Float32Array.from(leg),new Float32Array(S.n),1)};})();
+  const {S,leg:l1}=surface1, pos=pack(adult(profile,[],legs,fit),morph(profile,legs));
+  const P0=new Float32Array(3*pos.length);pos.forEach((p,i)=>{for(let k=0;k<3;k++)P0[3*i+k]=p[k]*SCALE;});
+  const thigh=intrusion(applyRows(S,P0,new Float32Array(3*S.n)),S.faces,i=>l1[i]>.6,i=>l1[i]< -.6);
+  let low=Infinity;for(let i=0;i<nSkin;i++)low=Math.min(low,pos[i][1]);
+  return {thigh:thigh.depth?-thigh.depth:thigh.gap,low};
+}
+function endFit(profile,key,sign) {
+  const tag=profile.label+key+sign;
+  if(fits.has(tag))return fits.get(tag);
+  if(!fitRest.has(profile))fitRest.set(profile,contacts(profile,{},NO_FIT));
+  const rest=fitRest.get(profile), legs={[key]:sign}, fit={...NO_FIT}, room=Math.min(rest.thigh,.009);
+  // the smallest turn-out (degrees, to 1/128 of 6) that leaves the thighs their room; under 0.3 mm none
+  if(contacts(profile,legs,fit).thigh<room-.0003){
+    let lo=0,hi=6;
+    for(let k=0;k<7;k++){fit.abduct=(lo+hi)/2;if(contacts(profile,legs,fit).thigh>=room)hi=fit.abduct;else lo=fit.abduct;}
+    fit.abduct=hi;
+  }
+  if(key!=='length')fit.lift=contacts(profile,legs,fit).low-rest.low;
+  fits.set(tag,fit);return fit;
+}
+// One style's slider ends for the runtime, each against the style's own stance (all integers, 10 µm):
+//   idx, d     the vertices the end moves (gaps between vertex numbers) and their offsets
+//   feet       how far the lowest sole moves (the runtime stands the body back on the floor)
+//   landmarks  offsets of the joint and sole markers that move
+//   pull, pullRight   {at: support entry gaps, d}: added to the style's full-load pull (src/human.js: reaction)
+//   plantar, fit      the pulled ankle's angle and how the stance made room (for the checks: seedLegFits)
+function legEnds(id,meta) {
+  const profile=profiles[id], rest=bodyPositions(id), restPosed=adult(profile), n=rest.length/3, {q,idx,at,own}=reaction;
+  const low=pos=>{let y=Infinity;for(let i=0;i<nSkin;i++)y=Math.min(y,pos[3*i+1]);return y;};
+  // floor: offsets whose components all stay under it (10 µm units) are left out
+  const sparse=(list,value,floor=1)=>{const gaps=[],d=[];let last=0;for(const k of list){const v=value(k);if(v.some(x=>Math.abs(x)>=floor)){gaps.push(k-last);last=k;d.push(...v);}}return {at:gaps,d};};
+  const pulled=new Uint8Array(n);for(const k of at)pulled[idx[k]]=1;
+  const chest=meta.landmarks.leftUnderbust.position[1]-.07;
+  const ends={}, log=[];
+  for(const key of Object.keys(LEG_SHAPES))ends[key]=[-1,1].map(sign=>{
+    const legs={[key]:sign}, posed=adult(profile,[],legs), pos=bodyPositions(id,[],legs);
+    // Nothing of the trunk from 7 cm under the underbust up moves (the targets fade out lower; posing
+    // leaves a 10 µm rounding there): the chest, its tissue and the upper garment stay exactly as they are.
+    const moved=sparse(Array.from({length:n},(_,i)=>i),i=>arm[i]<.05&&rest[3*i+1]>chest?[0,0,0]:[0,1,2].map(k=>q(pos[3*i+k]-rest[3*i+k])));
+    const landmarks={};
+    for(const [name,marker] of Object.entries(meta.landmarks)) {
+      const bone=LANDMARK_BONES[name], d=bone?[0,1,2].map(k=>q((joint(posed,bone+'____head')[k]-joint(restPosed,bone+'____head')[k])*SCALE)):
+        [0,1,2].map(k=>q(pos[3*marker.vertex+k]-rest[3*marker.vertex+k]));
+      if(d.some(Boolean))landmarks[name]=d;
+    }
+    const field=pullField(id,legs,fields[id].plantar), base=fields[id];
+    let dropped=0;for(let i=0;i<n;i++)if(!pulled[i])for(let k=0;k<3;k++)dropped=Math.max(dropped,Math.abs(field.field[3*i+k]));
+    const fit=endFit(profile,key,sign);
+    log.push(`${id} ${key}${sign>0?'+':'-'}: ${moved.at.length} vertices, feet ${(1000*(low(pos)-low(rest))).toFixed(1)} mm, plantar ${field.plantar}°, turn-out ${fit.abduct.toFixed(2)}°, lift ${(100*fit.lift).toFixed(2)} mm, pull outside its support ${(1000*dropped).toFixed(3)} mm`);
+    return {idx:moved.at,d:moved.d,feet:q(low(pos)-low(rest)),landmarks,plantar:field.plantar,fit,
+      pull:sparse(at,k=>[0,1,2].map(c=>q(field.field[3*idx[k]+c])-q(base.field[3*idx[k]+c])),3),
+      pullRight:sparse(own,k=>[0,1,2].map(c=>q(field.right[3*idx[k]+c])-q(base.right[3*idx[k]+c])),3)};
+  });
+  return {ends,log};
+}
+
+// Reuse the shipped fits instead of solving them again (tools/check-legs.mjs).
+export function seedLegFits(id,ends) {
+  for(const [key,pair] of Object.entries(ends))pair.forEach((e,s)=>fits.set(profiles[id].label+key+(s?1:-1),e.fit));
+}
+
 const out = {
   source: 'MakeHuman base and targets (CC0); Adult female genitalia remapped, MTKnife/MHteam (CC0 OBJ, AGPL3 binding). See CREDITS.md.',
   pelvis: { firstVertex:pelvis.start, skinSeeds:pelvis.seeds, posterior:pelvis.posterior },
@@ -537,6 +640,28 @@ const file = path.join(here, '..', 'public', 'body.json');
 export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
+  // The standard ends ship in body.json; a style file stores its own as differences from them
+  // (they differ mainly where the stance makes room differently).
+  // lazy: a style's pull differences under 0.25 mm are dropped (the full-load pull is itself a
+  // linear blend, ~3 mm off the arc at half load); keep them if the reaction must be exact per style.
+  const legLog=[], standardEnds=legEnds('standard',baseline);
+  out.legShapes={range:LEG_RANGE,ends:standardEnds.ends};legLog.push(...standardEnds.log);
+  const dense=({at,d})=>{const m=new Map();let k=0;at.forEach((g,j)=>{k+=g;m.set(k,d.slice(3*j,3*j+3));});return m;};
+  const minus=(a,b,floor=1)=>{
+    const A=dense(a),B=dense(b),keys=[...new Set([...A.keys(),...B.keys()])].sort((x,y)=>x-y),at=[],d=[];let last=0;
+    for(const k of keys){const v=[0,1,2].map(c=>(A.get(k)?.[c]??0)-(B.get(k)?.[c]??0));if(v.some(x=>Math.abs(x)>=floor)){at.push(k-last);last=k;d.push(...v);}}
+    return {at,d};
+  };
+  for (const [,data] of styleFiles) {
+    const {ends,log}=legEnds(data.id,data);legLog.push(...log);
+    data.legShapes={ends:Object.fromEntries(Object.entries(ends).map(([key,pair])=>[key,pair.map((e,s)=>{
+      const b=standardEnds.ends[key][s], moved=minus({at:e.idx,d:e.d},{at:b.idx,d:b.d}), landmarks={};
+      for(const name of new Set([...Object.keys(e.landmarks),...Object.keys(b.landmarks)])){
+        const v=[0,1,2].map(c=>(e.landmarks[name]?.[c]??0)-(b.landmarks[name]?.[c]??0));if(v.some(Boolean))landmarks[name]=v;
+      }
+      return {idx:moved.at,d:moved.d,feet:e.feet-b.feet,landmarks,plantar:e.plantar,fit:e.fit,pull:minus(e.pull,b.pull,25),pullRight:minus(e.pullRight,b.pullRight,25)};
+    })]))};
+  }
   // Serve the old complete file until its replacement is ready. Publish the index last.
   for (const [dest,data] of [...styleFiles,[file,out]]) {
     const tmp=dest+'.tmp-'+process.pid;
@@ -546,4 +671,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
   const bb = [0, 1, 2].map(k => [Math.min(...P.map(p => p[k])) * SCALE, Math.max(...P.map(p => p[k])) * SCALE].map(x => x.toFixed(3)));
   console.log(`pelvic detail vertices ${P.length-pelvis.start}; loose garment anchors ${pelvis.start-nSkin}; verts ${P.length} faces ${faces.length} caps ${JSON.stringify(caps)} bbox ${JSON.stringify(bb)} -> ${(fs.statSync(file).size / 1024).toFixed(0)} KB`);
   for (const [k, t] of Object.entries(targets)) console.log(' ', k.padEnd(24), t.idx.length);
+  for (const line of legLog) console.log(' ', line);
+  for (const [dest] of styleFiles) console.log(' ', path.basename(dest), (fs.statSync(dest).size / 1024).toFixed(0), 'KB');
 }

@@ -5,7 +5,7 @@ import {accumulateNormals,closestSkinVertex,fitWornGarment,reach} from './human.
 import {applyStrainShader,measureStrain} from './strain.js';
 import {getLegCollider} from './bra.js';
 import {splitBriefSeams,refinedSeams} from './legwear-tear.js';
-import {HosieryPressure} from './hosiery-pressure.js';
+import {HosieryPressure,BriefPressure,releasePressure} from './hosiery-pressure.js';
 import {makeHosieryMaterial} from './hosiery-material.js';
 
 const loader=new THREE.TextureLoader(), maps=new Map();
@@ -310,7 +310,8 @@ export class Legwear {
   setStrainVisible(on) {this.strainUniform.value=on?1:0;}
   setVisible(on) {if(!on)this.redress();this.mesh.visible=on;}
   applyCuffPressure(skin,healthy) {
-    if(!this.hose || !this.cuffPressure && !this.mesh.visible)return null;
+    if(!this.hose && !this.briefs || !this.cuffPressure && !this.mesh.visible)return null;
+    if(!this.cuffPressure && this.briefs)this.cuffPressure=new BriefPressure(this,healthy);
     if(!this.cuffPressure) {
       const charts=this.tops.map((top,part)=>{
         if(!this.sections.has(part))this.sections.set(part,new BodySections(this,this.legCuffs?(part?-1:1):0,top));
@@ -719,5 +720,5 @@ export class Legwear {
   }
   // Where coarse vertex i is drawn (mesh-local), into out: the contact marker of a grip.
   drawnPoint(i,out) {return out.fromArray(this.pos,3*i).add(this.warpAt(i,this.tmp2??=new THREE.Vector3()));}
-  dispose() {this.runs?.dispose();this.mesh.geometry.dispose();this.mesh.material.dispose();}
+  dispose() {releasePressure(this.cuffPressure);this.runs?.dispose();this.mesh.geometry.dispose();this.mesh.material.dispose();}
 }
