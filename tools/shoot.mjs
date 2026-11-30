@@ -78,15 +78,18 @@ const views = (name, setup, settle) => [['front', 0], ['back', 180], ['side', 90
 // the left leg opening of the briefs up close: its rearmost, outermost and foremost point
 const hem = (pick, yaw, dist) => aim(`(()=>{const S=__lab.legwear.get('sport-briefs').cuffPressure.segments.filter(s=>s.side>0);return Array.from(S.reduce((a,s)=>${pick}?s:a).A).map((v,i)=>v+(i===1?-.01:0));})()`, yaw, -4, dist);
 const LEGS = [['ui-build', square, `${pick('bodyStyles', 'standard')}; panelToggle.click(); click("[data-tab=build]")`, 2500],
-  ['ui-phone-build', phone, `click("[data-tab=build]"); ${legs([.9, .4, .8, .3, -.3])}`, 800],
+  ['ui-phone-build', phone, `click("[data-tab=build]"); document.body.classList.contains("panel-closed") && panelToggle.click(); click('#legPresets [data-v="pear"]')`, 1200],
   ['ui-phone-build-end', phone, 'document.querySelector("#panel .scroll").scrollTop=380'],
   ['slider-panel-closed', square, 'closePanel.click()', 800], // the canvas resize would reframe the next shot
   ...views('slider-standard-0', `${pick('hoseChoices', 'none')}; ${legs([])}`, 800)];
 ['hips', 'buttocks', 'thigh', 'calf', 'length'].forEach((k, i) => { for (const s of [-1, 1]) LEGS.push(...views(`slider-${k}-${s > 0 ? 'max' : 'min'}`, legs(Object.assign([0, 0, 0, 0, 0], { [i]: s })), 800)); });
-for (const style of ['standard', 'full', 'mature']) for (const [preset, v] of Object.entries(LEG_PRESET_VALUES))
-  LEGS.push(...views(`preset-${style}-${preset}`, `${pick('bodyStyles', style)}; ${legs(v)}`, preset === 'standard' ? 2500 : 800));
+for (const style of ['standard', 'full', 'mature']) {
+  LEGS.push([`preset-${style}-loaded`, square, pick('bodyStyles', style), 2500]); // the new style reframes the view once loaded
+  for (const [preset, v] of Object.entries(LEG_PRESET_VALUES)) LEGS.push(...views(`preset-${style}-${preset}`, legs(v), 800));
+}
+LEGS.push(['outfit-standard-loaded', square, pick('bodyStyles', 'standard'), 2500]);
 for (const [outfit, hose] of [['stockings', 'sheer-stockings'], ['pantyhose', 'pantyhose-01']]) for (const [shape, v] of [['default', []], ['pear', LEG_PRESET_VALUES.pear], ['all-max', [1, 1, 1, 1, 1]], ['all-min', [-1, -1, -1, -1, -1]]])
-  LEGS.push([`outfit-${outfit}-${shape}-front`, square, `${pick('bodyStyles', 'standard')}; ${pick('briefChoices', 'sport-briefs')}; ${pick('hoseChoices', hose)}; ${legs(v)}; ` + aim('[0,-.21,0]', 0, 2, 3.4), 1500],
+  LEGS.push([`outfit-${outfit}-${shape}-front`, square, `${pick('briefChoices', 'sport-briefs')}; ${pick('hoseChoices', hose)}; ${legs(v)}; ` + aim('[0,-.21,0]', 0, 2, 3.4), 1500],
     [`outfit-${outfit}-${shape}-back`, square, aim('[0,-.21,0]', 180, 2, 3.4)], [`outfit-${outfit}-${shape}-thighs`, square, aim(thighs, 25, -8, .8)]);
 for (const [shape, v] of [['default', []], ['full-hips', [1, 1, 1, 0, 0]]]) for (const on of [true, false])
   LEGS.push([`groove-${shape}-${on ? 'on' : 'off'}-back`, square, `${pick('hoseChoices', 'none')}; ${legs(v)}; __lab.setLegOpeningMarks(${on}); ${hem('s.A[2]<a.A[2]', 175, .34)}`, 1200],
