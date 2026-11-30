@@ -1,6 +1,6 @@
 // Index breast triangles by viewing direction from the chest wall. A garment
 // sample queries only triangles on its own lobe, including the underside.
-import { Vector3, Ray, Triangle } from '../public/vendor/three-r170/three.module.min.js';
+import { Vector3, Triangle } from '../public/vendor/three-r170/three.module.min.js';
 import { catmullClark, applyRows } from './subdiv.js';
 // Refine before contact so that large triangles cannot cut straight across a bent knuckle.
 // Compose the two fixed stencils once; positions, strain and garment bindings then use the same vertices.
@@ -36,28 +36,51 @@ export function clothStencil(bra) {
   return stencil;
 }
 
-const surfaces=new WeakMap();
+// Farthest crossing of the surface along the ray from a lobe's origin through
+// a point. Triangles are filed by longitude/latitude cell (1/16 rad) in a
+// row-compressed grid; the query tests the triangles of the point's own cell.
+const surfaces=new WeakMap(),LON=104,LAT=54;
 function breastRays(P,tris,origins) {
   if(surfaces.has(P))return surfaces.get(P);
   const maps={};
   for(const sd of [1,-1]){
-    const origin=new Vector3().fromArray(origins[sd]),ray=new Ray(origin),target=new Vector3(),cells=new Map(),list=tris[sd];
-    const lon=v=>Math.floor((Math.atan2(v.x-origin.x,v.z-origin.z)+Math.PI)*16);
-    const lat=v=>Math.floor((Math.atan2(v.y-origin.y,Math.hypot(v.x-origin.x,v.z-origin.z))+Math.PI/2)*16);
+    const origin=new Vector3().fromArray(origins[sd]),ox=origin.x,oy=origin.y,oz=origin.z,list=tris[sd],count=list.length/3;
+    const lon=(x,z)=>Math.floor((Math.atan2(x-ox,z-oz)+Math.PI)*16);
+    const lat=(x,y,z)=>Math.floor((Math.atan2(y-oy,Math.hypot(x-ox,z-oz))+Math.PI/2)*16);
+    const T=new Float64Array(9*count),range=new Int32Array(4*count),start=new Uint32Array(LON*LAT+1);
+    let m=0;
     for(let i=0;i<list.length;i+=3){
-      const a=new Vector3().fromArray(P,3*list[i]),b=new Vector3().fromArray(P,3*list[i+1]),c=new Vector3().fromArray(P,3*list[i+2]);
-      const xa=lon(a),xb=lon(b),xc=lon(c),x0=Math.min(xa,xb,xc),x1=Math.max(xa,xb,xc);
+      const a=3*list[i],b=3*list[i+1],c=3*list[i+2];
+      const xa=lon(P[a],P[a+2]),xb=lon(P[b],P[b+2]),xc=lon(P[c],P[c+2]),x0=Math.min(xa,xb,xc),x1=Math.max(xa,xb,xc);
       if(x1-x0>50)continue;
-      const ya=lat(a),yb=lat(b),yc=lat(c),y0=Math.min(ya,yb,yc),y1=Math.max(ya,yb,yc),tri=new Triangle(a,b,c);
-      for(let u=x0-1;u<=x1+1;u++)for(let v=y0-1;v<=y1+1;v++){
-        const id=u*96+v;let items=cells.get(id);if(!items)cells.set(id,items=[]);items.push(tri);
-      }
+      const ya=lat(P[a],P[a+1],P[a+2]),yb=lat(P[b],P[b+1],P[b+2]),yc=lat(P[c],P[c+1],P[c+2]);
+      const q=9*m;
+      for(let k=0;k<3;k++){T[q+k]=P[a+k];T[q+3+k]=P[b+k]-P[a+k];T[q+6+k]=P[c+k]-P[a+k];}
+      range[4*m]=x0;range[4*m+1]=x1;range[4*m+2]=Math.min(ya,yb,yc);range[4*m+3]=Math.max(ya,yb,yc);
+      m++;
     }
+    const each=(t,visit)=>{for(let u=range[4*t]-1;u<=range[4*t+1]+1;u++)for(let v=range[4*t+2]-1;v<=range[4*t+3]+1;v++)visit((u+1)*LAT+v+1);};
+    for(let t=0;t<m;t++)each(t,id=>start[id+1]++);
+    for(let id=0;id<LON*LAT;id++)start[id+1]+=start[id];
+    const items=new Uint32Array(start[LON*LAT]),fill=start.slice(0,LON*LAT);
+    for(let t=0;t<m;t++)each(t,id=>{items[fill[id]++]=t;});
     maps[sd]={origin,at(point){
-      const items=cells.get(lon(point)*96+lat(point));if(!items)return 0;
-      ray.direction.subVectors(point,origin).normalize();let r=0;
-      for(const tri of items)if(ray.intersectTriangle(tri.a,tri.b,tri.c,false,target))r=Math.max(r,target.distanceToSquared(origin));
-      return Math.sqrt(r);
+      const x=point.x,y=point.y,z=point.z,id=(lon(x,z)+1)*LAT+lat(x,y,z)+1;
+      const len=Math.hypot(x-ox,y-oy,z-oz);if(!len)return 0;
+      const dx=(x-ox)/len,dy=(y-oy)/len,dz=(z-oz)/len;let r=0;
+      // Möller–Trumbore, both faces; a crossing behind the origin does not count.
+      for(let s=start[id],e=start[id+1];s<e;s++){
+        const q=9*items[s],e1x=T[q+3],e1y=T[q+4],e1z=T[q+5],e2x=T[q+6],e2y=T[q+7],e2z=T[q+8];
+        const hx=dy*e2z-dz*e2y,hy=dz*e2x-dx*e2z,hz=dx*e2y-dy*e2x,det=e1x*hx+e1y*hy+e1z*hz;
+        if(det===0)continue;
+        const f=1/det,sx=ox-T[q],sy=oy-T[q+1],sz=oz-T[q+2],u=f*(sx*hx+sy*hy+sz*hz);
+        if(u<0||u>1)continue;
+        const qx=sy*e1z-sz*e1y,qy=sz*e1x-sx*e1z,qz=sx*e1y-sy*e1x,v=f*(dx*qx+dy*qy+dz*qz);
+        if(v<0||u+v>1)continue;
+        const t=f*(e2x*qx+e2y*qy+e2z*qz);
+        if(t>=0&&t>r)r=t;
+      }
+      return r;
     }};
   }
   surfaces.set(P,maps);return maps;
@@ -218,15 +241,25 @@ export function clothSurface(bra) {
 // including the side and underside of a cup. Returns the free distance less
 // a 2 mm clearance, at most max. The query walks only the grid cells that the
 // segment crosses and tests each filed triangle once.
-export function cupTravel(bra,P=clothSurface(bra)) {
+// Each fit builds one query and uses it before the next fit of the same
+// garment, so the grid storage is kept per garment and reused.
+const travelStore=new WeakMap();
+const grown=(store,key,Type,length)=>store[key]?.length>=length ? store[key] : (store[key]=new Type(Math.ceil(1.25*length)));
+// within, when given, is [minX,minY,minZ,maxX,maxY,maxZ]: every queried segment
+// lies inside it, so cloth outside it is never filed.
+export function cupTravel(bra,P=clothSurface(bra),within=null) {
   const A=clothStencil(bra),cell=.005,inv=1/cell;
   let count=0;for(const f of A.faces)count+=f.length-2;
+  let store=travelStore.get(bra);if(!store)travelStore.set(bra,store={});
   // Triangles in front of the ribs: origin and two edges, plus their cell range.
-  const T=new Float64Array(9*count),box=new Int32Array(6*count),lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+  const T=grown(store,'T',Float64Array,9*count),box=grown(store,'box',Int32Array,6*count),lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
   let m=0,list,fill;
   for(const f of A.faces)for(let j=1;j+1<f.length;j++){
     const a=3*f[0],b=3*f[j],c=3*f[j+1];
     if(!(P[a+2]>.035 || P[b+2]>.035 || P[c+2]>.035))continue;
+    if(within && (Math.max(P[a],P[b],P[c])<within[0] || Math.min(P[a],P[b],P[c])>within[3] ||
+      Math.max(P[a+1],P[b+1],P[c+1])<within[1] || Math.min(P[a+1],P[b+1],P[c+1])>within[4] ||
+      Math.max(P[a+2],P[b+2],P[c+2])<within[2] || Math.min(P[a+2],P[b+2],P[c+2])>within[5]))continue;
     const q=9*m;
     for(let k=0;k<3;k++){
       T[q+k]=P[a+k];T[q+3+k]=P[b+k]-P[a+k];T[q+6+k]=P[c+k]-P[a+k];
@@ -236,7 +269,7 @@ export function cupTravel(bra,P=clothSurface(bra)) {
     m++;
   }
   // File the triangles in a dense grid over their bounds, stored row-compressed.
-  const nx=m?hi[0]-lo[0]+1:0,ny=m?hi[1]-lo[1]+1:0,nz=m?hi[2]-lo[2]+1:0,cells=nx*ny*nz,start=new Uint32Array(cells+1);
+  const nx=m?hi[0]-lo[0]+1:0,ny=m?hi[1]-lo[1]+1:0,nz=m?hi[2]-lo[2]+1:0,cells=nx*ny*nz,start=grown(store,'start',Uint32Array,cells+1).fill(0,0,cells+1);
   for(let pass=0;pass<2;pass++){
     for(let t=0;t<m;t++){
       const q=6*t;
@@ -245,13 +278,13 @@ export function cupTravel(bra,P=clothSurface(bra)) {
         if(pass)list[fill[c]++]=t;else start[c+1]++;
       }
     }
-    if(!pass){for(let c=0;c<cells;c++)start[c+1]+=start[c];list=new Uint32Array(start[cells]);fill=start.slice(0,cells);}
+    if(!pass){for(let c=0;c<cells;c++)start[c+1]+=start[c];list=grown(store,'list',Uint32Array,start[cells]);fill=grown(store,'fill',Uint32Array,cells);fill.set(start.subarray(0,cells));}
   }
-  const seen=new Uint32Array(m);let query=0;
+  const seen=grown(store,'seen',Uint32Array,m);store.query??=0;
   return (Q,o,dx,dy,dz,max)=>{
     const len=Math.hypot(dx,dy,dz);if(len<1e-6||max<=0)return 0;
     const ux=dx/len,uy=dy/len,uz=dz/len,px=Q[o],py=Q[o+1],pz=Q[o+2],end=max+.002;
-    let result=max;query++;
+    let result=max;const query=++store.query;
     // Amanatides–Woo traversal of the cells along [0, end].
     let x=Math.floor(px*inv),y=Math.floor(py*inv),z=Math.floor(pz*inv);
     const sx=ux>0?1:-1,sy=uy>0?1:-1,sz=uz>0?1:-1;

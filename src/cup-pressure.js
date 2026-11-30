@@ -86,7 +86,15 @@ function distributeCupLoad(H,body,bra,soft,surface) {
     reach[i]=.28*depth*m;open[i]=release;beyond[i]=smooth((d-.003)/.015);share[i]=midline?0:(1-lower)*(1-medial);
   }
   // Every recovery below stops at the first sewn surface along its direction.
-  const path=cupTravel(bra,surface);
+  // Each query starts between a row's seated and supported points and runs at
+  // most L: cloth outside that box can never be met, so it is not filed.
+  let L=COVER;const within=[Infinity,Infinity,Infinity,-Infinity,-Infinity,-Infinity];
+  for(const {i} of rows){
+    const k=3*i;L=Math.max(L,(1+SPILL)*reach[i],Math.hypot(P[k]-p1[k],P[k+1]-p1[k+1],P[k+2]-p1[k+2]));
+    for(let c=0;c<3;c++){within[c]=Math.min(within[c],p1[k+c],P[k+c]);within[3+c]=Math.max(within[3+c],p1[k+c],P[k+c]);}
+  }
+  for(let c=0;c<3;c++){within[c]-=L+.003;within[3+c]+=L+.003;}
+  const path=cupTravel(bra,surface,within);
   if(bra.foldLoad>0){
     const travel=new Float32Array(H.n1),length=new Float32Array(H.n1);
     for(const {i} of rows){
@@ -118,9 +126,10 @@ function distributeCupLoad(H,body,bra,soft,surface) {
   // mismatch still loses volume and would need the cup fabric to stretch.
   const room=new Float32Array(H.n1),spill=new Float32Array(H.n1);
   for(const {i} of rows){
-    if(!share[i])continue;
+    if(!share[i]||!reach[i])continue; // no free travel: no room and no spill
     // Under the fabric the ray measures the real clearance to the cup.
-    const k=3*i,far=Math.max(COVER,(1+SPILL)*reach[i]),clear=path(p1,k,normals[k],normals[k+1],normals[k+2],far);
+    // Fully open tissue has no panel above it to find; it only needs its own reach.
+    const k=3*i,far=open[i]<1 ? Math.max(COVER,(1+SPILL)*reach[i]) : (1+SPILL)*reach[i],clear=path(p1,k,normals[k],normals[k+1],normals[k+2],far);
     // Neither breast may swell across the cleavage gap the body keeps (see buildBody).
     const sd=soft.g.side[i],toward=-sd*normals[k],gap=Math.min(.006,.35*Math.abs(soft.g.base[k]));
     const apart=toward>1e-6 ? Math.max(0,(sd*p1[k]-gap)/toward) : Infinity,limit=Math.min(clear,apart);

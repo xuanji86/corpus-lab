@@ -204,6 +204,13 @@ function fixedPattern(H,G,size) {
 // Compare the lower edge of the real panel to the downward-facing mobile
 // skin at the same lateral stations. The horizontal band tape crosses the
 // ribs and cannot locate a breast's curved inframammary fold.
+// Faces with any vertex mobile enough to be a fold; the rest never qualify.
+const foldFaces=new WeakMap();
+function mobileFaces(faces,mob) {
+  let cached=foldFaces.get(faces);
+  if(!cached || cached.mob!==mob)foldFaces.set(faces,cached={mob,faces:faces.filter(f=>f.some(i=>mob[i]>=.22))});
+  return cached.faces;
+}
 function foldClearance(bra,shape,cloth) {
   const {H,sizingSim:sim}=bra,P=shape.p1,folds=[],hems=[],stations=[];
   for(const sd of [1,-1]){
@@ -235,7 +242,7 @@ function foldClearance(bra,shape,cloth) {
       }
     }
   };
-  trace(P,H.faces1,true);trace(cloth,bra.G.faces,false);
+  trace(P,mobileFaces(H.faces1,mob),true);trace(cloth,bra.G.faces,false);
   const misses=folds.map((f,i)=>hems[i]-f).filter(x=>Number.isFinite(x)).sort((a,b)=>a-b);
   return misses[Math.floor(.9*misses.length)]??0;
 }
