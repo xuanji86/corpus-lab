@@ -11,7 +11,7 @@ import * as view from './view.js';
 
 const handContact = new HandContact();
 const plane = new THREE.Plane(), tmp = new THREE.Vector3();
-const handHints = { hold:'按住一侧，整手包握', squeeze:'按住罩杯或皮肤，两指捏合' };
+const handHints = { hold:'按住一侧，整手包握', squeeze:'按住衣物或皮肤，两指捏合' };
 const toolHints = { ...handHints, pinch:'拖动杯缘、带子或皮肤' }; // handHints also marks which tools pose the hand
 let tool = 'hold', drag = null;
 const { ray } = view;
