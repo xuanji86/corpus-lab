@@ -19,5 +19,7 @@ export function installDebug() {
     reaction: figure.reaction,
     // the soft tissue of the buttocks and thighs (null without lower-body sliders); lowerTissue: { on, dyn3, P3, N3 }:
     // on while it is drawn off its rest (through reaction.offsets), the drawn vertices it moves, the rest skin
-    get low() { return figure.low; }, lowerTissue: figure.lowerTissue };
+    get low() { return figure.low; }, lowerTissue: figure.lowerTissue,
+    // the skin's rest-space detail (skin.js), 1 on, 0 off: before/after views
+    skinDetail: figure.skinMat.userData.uniforms.uDetail };
 }
