@@ -333,7 +333,7 @@ async function legwearTrial(evaluate,call,hz,style) {
       await pause(50);await evaluate('surfaceFrame()');
     }
   }
-  await evaluate('document.querySelector("[data-tab=lowerWear]").click(); document.querySelector("#briefChoices [data-v=sport-briefs]").click(); document.querySelector("#hoseChoices [data-v=sheer-stockings]").click(); document.querySelector("#closePanel").click(); document.querySelector("[data-frame=lower]").click();surfaceFrame();__lab.tick(4,1/60)');
+  await evaluate('document.querySelector("[data-tab=lowerWear]").click(); document.querySelector("#briefChoices [data-v=sport-briefs]").click(); document.querySelector("#hoseChoices [data-v=sheer-stockings]").click(); document.querySelector("#closePanel").click(); document.querySelector("#toolPinch").click(); document.querySelector("[data-frame=lower]").click();surfaceFrame();__lab.tick(4,1/60)');
   await evaluate('('+setupLegwearProbe.toString()+')()');
   const actualDyes=await evaluate(`(() => {
     const hose=__lab.legwear.get('sheer-stockings'), input=document.querySelector('#hoseDensity');

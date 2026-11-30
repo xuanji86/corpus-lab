@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { canvas, renderer, camera, composer, gtao } from './stage.js';
 import * as figure from './figure.js';
 import { ray, setRay } from './view.js';
-import { pick } from './input.js';
+import { pick, dragKind } from './input.js';
 import { update, perf } from './loop.js';
 import * as sound from './sound.js';
 
@@ -11,6 +11,8 @@ export function installDebug() {
   window.__lab = { legwear: figure.legwear, get humanData() { return figure.H; }, async shot() { composer.render(); const b = await (await fetch(canvas.toDataURL('image/png'))).blob(); await fetch('/__shot', { method: 'POST', body: b }); return b.size; }, tick(n = 30, dt = 1 / 60) { for (let i = 0; i < n; i++) update(dt); renderer.shadowMap.needsUpdate = true; composer.render(); figure.markUploaded(); }, bench(n = 10) { const gl = renderer.getContext(), px = new Uint8Array(4); const t0 = performance.now(); for (let i = 0; i < n; i++) { composer.render(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); } return (performance.now() - t0) / n; }, perf, gtao, renderer, get braMesh() { return figure.braMesh; }, camera, ray, THREE, pickAt(x, y) { setRay({ clientX: x, clientY: y }); const p = pick(); return p && { kind: p.kind, layer:p.layer?.asset.id, d: p.hit.distance }; }, all(x, y) { setRay({ clientX: x, clientY: y }); const { proxy, braMesh } = figure; proxy.visible = true; const a = ray.intersectObject(proxy, false).map(h => h.distance); proxy.visible = false; braMesh.geometry.computeBoundingSphere(); return { skin: a.slice(0, 3), bra: ray.intersectObject(braMesh, false).map(h => h.distance).slice(0, 3) }; }, params: figure.params, get soft() { return figure.soft; }, get bra() { return figure.bra; }, motion: figure.motion,
     // reflex.enabled = false: the body no longer sways when pulled (see the checks that measure a still body)
     reflex: figure.reflex, get held() { return figure.held; }, sound,
+    // what the pointer holds now (app/input.js: drag.kind), null when nothing
+    get dragKind() { return dragKind(); },
     // lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1), rebuilt at once
     setLegs(values) { figure.setLegs(values); figure.rebuildIfQueued(); },
     // the groove under brief leg openings, on or off (before/after views)

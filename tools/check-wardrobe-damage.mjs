@@ -90,7 +90,8 @@ try {
   }
 
   if(!argv.includes('--hand')) {
-    await evaluate('document.querySelector("[data-frame=lower]").click(); __lab.tick(3,1/120)');
+    // only the pull takes hold of the lower wear (app/input.js); the other tools reach the tissue under it
+    await evaluate('document.querySelector("#toolPinch").click(); document.querySelector("[data-frame=lower]").click(); __lab.tick(3,1/120)');
     for(const id of ['sheer-stockings','sport-briefs','french-briefs','french-thong','cotton-briefs','string-2','string-4','pantyhose-01']) {
       const touch=id==='sheer-stockings'||id==='pantyhose-01';
       await redress(id);

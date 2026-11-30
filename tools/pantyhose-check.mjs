@@ -84,7 +84,7 @@ export function setupPantyhoseProbe() {
 
 export async function pantyhoseTrial(evaluate,call){
   const click=(group,id)=>evaluate('document.querySelector('+JSON.stringify('#'+group+' [data-v="'+id+'"]')+').click();surfaceFrame();__lab.tick(2,1/120)');
-  await evaluate("document.querySelector('[data-tab=lowerWear]').click();document.querySelector('[data-frame=lower]').click();document.querySelector('[data-view=front]').click();document.querySelector('#closePanel').click();surfaceFrame()");
+  await evaluate("document.querySelector('[data-tab=lowerWear]').click();document.querySelector('#toolPinch').click();document.querySelector('[data-frame=lower]').click();document.querySelector('[data-view=front]').click();document.querySelector('#closePanel').click();surfaceFrame()");
   await click('hoseChoices','pantyhose-01');
   for(const id of ['standard','full','mature']){
     await click('bodyStyles',id);let loaded=false;
