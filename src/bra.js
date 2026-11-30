@@ -157,6 +157,7 @@ const FABRICS = {
   sport:  { cup:.0030, band:.0024, cupBend:.22, bandBend:.14,  memory:.048, extension:.20 },
   lace:   { cup:.0013, band:.0017, cupBend:.14, bandBend:.10,  memory:.037, extension:.12 },
   sheer:  { cup:.0008, band:.0014, cupBend:.08, bandBend:.075, memory:.022, extension:.18 },
+  cotton: { cup:.0022, band:.0020, cupBend:.15, bandBend:.09,  memory:.030, extension:.20 },
 };
 
 // Each garment size is cut once on its own reference body. Changing the breast

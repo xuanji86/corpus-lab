@@ -4,6 +4,7 @@ import {catmullClark,applyRows} from './subdiv.js';
 import {accumulateNormals,closestSkinVertex,fitWornGarment,reach} from './human.js';
 import {applyStrainShader,measureStrain} from './strain.js';
 import {getLegCollider} from './bra.js';
+import {FINISH} from './braView.js';
 import {splitBriefSeams,refinedSeams} from './legwear-tear.js';
 import {HosieryPressure,BriefPressure,releasePressure} from './hosiery-pressure.js';
 import {makeHosieryMaterial} from './hosiery-material.js';
@@ -248,7 +249,8 @@ export class Legwear {
     const blended=this.hose || asset.alphaMode==='sheer',maps={map:texture(asset.maps.diffuse,true),normalMap:asset.maps.normal?texture(asset.maps.normal):null};
     const m=this.hose?makeHosieryMaterial(this,g,maps):new THREE.MeshPhysicalMaterial({ ...maps,
       normalScale:new THREE.Vector2(.68,.68), color:'#ffffff',roughness:.79,sheen:.20,
-      sheenColor:'#d2d0ce',sheenRoughness:.65,side:THREE.FrontSide,transparent:blended,depthWrite:!blended,alphaTest:blended?.015:this.lace?.34:.11,alphaToCoverage:this.lace });
+      sheenColor:'#d2d0ce',sheenRoughness:.65,side:THREE.FrontSide,transparent:blended,depthWrite:!blended,alphaTest:blended?.015:this.lace?.34:.11,alphaToCoverage:this.lace,
+      ...FINISH[asset.profile] });
     if(!this.hose){
       m.onBeforeCompile=shader=>{
         applyStrainShader(shader,this.strainUniform);
