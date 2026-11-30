@@ -8,12 +8,17 @@ export function setupPantyhoseProbe() {
   let skin;l.camera.parent.traverseVisible(o=>{if(o.geometry?.hasAttribute('aMask'))skin=o;});
   let start,side;
   function begin(){
-    const r=canvas.getBoundingClientRect(),ids=g.cuffPressure.sides[0].rows[0].slice();
+    // The waist edge dips about 4 cm at the front; a grab slides the waist only within
+    // 3.4 cm of its highest point (Legwear.grab). Choose among those points.
+    const r=canvas.getBoundingClientRect(),ids=g.cuffPressure.sides[0].rows[0].filter(i=>g.tops[0]-g.worn[3*i+1]<.030);
     ids.sort((a,b)=>(g.pos[3*b+2]+.30*g.pos[3*b])-(g.pos[3*a+2]+.30*g.pos[3*a]));
+    const eye=l.camera.getWorldPosition(new T.Vector3());
     for(const i of ids){
-      calc.fromArray(g.pos,3*i);g.mesh.localToWorld(calc).project(l.camera);
+      calc.fromArray(g.pos,3*i);g.mesh.localToWorld(calc);const depth=calc.distanceTo(eye);calc.project(l.camera);
       const x=Math.round(r.left+(1+calc.x)*r.width/2),y=Math.round(r.top+(1-calc.y)*r.height/2),hit=l.pickAt(x,y);
-      if(hit?.layer!==g.asset.id || document.elementFromPoint(x,y)!==canvas)continue;
+      // The pointer must land on this waistband point itself, not on hosiery that
+      // covers it along the same ray (the front of the hip, a few cm lower).
+      if(hit?.layer!==g.asset.id || Math.abs(hit.d-depth)>.006 || document.elementFromPoint(x,y)!==canvas)continue;
       start=g.pos.slice();side=Math.sign(g.pos[3*i]);return {x,y,px:r.height/(2*hit.d*Math.tan(l.camera.fov*Math.PI/360))};
     }
     throw Error('No pickable pantyhose waistband on the posed mesh.');

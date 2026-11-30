@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import {prepareHuman,applyBodyStyle,loadBodyStyle,buildBody,fitGarment,fitWornGarment,SHAPES,CUPS} from '../src/human.js';
 import {Bra,RadiusMap} from '../src/bra.js';
 import {Soft} from '../src/soft.js';
+import {mirrorError,intrusion} from './pose-metrics.mjs';
 const read = name => JSON.parse(readFileSync(new URL('../public/'+name,import.meta.url)));
 const packed=read('body.json'), H=prepareHuman(packed), I={elements:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]};
 assert.ok(H.fullBody && H.floorY<-.8 && H.leg1[H.landmarks.leftKnee.vertex]>.5 && H.leg1[H.landmarks.rightKnee.vertex]<-.5);
@@ -78,6 +79,24 @@ for(const id of Object.keys(H.bodyStyles)) {
     const o=3*i;for(let c=0;c<3;c++)legMotion+=(h.base0[o+c]-H.base0[o+c])**2;samples++;
   }
   metrics[id]={waist:waist.width,thigh:thigh.width,thighDepth:thigh.depth,chest:chest.depth,legRms:Math.sqrt(legMotion/samples)};
+  // The static stance: mirror symmetric, and closed limbs that rest near, never in, the body.
+  const mirror=mirrorError(h.base0,packed.pelvis.firstVertex); // the grafted pelvic detail is not authored symmetric
+  assert.ok(mirror.worst<.0001,id+' stance is not left/right symmetric: vertex '+mirror.at+' misses its mirror by '+(1000*mirror.worst).toFixed(2)+' mm');
+  const P=h.base1,L=h.landmarks,armpit=L.leftShoulder.position[1]-.12,wrist=L.leftWrist.position[1];
+  const legL=i=>h.leg1[i]>.6,legR=i=>h.leg1[i]< -.6,legs=i=>Math.abs(h.leg1[i])>.3&&h.arm1[i]<.05;
+  // Below the armpit crease. The surface tested against extends a little higher, so a
+  // point near the cut-off still meets the neighbouring faces around it.
+  const arm=(i,top=armpit)=>h.arm1[i]>.9&&P[3*i+1]<top,trunk=(i,top=armpit)=>h.arm1[i]<.05&&Math.abs(h.leg1[i])<.3&&P[3*i+1]<top;
+  const hand=i=>h.arm1[i]>.9&&P[3*i+1]<wrist+.01, contact={};
+  for(const [name,a,b] of [['thigh',legL,legR],['arm',i=>arm(i),i=>trunk(i,armpit+.03)],['chest',i=>trunk(i),i=>arm(i,armpit+.03)],['hand',hand,legs],['hip',legs,hand]]) {
+    const r=intrusion(P,h.faces1,a,b);contact[name]=r;
+    assert.ok(r.depth===0,id+' '+name+' surface passes through its neighbour by '+(1000*r.depth).toFixed(1)+' mm');
+  }
+  // Two hosiery layers (1.5 mm each) and their cuffs need room between the thighs.
+  assert.ok(contact.thigh.gap>.006,id+' thighs leave only '+(1000*contact.thigh.gap).toFixed(1)+' mm for hosiery between them');
+  for(const [name,low,high] of [['arm',0,.02],['hand',.003,.03]])
+    assert.ok(contact[name].gap>low && contact[name].gap<high,id+' '+name+' rests '+(1000*contact[name].gap).toFixed(1)+' mm from the body; expected '+1000*low+'-'+1000*high+' mm');
+  console.log(id,'stance: mirror error',(1000*mirror.worst).toFixed(2),'mm; closest thigh / arm / hand gaps',['thigh','arm','hand'].map(k=>(1000*contact[k].gap).toFixed(1)).join(' / '),'mm');
   console.log(id,'waist width',Math.round(1000*waist.width),'mm, thigh width',Math.round(1000*thigh.width),'mm, C/G equivalent tissue volumes',volume.map(Math.round).join('/'),'ml');
   previous=h;
 }
@@ -86,4 +105,15 @@ assert.ok(metrics.full.thigh>metrics.standard.thigh+.008 && metrics.full.waist>m
 assert.ok(metrics.mature.legRms>.002 && Math.abs(metrics.mature.chest-metrics.standard.chest)>.008,'Mature morphology must change the trunk independently of sag');
 assert.equal(await loadBodyStyle(previous,'standard'),H);
 assert.throws(()=>applyBodyStyle(H,'mature',{id:'mature',vertexCount:0}),/incompatible/);
+// The build's posing entry point reproduces the shipped stance and adds a reaction on top of it.
+{
+  const build=await import('./build-body.mjs');
+  const stance=build.bodyPositions('standard');
+  let drift=0;for(let i=0;i<stance.length;i++)drift=Math.max(drift,Math.abs(stance[i]-packed.pos[i]));
+  assert.ok(drift<1e-5,'bodyPositions(standard) differs from public/body.json by '+drift+' m; rebuild with node tools/build-body.mjs');
+  const bent=build.bodyPositions('standard',[{bone:'lowerleg01.L',bend:30}]),at=(P,v)=>[0,1,2].map(k=>P[3*v+k]-stance[3*v+k]);
+  const L=packed.landmarks, left=at(bent,L.leftAnkle.vertex), right=at(bent,L.rightAnkle.vertex), chest=at(bent,L.leftUnderbust.vertex);
+  assert.ok(left[2]<-.1 && left[1]>.03,'A positive knee bend must swing the left foot back and up: '+left);
+  assert.ok(Math.hypot(...right)+Math.hypot(...chest)<1e-9,'A left knee bend must leave the right leg and the trunk in place.');
+}
 console.log('Shared topology, independent cup motion, upper/lower bindings, matching soles and split-leg collisions: ok');

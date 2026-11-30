@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export function graftPelvis(dir, neutral, remap, points, faces, uvs) {
+export function graftPelvis(dir, neutral, remap, points, faces, uvs, rest=neutral) {
   const stem='adult_female_genitalia_remapped';
   const data=fs.readFileSync(path.join(dir,stem+'.proxy'),'utf8');
   if (!/^basemesh hm08$/m.test(data)) throw Error('Pelvic proxy requires the hm08 binding table');
@@ -80,8 +80,9 @@ export function graftPelvis(dir, neutral, remap, points, faces, uvs) {
   }
   for(const {f} of star) replacement.push({f:f.map(v=>v===centre?v:posterior.inner[loop.indexOf(v)]),
     uv:f.map(v=>v===centre?coords.get(v):uvAt(v,rings[1]))});
-  function pose(pos,source) {
-    const scale=axes.map(([a,b,ref],k)=>Math.abs(source[a][k]-source[b][k])/ref);
+  // source: the posed donor points; rest: the same body unposed, which sets the offset scale
+  function pose(pos,source,rest=source) {
+    const scale=axes.map(([a,b,ref],k)=>Math.abs(rest[a][k]-rest[b][k])/ref);
     added.forEach(([a,b,c,wa,wb,wc,...off],i)=>{
       pos[start+i]=off.map((d,k)=>wa*source[a][k]+wb*source[b][k]+wc*source[c][k]+d*scale[k]);
     });
@@ -103,7 +104,7 @@ export function graftPelvis(dir, neutral, remap, points, faces, uvs) {
       }
     }
   }
-  pose(points,neutral);
+  pose(points,neutral,rest);
   const region=[...new Set(replacement.flatMap(p=>p.f))];
   for(const f of keptFaces)for(const v of f)removedPoints.delete(v);
   // Bindings keep the old point for fitting. Contact walks must start on a

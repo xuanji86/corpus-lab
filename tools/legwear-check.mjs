@@ -5,6 +5,12 @@ export function setupLegwearProbe() {
   const cuffBaseline=new Map();
   const pick=id=>layers.get(id) ?? Array.from(layers.values()).find(g=>g.asset.category===id && g.mesh.visible) ?? Array.from(layers.values()).find(g=>g.asset.category===id);
   let skin;l.camera.parent.traverseVisible(o=>{if(o.geometry?.hasAttribute('aMask'))skin=o;});
+  // The coverage masks compare garments with the skin they are worn on. The hands hang
+  // beside the thighs and can sit a few millimetres in front of a cuff: leave the arms out.
+  const H=l.humanData,rows=(S,input)=>{const out=new Float32Array(S.n);for(let i=0;i<S.n;i++){let s=0;for(let j=S.rowStart[i];j<S.rowStart[i+1];j++)s+=S.w[j]*input[S.col[j]];out[i]=s;}return out;};
+  const arm3=rows(H.S3,rows(H.S2,H.arm1)),src=H.render.src,all=skin.geometry.index.array,kept=[];
+  for(let i=0;i<all.length;i+=3)if(arm3[src[all[i]]]<.5&&arm3[src[all[i+1]]]<.5&&arm3[src[all[i+2]]]<.5)kept.push(all[i],all[i+1],all[i+2]);
+  const wearer=new T.BufferGeometry();wearer.setAttribute('position',skin.geometry.attributes.position);wearer.setIndex(kept);
   let before,local,xsign,contactY;
   function bounds(layer) {
     const box=new T.Box3().setFromBufferAttribute(layer.mesh.geometry.attributes.position);
@@ -76,7 +82,7 @@ export function setupLegwearProbe() {
           fragmentShader:'uniform float id;varying float z;void main(){float d=floor(clamp(z/4.,0.,1.)*65535.);gl_FragColor=vec4(id,floor(d/256.)/255.,mod(d,256.)/255.,1.);}'});
         const o=new T.Mesh(original.geometry,m);o.matrixAutoUpdate=false;o.matrix.copy(original.matrixWorld);s.add(o);return o;
       }
-      const body=mesh(skin,.4),fabric=mesh(g.mesh,.8),buf=[],orig=gl.getRenderTarget(),clear=gl.getClearColor(new T.Color()),alpha=gl.getClearAlpha();
+      const body=mesh({geometry:wearer,matrixWorld:skin.matrixWorld},.4),fabric=mesh(g.mesh,.8),buf=[],orig=gl.getRenderTarget(),clear=gl.getClearColor(new T.Color()),alpha=gl.getClearAlpha();
       try{
         gl.setClearColor(0,1);gl.setRenderTarget(rt);
         for(const visible of [false,true]){body.visible=visible;gl.clear();gl.render(s,cam);const data=new Uint8Array(4*dims*dims);gl.readRenderTargetPixels(rt,0,0,dims,dims,data);buf.push(data);}
