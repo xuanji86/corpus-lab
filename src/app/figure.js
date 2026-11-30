@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
 import { loadHuman, loadBodyStyle, withBand, buildBody, accumulateNormals, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Legwear } from '../legwear.js';
+import { setHosieryLook } from '../hosiery-material.js';
 import { fitCupPressure } from '../cup-pressure.js';
 import { applyRows } from '../subdiv.js';
 import { nippleParams, nippleHeight, rng } from '../paint.js';
@@ -34,6 +35,7 @@ export const legwear = new Map();
 export const lowerSelection = { briefs:'sport-briefs', hosiery:'sheer-stockings', belt:null };
 export const lowerDyes = new Map([['sport-briefs','#23494d'],['sheer-stockings','#22252a']]);
 let hoseDensity=.65;
+export const hoseLook = { pattern:'none', gloss:.5 };
 const sheerLayers = new THREE.Group();
 sheerLayers.matrixAutoUpdate = false; scene.add(sheerLayers);
 export let human, soft, bra;
@@ -166,6 +168,7 @@ function fitLower(id) {
   }
   layer.setColor(lowerDyes.get(id) ?? 'print'); layer.setStrainVisible(showStrain);
   if (layer.hose) layer.setOpacity(hoseDensity);
+  if (layer.hose) setHosieryLook(layer, hoseLook);
   layer.setVisible(true);
   if(layer.hose){syncHosePressure(layer);layer.update();}
 }
@@ -529,6 +532,12 @@ export function chooseLower(kind, id) {
 export function setHoseDensity(value) {
   hoseDensity=value;
   for (const layer of legwear.values()) if (layer.hose) layer.setOpacity(hoseDensity);
+  invalidate();
+}
+// key: 'pattern' (a HOSE_PATTERNS id) or 'gloss' (0..1).
+export function setHoseLook(key, value) {
+  hoseLook[key]=value;
+  for (const layer of legwear.values()) if (layer.hose) setHosieryLook(layer, hoseLook);
   invalidate();
 }
 // key: 'skin', 'areolaColor', 'bra', or a lower-wear category ('briefs', 'hosiery', 'belt').
