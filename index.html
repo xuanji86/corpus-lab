@@ -16,90 +16,132 @@
   <canvas id="scene" tabindex="0" aria-keyshortcuts="G" aria-label="三维人体模型。在整手握或双指捏模式下，按住 G 抓握，松开回弹。拖动空白处或按方向键旋转，滚轮或加减键缩放，空格弹跳，0 复位。"></canvas>
   <header class="stage-head">
     <h1 class="brand"><i lang="en">Corpus</i><span>人体实验室</span></h1>
-    <div class="observe" role="group" aria-label="观察模式">
-      <button id="surfaceMode" aria-pressed="true">表面</button><button id="strainMode" aria-pressed="false">应变</button>
+    <div class="look">
+      <div class="glass" role="group" aria-label="观察模式">
+        <button id="surfaceMode" aria-pressed="true">表面</button><button id="strainMode" aria-pressed="false">应变</button>
+      </div>
+      <div class="glass"><button id="sideLight" aria-pressed="false">侧光</button></div>
     </div>
   </header>
-  <div class="frame-picker" id="frames" role="group" aria-label="取景范围">
-    <button data-frame="full" aria-pressed="true">全身</button><button data-frame="upper" aria-pressed="false">上身</button><button data-frame="lower" aria-pressed="false">下身</button>
-  </div>
+  <nav class="camera" aria-label="镜头">
+    <div class="glass frame-picker" id="frames" role="group" aria-label="取景范围">
+      <button data-frame="full" aria-pressed="true">全身</button><button data-frame="upper" aria-pressed="false">上身</button><button data-frame="lower" aria-pressed="false">下身</button><button id="clothCamera" aria-pressed="false" hidden>上衣</button>
+    </div>
+    <div class="glass angles" role="group" aria-label="机位">
+      <button data-view="front">正面</button><button data-view="side">侧面</button><button data-view="back">背面</button><button data-view="detail">近景</button>
+    </div>
+  </nav>
   <div id="loading" role="status">正在准备模型…</div>
   <div id="contact" hidden aria-hidden="true"></div>
-  <button id="clothCamera" aria-pressed="false" hidden>查看衣物</button>
-  <div id="legend" hidden><span>局部应变</span><i></i><span>0</span><span>25%+</span></div>
+  <div id="legend" class="glass" hidden><span>局部应变</span><i></i><span>0</span><span>25%+</span></div>
   <div class="stage-foot">
     <div class="measure" title="焦平面上的 5 厘米参考长度"><span id="scaleMark"></span><span>5 cm</span></div>
-    <div class="dock" role="toolbar" aria-label="交互工具">
+    <div class="glass dock" role="toolbar" aria-label="交互工具">
       <span id="handHint" aria-live="polite">按住一侧，整手包握</span>
-      <button id="toolHold" aria-pressed="true" title="掌心贴合，五指包握">整手握</button><button id="toolSqueeze" aria-pressed="false" title="拇指和食指局部捏合">双指捏</button><button id="toolPinch" aria-pressed="false" title="拖动皮肤或衣料">牵拉</button><button id="toolPush" aria-pressed="false">按压</button>
+      <span class="keys" aria-hidden="true"><kbd>G</kbd>抓握 <kbd>←→↑↓</kbd>旋转 <kbd>+ −</kbd>缩放 <kbd>空格</kbd>弹跳 <kbd>0</kbd>复位</span>
+      <button id="toolHold" aria-pressed="true">整手握</button><button id="toolSqueeze" aria-pressed="false">双指捏</button><button id="toolPinch" aria-pressed="false">牵拉</button><button id="toolPush" aria-pressed="false">按压</button>
       <span class="sep"></span><button id="bounce">弹跳</button><button id="dress" aria-label="重新穿上" hidden><span>重新</span>穿上</button>
     </div>
-    <button id="panelToggle" aria-controls="panel" aria-expanded="true">参数</button>
+    <button id="panelToggle" class="glass" aria-controls="panel" aria-expanded="true">参数</button>
   </div>
 </main>
 
 <aside id="panel" aria-label="模型参数">
-  <div class="panel-head"><h2>模型参数</h2><button id="closePanel" aria-label="收起模型参数">×</button></div>
-  <div class="tabs" role="group" aria-label="参数类别">
-    <button data-tab="form" aria-pressed="true">形态</button><button data-tab="surface" aria-pressed="false">上衣与材质</button><button data-tab="lowerWear" aria-pressed="false">下装</button>
+  <div class="panel-head">
+    <div class="tabs" role="tablist" aria-label="参数类别">
+      <button role="tab" id="tab-build" data-tab="build" aria-controls="build" aria-selected="false" tabindex="-1">身体</button><button role="tab" id="tab-form" data-tab="form" aria-controls="form" aria-selected="true">胸部</button><button role="tab" id="tab-topWear" data-tab="topWear" aria-controls="topWear" aria-selected="false" tabindex="-1">上衣</button><button role="tab" id="tab-lowerWear" data-tab="lowerWear" aria-controls="lowerWear" aria-selected="false" tabindex="-1">下装</button>
+    </div>
+    <button id="closePanel" aria-label="收起模型参数">×</button>
   </div>
   <div class="scroll">
-    <div id="braPairing" class="view-row"><label><input type="checkbox" id="autoBraSize" checked> 自动配码</label><output id="pairedBra" aria-live="polite"></output></div>
-    <section id="form">
-      <h3>身体样式</h3><div class="chips shapes" id="bodyStyles"></div>
-      <p id="styleStatus" role="status" hidden></p>
-      <h3>胸型</h3><div class="chips shapes" id="shapes"></div>
-      <h3>身体下围</h3><div class="chips bands" id="bands" role="group" aria-label="身体美码下围"></div>
-      <p id="bandRange"></p>
-      <div class="section-title"><h3>身体罩杯</h3><output id="sizeValue" for="size"></output></div>
-      <div class="chips cups" id="cups"></div>
-      <input id="size" type="range" data-k="size" min=".12" max="1.56" step=".01" aria-label="身体罩杯大小">
-      <output id="bustMeasures" for="size"></output>
-      <h3>轮廓</h3>
-      <label class="row">间距<input type="range" data-k="spacing" min="0" max="1" step=".01"><output></output></label>
-      <label class="row">朝向<input type="range" data-k="turn" min="0" max="1" step=".01"><output></output></label>
-      <label class="row">下垂<input type="range" data-k="sag" min="0" max="1" step=".01"><output></output></label>
-      <label class="row">上围<input type="range" data-k="upper" min="0" max="1" step=".01"><output></output></label>
-      <label class="row">尖挺<input type="range" data-k="point" min="0" max="1" step=".01"><output></output></label>
-      <h3>组织</h3>
-      <label class="row">柔软度<input type="range" data-k="soft" min="0" max="1" step=".01"><output></output></label>
+    <section id="build" role="tabpanel" aria-labelledby="tab-build" hidden>
+      <div class="group">
+        <h3>体型</h3>
+        <div class="chips thirds" id="bodyStyles" role="group" aria-label="体型"></div>
+        <p id="styleStatus" class="status" role="status" hidden></p>
+      </div>
+      <div class="group">
+        <h3>肤色</h3>
+        <div class="swatches" id="skins" role="group" aria-label="肤色"></div>
+      </div>
     </section>
-    <section id="surface" hidden>
-      <h3>内衣款式</h3><div class="chips garment-styles" id="garments"></div>
-      <h3>胸罩下围</h3><div class="chips bands" id="braBands" role="group" aria-label="胸罩美码下围"></div>
-      <div class="section-title"><h3>胸罩杯号</h3><output id="garmentSize"></output></div>
-      <div class="chips cups" id="braCups" role="group" aria-label="胸罩尺码"></div>
-      <p id="braFitStatus" role="status" hidden></p>
-      <h3>面料颜色</h3><div class="swatches" id="braColors"></div>
-      <h3>肤色</h3><div class="swatches" id="skins"></div>
-      <h3>乳头形态</h3><div class="chips" id="nipples"></div>
-      <label class="row">乳晕大小<input type="range" data-k="areola" min="0" max="1" step=".01"><output></output></label>
-      <label class="row">乳头大小<input type="range" data-k="nippleSize" min="0" max="1" step=".01"><output></output></label>
-      <h3>乳晕颜色</h3><div class="swatches" id="areolaColors"></div>
+
+    <section id="form" role="tabpanel" aria-labelledby="tab-form">
+      <div class="group">
+        <div class="group-head"><h3>尺码</h3><output id="sizeValue" for="size"></output></div>
+        <div class="field"><span class="label">下围</span><div class="chips sizes" id="bands" role="group" aria-label="身体美码下围"></div></div>
+        <div class="field">
+          <span class="label">罩杯</span>
+          <div>
+            <div class="chips sizes" id="cups" role="group" aria-label="身体罩杯"></div>
+            <input id="size" type="range" data-k="size" min=".12" max="1.56" step=".01" aria-label="身体罩杯微调">
+          </div>
+        </div>
+        <output id="bustMeasures" for="size"></output>
+      </div>
+      <div class="group">
+        <h3>胸型</h3>
+        <div class="chips thirds" id="shapes" role="group" aria-label="胸型"></div>
+        <div class="sliders">
+          <label class="field">间距<input type="range" data-k="spacing" min="0" max="1" step=".01"></label>
+          <label class="field">朝向<input type="range" data-k="turn" min="0" max="1" step=".01"></label>
+          <label class="field">下垂<input type="range" data-k="sag" min="0" max="1" step=".01"></label>
+          <label class="field">上围<input type="range" data-k="upper" min="0" max="1" step=".01"></label>
+          <label class="field">尖挺<input type="range" data-k="point" min="0" max="1" step=".01"></label>
+        </div>
+      </div>
+      <div class="group">
+        <h3>组织</h3>
+        <label class="field">柔软度<input type="range" data-k="soft" min="0" max="1" step=".01"></label>
+      </div>
+      <div class="group">
+        <h3>乳头</h3>
+        <div class="chips thirds" id="nipples" role="group" aria-label="乳头形态"></div>
+        <div class="swatches" id="areolaColors" role="group" aria-label="乳晕颜色"></div>
+        <label class="field">大小<input type="range" data-k="nippleSize" min="0" max="1" step=".01"></label>
+        <label class="field">乳晕<input type="range" data-k="areola" min="0" max="1" step=".01"></label>
+      </div>
     </section>
-    <section id="lowerWear" hidden>
-      <h3>内裤</h3><div class="chips" id="briefChoices"></div>
-      <h3>内裤颜色</h3><div class="swatches" id="briefColors"></div>
-      <h3>丝袜</h3><div class="chips" id="hoseChoices"></div>
-      <h3>丝袜颜色</h3><div class="swatches" id="hoseColors"></div>
-      <label class="row">浓淡<input type="range" id="hoseDensity" min="0" max="1" step=".01" value=".65"><output>65%</output></label>
-      <h3>吊袜带</h3><div class="chips" id="beltChoices"></div>
+
+    <section id="topWear" role="tabpanel" aria-labelledby="tab-topWear" hidden>
+      <div class="group">
+        <h3>款式</h3>
+        <div class="chips halves" id="garments" role="group" aria-label="上衣款式"></div>
+      </div>
+      <div class="group">
+        <div class="group-head"><h3>尺码</h3><output id="garmentSize"></output><label class="switch">自动配码<input type="checkbox" role="switch" id="autoBraSize" checked></label></div>
+        <div class="field"><span class="label">下围</span><div class="chips sizes" id="braBands" role="group" aria-label="胸罩美码下围"></div></div>
+        <div class="field"><span class="label">罩杯</span><div class="chips sizes" id="braCups" role="group" aria-label="胸罩杯号"></div></div>
+        <p id="braFitStatus" class="status" role="status" hidden></p>
+      </div>
+      <div class="group">
+        <h3>颜色</h3>
+        <div class="swatches" id="braColors" role="group" aria-label="面料颜色"></div>
+      </div>
     </section>
-    <section class="view-settings">
-      <h3>观察</h3>
-      <div class="view-row"><span>镜头</span><div class="chips"><button class="chip" data-view="front">正面</button><button class="chip" data-view="side">侧面</button><button class="chip" data-view="back">背面</button><button class="chip" data-view="detail">近景</button></div></div>
-      <div class="view-row"><span>灯光</span><button id="sideLight" class="switch" aria-pressed="false">侧光<span aria-hidden="true"></span></button></div>
+
+    <section id="lowerWear" role="tabpanel" aria-labelledby="tab-lowerWear" hidden>
+      <div class="group">
+        <h3>内裤</h3>
+        <div class="chips" id="briefChoices" role="group" aria-label="内裤"></div>
+        <div class="swatches" id="briefColors" role="group" aria-label="内裤颜色"></div>
+      </div>
+      <div class="group">
+        <h3>丝袜</h3>
+        <div class="chips" id="hoseChoices" role="group" aria-label="丝袜"></div>
+        <div class="swatches" id="hoseColors" role="group" aria-label="丝袜颜色"></div>
+        <label class="field">浓淡<input type="range" id="hoseDensity" min="0" max="1" step=".01" value=".65"></label>
+      </div>
+      <div class="group">
+        <h3>吊袜带</h3>
+        <div class="chips" id="beltChoices" role="group" aria-label="吊袜带"></div>
+      </div>
     </section>
-    <details class="help"><summary>操作与素材</summary>
-      <p>拖动空白处旋转。右键拖动可从模型上旋转。滚轮在指针处缩放，双指开合可缩放或平移。</p>
-      <p>选「整手握」，按住一侧罩杯或皮肤，掌心贴住后五指会逐渐合拢。保持按住可持续握持，轻拖可托起或侧移，松手后组织回弹。</p>
-      <p>选「双指捏」可用拇指和食指局部夹捏。按住裸露的乳头，待两指合拢后向上拖，可提起这一侧乳房，松开会回弹。触笔可用笔压控制两种手势的合拢幅度。</p>
-      <p>身体和胸罩都使用美码。自动配码会按身体尺码换上同款胸罩，手选胸罩杯号或下围即可固定尺码。「形态」中的下围调整胸廓。试穿同一身体的不同尺码，可以在「上衣与材质」选择胸罩下围和杯号。下围号由实测下胸围换算，杯号按上胸围英寸数减去下围号确定。例如 36D 的目标上胸围是 40 英寸（101.6 厘米）。<a href="https://wacoal-america.com/pages/bra-fit-calculator" target="_blank" rel="noopener">华歌尔美国量码方法</a></p>
-      <p>选「牵拉」，捏住杯缘或带子，向外、向下拖。松手观察回贴或落下。脱落后可点「查看衣物」环绕检查杯型、内衬和折痕。应变颜色表示局部边长变化。</p>
-      <p>在「下身」视角轻拉袜面或内裤，松手会回贴。持续往下拉可降低袜口或腰边。袜口压痕随腿围和袜口位置变化。向外用力拉袜面会留下破口，抓住破口边缘可继续拉。向外扯开内裤侧缝，再拉可脱下。点「下装」里已穿的同款可复原，选「无」可单独脱下。</p>
-      <p>聚焦模型后，按住 G 可保持当前抓握，同时用方向键环绕观察。＋／－缩放，空格弹跳，0 复位。</p>
-      <p>两个手势共用微软 MRTK Hand Coach 的右手模型。双指捏使用原厂捏合动作。人体和衣物来自 MakeHuman，棚拍环境光来自 Poly Haven。<a href="./CREDITS.md" target="_blank" rel="noopener">模型、动作与衣物的来源和许可</a></p>
-    </details>
+
+    <footer class="panel-foot">
+      <a href="./CREDITS.md" target="_blank" rel="noopener">素材来源与许可</a>
+      <a href="https://wacoal-america.com/pages/bra-fit-calculator" target="_blank" rel="noopener">量码方法</a>
+    </footer>
   </div>
 </aside>
 <script type="module">
