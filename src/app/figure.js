@@ -4,7 +4,7 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, withLegs, LEG_KEYS, buildBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, withLegs, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Legwear } from '../legwear.js';
 import { legOpenings } from '../hosiery-pressure.js';
 import { setHosieryLook } from '../hosiery-material.js';
@@ -41,6 +41,10 @@ export const hoseLook = { pattern:'none', gloss:.5 };
 const sheerLayers = new THREE.Group();
 sheerLayers.matrixAutoUpdate = false; scene.add(sheerLayers);
 export let human, soft, bra;
+// low: the soft tissue of the buttocks, hips and upper thighs (human.js: lowerBody), null on a body without
+// lower-body sliders. It is drawn like the pull reaction, as offsets on the rest skin (writeReaction).
+export let low = null;
+const LOW_SOFTNESS = .5; // the breast softness slider is the breasts' own
 const rmap = new RadiusMap();
 let mapReady = false;
 const TAU = Math.PI * 2;
@@ -97,6 +101,7 @@ export function regenerate(newBody = false, preserveLower=false, sameUpper=false
   restLengths = new Float32Array(soft.ea.length); strainRestDirty = true;
   soft.setSupport(oldSup[0], oldSup[1], true);
   body.updateMatrixWorld(); soft.place(body.matrixWorld);
+  if (first) placeLow();
   proxyGeo.setAttribute('position', new THREE.BufferAttribute(soft.local, 3));
   if (first) proxyGeo.computeBoundingSphere();
 
@@ -284,12 +289,7 @@ function writeSkin(scope, fitLayers = false) {
   for (const v of relief.verts) { const o = 3 * v, h = relief.h[v] * (1 - .85 * (side3[v] > 0 ? sR : sL)); P3[o] += N3[o] * h; P3[o + 1] += N3[o + 1] * h; P3[o + 2] += N3[o + 2] * h; }
   let localPads;
   if (soft.squeeze) {
-    const inverse = body.matrixWorld.clone().invert();
-    localPads = soft.squeeze.contacts.map(pad => {
-      const center = new THREE.Vector3(pad.x, pad.y, pad.z).applyMatrix4(inverse);
-      const axis = new THREE.Vector3(pad.ax, pad.ay, pad.az).transformDirection(inverse);
-      return { x:center.x, y:center.y, z:center.z, ax:axis.x, ay:axis.y, az:axis.z, r:pad.r };
-    });
+    localPads = localPadsOf(soft.squeeze);
     projectFingerPads(P3, localPads, verts);
     // Leave room for the fitted fabric between the skin and the posed glove.
     soft.squeeze.surfaceContact?.project(P3, verts, body.matrixWorld, .0014);
@@ -316,6 +316,25 @@ function writeSkin(scope, fitLayers = false) {
   for(const at of [pA,nA])markSkinRange(at,0,H.render.wide*3);
 }
 
+// The pads of a hand (soft.squeeze) in body-local coordinates.
+function localPadsOf(squeeze) {
+  const inverse = body.matrixWorld.clone().invert();
+  return squeeze.contacts.map(pad => {
+    const center = new THREE.Vector3(pad.x, pad.y, pad.z).applyMatrix4(inverse);
+    const axis = new THREE.Vector3(pad.ax, pad.ay, pad.az).transformDirection(inverse);
+    return { x:center.x, y:center.y, z:center.z, ax:axis.x, ay:axis.y, az:axis.z, r:pad.r };
+  });
+}
+// The posed hand on drawn body-local skin P (the lower tissue, writeReaction): its pads and the glove
+// surface, over verts and their faces, as writeSkin does for the breasts.
+function pressDrawn(squeeze, P, verts, faces) {
+  const pads = localPadsOf(squeeze);
+  projectFingerPads(P, pads, verts);
+  squeeze.surfaceContact?.project(P, verts, body.matrixWorld, .0014);
+  squeeze.surfaceContact?.projectSkinFacets(P, verts, H.faces3, faces, body.matrixWorld, .0014);
+  projectFingerPads(P, pads, verts);
+}
+
 function updateSkinStrain() {
   const { ea, eb, restL, local } = soft;
   if (strainRestDirty) {
@@ -333,7 +352,9 @@ function updateSkinStrain() {
 }
 
 // Handled skin flushes and fades over a few seconds. Kept on the simulated vertices, refined like a displacement.
-export function touchSkin(i, amount) { flush1[i] = Math.min(1, flush1[i] + amount); flushing = 1; }
+// The lower tissue's flush is drawn in the reaction's rows of the buffers (lowFlush: it has some).
+let lowFlush = 0;
+export function touchSkin(i, amount) { flush1[i] = Math.min(1, flush1[i] + amount); flushing = 1; if (low?.g.mob[i] > 0) lowFlush = 1; }
 function updateFlush(dt) {
   if (!flushing) return;
   const k = Math.exp(-dt / 4.5); let mx = 0;
@@ -342,7 +363,13 @@ function updateFlush(dt) {
   const fA = skinGeo.attributes.aFlush, { start, list } = H.v3r;
   for (const v of dyn3.list) for (let q = start[v]; q < start[v + 1]; q++) fA.array[list[q]] = flush3[v];
   fA.clearUpdateRanges(); fA.addUpdateRange(0, H.render.wide); fA.needsUpdate = true;
-  if (mx < .004) { flushing = 0; flush1.fill(0); }
+  if (lowFlush && low) {
+    for (const i of low.active) { flush1[i] *= k; if (flush1[i] > mx) mx = flush1[i]; }
+    applyRows(H.S2, flush1, flush2, 1, lowState.dyn2); applyRows(H.S3, flush2, flush3, 1, lowState.dyn3);
+    for (const v of lowState.dyn3) for (let q = start[v]; q < start[v + 1]; q++) fA.array[list[q]] = flush3[v];
+    fA.addUpdateRange(H.reaction.rows.start, H.reaction.rows.count);
+  }
+  if (mx < .004) { flushing = 0; lowFlush = 0; flush1.fill(0); }
 }
 
 // ---- body motion (drives inertia) ----------------------------------------
@@ -384,7 +411,10 @@ function updateBody(dt) {
 // tissue, the cloth, the cuffs and their pressure): writeReaction() adds the refined offsets to the drawn
 // skin, Legwear bends its fabric with the skin it lies on (Legwear.warp), the picking proxy and the
 // loose-garment leg collider (followLegs) move with them, and a grip on moving legwear holds its place.
-const react = { pose: null, warp: null, version: 0, written: false, armsOut: false, stale: false, rest: null, last: new Float64Array(9) };
+// The soft tissue of the buttocks and thighs (low) is drawn through the same offsets: its rest follows the
+// posture (followPosture), and its lag behind it joins the refined offsets.
+// zero: the last full write had no posture (only the lower tissue moved the legs)
+const react = { pose: null, warp: null, version: 0, written: false, zero: false, armsOut: false, stale: false, rest: null, last: new Float64Array(9) };
 const reactPose = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
 const leanEuler = new THREE.Euler(), leanMatrix = new THREE.Matrix4(), leanAt = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
 function poseBody(p) {
@@ -483,11 +513,83 @@ function reactArrays() {
   return reactWork ??= { D0: new Float32Array(3 * H.n0), D1: new Float32Array(3 * H.n1), D2: new Float32Array(3 * H.n2), D3: new Float32Array(3 * H.n3),
     R3: new Float32Array(3 * H.n3), NR3: new Float32Array(3 * H.n3), proxy: new Float32Array(3 * H.n1) };
 }
+// ---- the lower body's soft tissue ----------------------------------------------------------
+// Simulated like the breasts (soft.js), in the rest frame of the body, but drawn the way the pull reaction
+// is: its level-1 displacement joins the reaction's offsets (writeReaction), so the leg skin, the fabric
+// lying on it (Legwear.warp) and the picking proxy follow it. Asleep and back at rest it costs nothing.
+// on: drawn this frame; dyn2, dyn3: the refined vertices it can move; faces: theirs; normalVerts, normalFaces,
+// rows: the drawn vertices whose normals it changes, the faces those normals sum, their rows in the buffers.
+const lowState = { on: false, dyn2: null, dyn3: null, faces: null, normalVerts: null, normalFaces: null, rows: null };
+const LOW_SHOWN = 1e-4; // under 0.1 mm the tissue is drawn at rest (redrawing every leg and its fabric for nothing)
+const ZERO_POSE = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
+function placeLow() {
+  const g = lowerBody(H);
+  low = g ? new Soft(g, LOW_SOFTNESS) : null; lowState.on = false; lowState.dyn2 = null; lowFlush = 0;
+  if (!low) return;
+  low.setSupport(0, 0, true); low.place(body.matrixWorld); low.awake = 0; // built at rest: nothing to settle
+  const m1 = new Uint8Array(H.n1); for (const i of low.active) m1[i] = 1;
+  const R = H.reaction, d2 = reach(H.S2, m1); // inside the reaction's reach by construction (lowerBody)
+  lowState.dyn2 = d2.list; lowState.dyn3 = reach(H.S3, d2.mask).list.filter(v => R.mask3[v]);
+  lowState.faces = facesOf(lowState.dyn3);
+  const corners = new Set(); for (const f of lowState.faces) for (const v of H.faces3[f]) if (R.normalMask[v]) corners.add(v);
+  lowState.normalVerts = Uint32Array.from(corners); lowState.normalFaces = facesOf(lowState.normalVerts);
+  let first = Infinity, last = -1;
+  for (const v of corners) for (let q = H.v3r.start[v]; q < H.v3r.start[v + 1]; q++) { first = Math.min(first, H.v3r.list[q]); last = Math.max(last, H.v3r.list[q]); }
+  lowState.rows = { start: first, count: last - first + 1 };
+  // the reaction entries under the tissue (followPosture)
+  const under = new Set(); for (const i of low.active) for (let k = H.S1.rowStart[i]; k < H.S1.rowStart[i + 1]; k++) if (R.at[H.S1.col[k]] >= 0) under.add(R.at[H.S1.col[k]]);
+  lowState.entries = Uint32Array.from(under); lowState.D0 = new Float32Array(3 * H.n0); lowState.posed = false;
+}
+// The pull reaction's posture moves the legs under the tissue (its level-0 offsets, drawn by writeReaction).
+// Each step the tissue's rest moves with them, so it lags and swings as it does when the whole body moves;
+// its displacement from that rest is what writeReaction adds to the posture.
+function followPosture() {
+  const pose = react.pose, R0 = low.g.restN, L = low.restL;
+  if (!pose) {
+    if (lowState.posed) for (const i of low.active) { const o = 3 * i; L[o] = R0[o]; L[o + 1] = R0[o + 1]; L[o + 2] = R0[o + 2]; }
+    lowState.posed = false; return;
+  }
+  const D = lowState.D0, S = H.S1;
+  reactionOffsets(H, pose, D, lowState.entries);
+  for (const i of low.active) {
+    let x = 0, y = 0, z = 0;
+    for (let k = S.rowStart[i]; k < S.rowStart[i + 1]; k++) { const c = 3 * S.col[k], w = S.w[k]; x += w * D[c]; y += w * D[c + 1]; z += w * D[c + 2]; }
+    const o = 3 * i; L[o] = R0[o] + x; L[o + 1] = R0[o + 1] + y; L[o + 2] = R0[o + 2] + z;
+  }
+  lowState.posed = true;
+}
+// The lower tissue alone moved, over legs otherwise at rest (react.zero): only its own skin is rewritten.
+function writeLow(W) {
+  const { D1, D2, D3, R3, NR3 } = W, L = low.disp, pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
+  for (const i of low.active) { const o = 3 * i; D1[o] = L[o]; D1[o + 1] = L[o + 1]; D1[o + 2] = L[o + 2]; }
+  applyRows(H.S2, D1, D2, 3, lowState.dyn2); applyRows(H.S3, D2, D3, 3, lowState.dyn3);
+  for (const v of lowState.dyn3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
+  if (low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
+  accumulateNormals(H.faces3, lowState.normalFaces, R3, NR3, lowState.normalVerts);
+  for (const v of lowState.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+  for (const a of [pA, nA]) markSkinRange(a, 3 * lowState.rows.start, 3 * lowState.rows.count);
+}
+// After the fixed steps. Returns whether the drawn lower body must be rewritten.
+function updateLow(stepped) {
+  if (!low || !stepped) return false;
+  const held = Boolean(low.squeeze || low.pins || low.pusher), D = low.disp;
+  let most = 0;
+  if (!held) for (const i of low.active) { const o = 3 * i; most = Math.max(most, Math.abs(D[o]), Math.abs(D[o + 1]), Math.abs(D[o + 2])); }
+  // falling asleep (still, its set recovered to under 0.3 mm): put back exactly at rest
+  if (!held && low.awake <= 0 && most > 0) { low.place(body.matrixWorld); most = 0; }
+  const on = held || most > LOW_SHOWN;
+  const changed = on || lowState.on;
+  lowState.on = on;
+  return changed;
+}
+// For the checks (debug.js): drawn off its rest or not, the drawn vertices it moves, the rest skin under them.
+export const lowerTissue = { get on() { return lowState.on; }, get dyn3() { return lowState.dyn3; }, P3, N3 };
+
 // Per frame, after the skin and the cuff pressure were written. lower: P3 under the legs may have changed
-// (cuff pressure); tissue: the simulated tissue moved (the picking proxy copies it). Returns whether the
-// drawn body changed.
-function writeReaction(lower, tissue) {
-  const R = H.reaction, pose = react.pose, pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
+// (cuff pressure); tissue: the simulated tissue moved (the picking proxy copies it); legs: the lower
+// tissue moved (updateLow). Returns whether the drawn body changed.
+function writeReaction(lower, tissue, legs = false) {
+  const R = H.reaction, pose = react.pose ?? (lowState.on ? ZERO_POSE : null), pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
   if (!pose || !R) {
     if (!react.written) return false;
     // back to the rest frame, exactly: the rest positions and normals, the shared proxy
@@ -498,17 +600,23 @@ function writeReaction(lower, tissue) {
     react.armsOut = false;
     proxyGeo.setAttribute('position', new THREE.BufferAttribute(soft.local, 3));
     followLegs(H, null);
-    react.written = false; react.warp = null; react.version++;
+    react.written = false; react.zero = false; react.warp = null; react.version++;
     for (const layer of legwear.values()) layer.warp = null;
     return true;
   }
   const last = react.last, now = [pose.left, pose.right, ...pose.turns.left.leg, ...pose.turns.right.leg, pose.turns.left.foot[0]];
   const W = reactArrays(), { D0, D1, D2, D3, R3, NR3 } = W, [, l1, l2, l3] = R.lists;
-  if (!lower && !react.stale && react.written && now.every((v, i) => v === last[i])) {
+  if (!lower && !legs && !react.stale && react.written && now.every((v, i) => v === last[i])) {
     if (tissue) { proxyLegs(W, l1); return true; }
     return false;
   }
-  last.set(now); react.stale = false;
+  if (pose === ZERO_POSE && react.zero && react.written && !lower && !react.stale) {
+    writeLow(W); proxyLegs(W, l1);
+    react.version++; react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version };
+    for (const layer of legwear.values()) layer.warp = react.warp;
+    return true;
+  }
+  last.set(now); react.stale = false; react.zero = pose === ZERO_POSE;
   // A hand hangs beside its thigh: where the thigh moves toward it, the forearm swings away as far.
   const probes = handProbes();
   for (const [s, side] of [['left', 1], ['right', -1]]) {
@@ -523,9 +631,12 @@ function writeReaction(lower, tissue) {
     arm[0] = -fz / reach; arm[1] = 0; arm[2] = fx / reach;
   }
   reactionOffsets(H, pose, D0, R.legEntries);
-  applyRows(H.S1, D0, D1, 3, l1); applyRows(H.S2, D1, D2, 3, l2); applyRows(H.S3, D2, D3, 3, l3);
+  applyRows(H.S1, D0, D1, 3, l1);
+  if (lowState.on) { const L = low.disp; for (const i of low.active) { const o = 3 * i; D1[o] += L[o]; D1[o + 1] += L[o + 1]; D1[o + 2] += L[o + 2]; } }
+  applyRows(H.S2, D1, D2, 3, l2); applyRows(H.S3, D2, D3, 3, l3);
   for (const v of l3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
   for (const v of R.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
+  if (lowState.on && low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
   accumulateNormals(H.faces3, R.faces, R3, NR3, R.normalVerts);
   for (const v of R.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
   // the forearms turn rigidly at the elbow, by their refined share: positions and normals turn together
@@ -600,7 +711,8 @@ function measureHeld() {
     dir.transformDirection(layer.mesh.matrixWorld).transformDirection(toBody);
     held = h; return;
   }
-  const pins = bra.pins ?? (soft.pins && !soft.squeeze ? soft.pins : null);
+  const tissue = low?.pins && !low.squeeze ? low : soft;
+  const pins = bra.pins ?? (tissue.pins && !tissue.squeeze ? tissue.pins : null);
   if (!pins) return;
   // where the firmly held pins are and where they were taken
   let weight = 0; at.set(0, 0, 0); gripFrom.set(0, 0, 0);
@@ -612,7 +724,7 @@ function measureHeld() {
   at.multiplyScalar(1 / weight); gripFrom.multiplyScalar(1 / weight);
   dir.subVectors(at, gripFrom); const travel = dir.length();
   if (pins === bra.pins) { h.kind = 'bra'; h.material = bra.G.alphaMode === 'lace' ? 'lace' : 'cotton'; h.tension = bra.state === 'off' ? 0 : Math.min(1, travel / .06); }
-  else { h.kind = 'skin'; h.material = 'skin'; h.tension = soft.hand?.taut ?? 0; }
+  else { h.kind = 'skin'; h.material = 'skin'; h.tension = tissue.hand?.taut ?? 0; }
   at.applyMatrix4(toBody); h.hand.copy(at); dir.transformDirection(toBody);
   if (!travel) dir.set(0, 0, 0);
   held = h;
@@ -630,12 +742,14 @@ export function wakeSoft() { if (soft) soft.wake(); }
 
 // ---- fixed-step simulation (sequenced by loop.js) ------------------------
 // What the fixed steps of the current frame changed. Written here only; read by loop.js.
-export const changes = { skin: false, cloth: false, lower: false };
-export function beginFrame() { changes.skin = changes.cloth = changes.lower = false; }
+// legs: the lower tissue stepped.
+export const changes = { skin: false, cloth: false, lower: false, legs: false };
+export function beginFrame() { changes.skin = changes.cloth = changes.lower = changes.legs = false; }
 // Body motion and the eased garment support. Returns whether the body is moving.
 export function stepBody(STEP) {
   const moving = updateBody(STEP);
-  if (moving) soft.wake(1);
+  if (moving) { soft.wake(1); low?.wake(1); }
+  if (low) followPosture();
   const target = bra.support, rate = 11 - 5 * Math.min(1.2, params.size);
   for (let s = 0; s < 2; s++) supDisplay[s] += (target[s] - supDisplay[s]) * (1-Math.exp(-STEP*rate));
   if (soft.setSupport(supDisplay[0], supDisplay[1])) { strainRestDirty = true; changes.skin = true; }
@@ -655,6 +769,7 @@ export function stepCloth(STEP, moving, onLayerState) {
   if (moving || soft.awake > 0 || bra.pins) bra.wake(.5);
   const stepped = soft.step(STEP, body.matrixWorld);
   if (stepped) { changes.skin = true; mapReady = false; }
+  if (low?.step(STEP, body.matrixWorld)) changes.legs = true;
   if (bra.awake > 0 || bra.pins) {
     if (bra.state !== 'on' && !mapReady) { rmap.build(soft.local, H.n1); mapReady = true; }
     bra.step(STEP, body.matrixWorld, soft, rmap); changes.cloth = true;
@@ -665,11 +780,12 @@ export function stepCloth(STEP, moving, onLayerState) {
 export function finishFrame(elapsed) {
   const fitLayers = changes.skin && changes.cloth && soft.squeeze && bra.state !== 'off';
   if (changes.skin) { writeSkin('live', fitLayers); proxyGeo.attributes.position.needsUpdate = true; }
-  if (!react.pose && !react.written) { if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();} }
+  const legs = updateLow(changes.legs);
+  if (!react.pose && !react.written && !lowState.on) { if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();} }
   else {
-    // the cuffs press the rest skin first; the posture then moves skin and fabric together
+    // the cuffs press the rest skin first; the posture and the lower tissue then move skin and fabric together
     if (changes.lower) for (const layer of legwear.values()) syncHosePressure(layer);
-    if (writeReaction(changes.lower, changes.skin)) changes.skin = true;
+    if (writeReaction(changes.lower, changes.skin, legs)) changes.skin = true;
     if (changes.lower) for (const layer of legwear.values()) layer.update();
   }
   const hosiery=legwear.get(lowerSelection.hosiery);

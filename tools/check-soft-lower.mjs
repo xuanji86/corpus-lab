@@ -1,0 +1,289 @@
+// Start the preview, then run node tools/check-soft-lower.mjs [URL] [--shots DIR]. Requires Node 22+ and a local Chrome.
+// The soft tissue of the buttocks and thighs (human.js: lowerBody, drawn by app/figure.js) in the real page,
+// with real pointer gestures and frames stepped by hand:
+//   - each outfit (bare, briefs, briefs + stockings, pantyhose): a press (按压, through the lower wear), and on
+//     bare skin the whole hand (整手握) and two fingers (双指捏), on the buttock (from behind) and on the front
+//     of the thigh: the drawn skin dents by millimetres and bulges beside the contact, the tissue keeps its
+//     volume (1 %), no worn fabric vertex is drawn under the skin it lies on, fabric pressed through goes in
+//     with the skin, and after letting go the tissue falls asleep exactly at rest (drawn rows bit-identical
+//     to before);
+// On lower wear the whole hand and two fingers take hold of the fabric (pulling it, as before); the press
+// reaches the tissue through it (app/input.js: pick).
+// --only OUTFIT: one outfit (bare, briefs, stockings, pantyhose).
+//   - a bounce: the tissue swings, decays and falls asleep at rest within 4 s; the fabric follows it.
+// --shots DIR: also save the frames (gestures held, bounce peak and settled, back and side views, two leg presets).
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+
+const argv = process.argv.slice(2), shotsAt = argv.indexOf('--shots'), shots = shotsAt >= 0 ? argv[shotsAt + 1] : null;
+const url = argv.find((a, i) => !a.startsWith('--') && !['--shots', '--only'].includes(argv[i - 1])) ?? 'http://localhost:5178/';
+const profile = await mkdtemp(path.join(tmpdir(), 'corpus-soft-lower-'));
+const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
+const browser = spawn(exe, ['--headless', '--no-first-run', '--hide-scrollbars', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const exited = once(browser, 'close');
+let socket;
+try {
+  let port;
+  for (let attempt = 0; attempt < 100 && !port; attempt++) {
+    try { port = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; } catch { await pause(50); }
+  }
+  assert.ok(port, 'Chrome did not open its debugging socket');
+  const pages = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
+  socket = new WebSocket(pages.find(p => p.type === 'page').webSocketDebuggerUrl);
+  await once(socket, 'open');
+  const pending = new Map(), errors = []; let seq = 0;
+  socket.addEventListener('message', ({ data }) => {
+    const reply = JSON.parse(data);
+    if (reply.method === 'Runtime.exceptionThrown') errors.push(reply.params.exceptionDetails.exception?.description ?? reply.params.exceptionDetails.text);
+    const resolve = pending.get(reply.id);
+    if (resolve) { pending.delete(reply.id); resolve(reply); }
+  });
+  async function call(method, params = {}) {
+    const id = ++seq, result = new Promise(resolve => pending.set(id, resolve));
+    socket.send(JSON.stringify({ id, method, params })); const reply = await result;
+    if (reply.error) throw Error(method + ': ' + reply.error.message); return reply.result;
+  }
+  async function evaluate(expression) {
+    const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true });
+    if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  }
+  await call('Page.enable'); await call('Runtime.enable');
+  await call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 900, deviceScaleFactor: 1, mobile: false });
+  await call('Page.addScriptToEvaluateOnNewDocument', { source:
+    'let clock=0;const queue=[];window.requestAnimationFrame=fn=>queue.push(fn);window.stepScreen=()=>{clock+=1000/60;queue.splice(0).forEach(fn=>fn(clock));};' });
+  await call('Page.navigate', { url }); const deadline = Date.now() + 45000;
+  while (!await evaluate('Boolean(window.__lab)')) { if (Date.now() > deadline) throw Error('Model failed to load. ' + errors.join('; ')); await pause(100); }
+  await evaluate('stepScreen(); window.click = s => document.querySelector(s).click(); click("#closePanel"); click("[data-frame=full]"); __lab.tick(4, 1/120); 0');
+  await evaluate('(' + setupSoftLowerProbe.toString() + ')()');
+  assert.ok(await evaluate('Boolean(__lab.low && __lab.lowerTissue)'), 'The page has no lower-body tissue. ' + await evaluate('JSON.stringify([String(__lab.low), Boolean(__lab.humanData.reaction), Boolean(__lab.humanData.legAsset), Object.keys(__lab).join()])'));
+  if (shots) await mkdir(shots, { recursive: true });
+  const capture = async name => { if (!shots) return; await evaluate('__lab.tick(1, 1/120); 0'); const { data } = await call('Page.captureScreenshot', { format: 'png' }); await writeFile(path.join(shots, name + '.png'), Buffer.from(data, 'base64')); };
+  const mouse = (type, p) => call('Input.dispatchMouseEvent', { type: { down: 'mousePressed', move: 'mouseMoved', up: 'mouseReleased' }[type], x: p.x, y: p.y, button: 'left', buttons: type === 'up' ? 0 : 1, clickCount: 1 });
+  const tick = n => evaluate(`__lab.tick(${n}, 1/120); 0`);
+  const choose = (group, id) => `click('#${group} [data-v="${id}"]')`;
+  const OUTFITS = {
+    bare: [['briefChoices', 'none'], ['hoseChoices', 'none'], ['beltChoices', 'none']],
+    briefs: [['briefChoices', 'sport-briefs'], ['hoseChoices', 'none'], ['beltChoices', 'none']],
+    stockings: [['briefChoices', 'sport-briefs'], ['hoseChoices', 'sheer-stockings'], ['beltChoices', 'none']],
+    pantyhose: [['briefChoices', 'none'], ['hoseChoices', 'pantyhose-01'], ['beltChoices', 'none']],
+  };
+  async function dress(outfit, legs = null) {
+    await evaluate(`${OUTFITS[outfit].map(([g, v]) => choose(g, v)).join(';')}; ${legs ? `__lab.setLegs(${JSON.stringify(legs)});` : ''} __lab.tick(300, 1/120); 0`);
+  }
+  const TOOLS = { push: '#toolPush', hold: '#toolHold', squeeze: '#toolSqueeze' };
+  // Step until the tissue is asleep and the body back from any pull reaction (at most 10 s); with the time it took.
+  async function settle() {
+    let t = 0;
+    for (; t < 10 && !await evaluate('__lab.low.awake <= 0 && !__lab.reaction.drawn'); t += .5) await tick(60);
+    return { ...await evaluate('slp.rest()'), seconds: t };
+  }
+  const results = [];
+  // One gesture held still, measured, then let go. part: 'buttock' (seen from behind) or 'thigh' (from the front).
+  async function gesture(outfit, part, tool, view = part === 'buttock' ? 180 : 0, shot = null) {
+    await evaluate(`click(${JSON.stringify(TOOLS[tool])}); slp.camera(${JSON.stringify(part)}, ${view}); __lab.tick(2, 1/120); slp.remember(); 0`);
+    const at = await evaluate(`slp.target(${JSON.stringify(part)}, ${JSON.stringify(tool)})`);
+    assert.ok(at, `${outfit} ${part} ${tool}: no visible soft ${part} to reach`);
+    await mouse('down', at); await tick(tool === 'push' ? 40 : 80);
+    const held = await evaluate(`({ ...slp.read(${JSON.stringify(tool)}, ${JSON.stringify(at.world)}), fabricDent: slp.fabricDent(${JSON.stringify(at.world)}) })`);
+    if (shot) { await capture(shot); await evaluate(`slp.camera(${JSON.stringify(part)}, ${view + 40}, .55); 0`); await capture(shot + '-close'); }
+    await mouse('up', at);
+    const after = await settle();
+    const tag = `${outfit} ${part} ${tool}`;
+    assert.ok(held.engaged, tag + ': the gesture did not take hold of the tissue. ' + JSON.stringify(held));
+    assert.ok(held.dent > 2, tag + ': the pressed skin must dent by millimetres. ' + JSON.stringify(held));
+    assert.ok(held.bulge > .2, tag + ': the displaced tissue must bulge beside the contact. ' + JSON.stringify(held) + await evaluate('JSON.stringify(lastHist)'));
+    assert.ok(held.volume < .01, tag + ': the tissue lost volume. ' + JSON.stringify(held));
+    assert.equal(held.under, 0, tag + ': worn fabric drawn under its skin. ' + JSON.stringify(held));
+    if (at.covered) assert.ok(held.fabricDent > .6 * held.dent, tag + ': the fabric over the press must go in with the skin. ' + JSON.stringify(held));
+    assert.ok(after.asleep && !after.on && after.rows && after.residual === 0, tag + ': after letting go the tissue must come back exactly to rest. ' + JSON.stringify(after));
+    results.push({ tag, dentMm: +held.dent.toFixed(2), fabricDentMm: +held.fabricDent.toFixed(2), bulgeMm: +held.bulge.toFixed(2), volumeError: +held.volume.toExponential(1), fabricUnder: held.under, fabricChecked: held.checked, glove: held.glove, restSeconds: after.seconds, restored: after.rows });
+    console.log(tag, JSON.stringify(results.at(-1)));
+  }
+
+  const only = argv.includes('--only') ? argv[argv.indexOf('--only') + 1] : null; // one outfit, for a quick look
+  for (const outfit of Object.keys(OUTFITS)) {
+    if (only && outfit !== only) continue;
+    await dress(outfit);
+    for (const part of ['buttock', 'thigh']) {
+      const covered = await evaluate(`slp.camera(${JSON.stringify(part)}, ${part === 'buttock' ? 180 : 0}); __lab.tick(2, 1/120); slp.covered(${JSON.stringify(part)})`);
+      for (const tool of covered ? ['push'] : ['push', 'hold', 'squeeze']) await gesture(outfit, part, tool, undefined, `${outfit}-${part}-${tool}`);
+    }
+    // a bounce, from behind
+    await evaluate('slp.camera("buttock", 180); __lab.tick(2, 1/120); slp.remember(); click("#bounce"); 0');
+    let peak = 0, peakAt = -1, under = 0, checked = 0;
+    for (let k = 0; k < 60; k++) {
+      await tick(2); const m = await evaluate('slp.swing()');
+      if (m.disp > peak) { peak = m.disp; peakAt = k; if (shots && k < 20) await capture(`${outfit}-bounce-peak`); }
+      under = Math.max(under, m.under); checked = Math.max(checked, m.checked);
+    }
+    const settled = await settle(); await capture(`${outfit}-bounce-settled`);
+    assert.ok(peak > 1.5, outfit + ': a bounce must swing the buttocks and thighs by millimetres (' + peak.toFixed(2) + ' mm)');
+    assert.equal(under, 0, outfit + ': fabric drawn under the swinging skin');
+    assert.ok(settled.asleep && !settled.on && settled.rows && settled.residual === 0 && settled.seconds < 5, outfit + ': the bounce must settle exactly at rest. ' + JSON.stringify(settled));
+    console.log(outfit, 'bounce: peak', peak.toFixed(2), 'mm at', (peakAt * 2 / 120).toFixed(2), 's, fabric vertices checked', checked, ', under skin', under, ', asleep exactly at rest', (1 + settled.seconds).toFixed(1), 's after the bounce');
+  }
+  if (!only) {
+    // a pull on the stocking: the body reacts (app/reflex.js) and the buttocks and thighs follow it
+    await dress('stockings');
+    await evaluate('click("#toolPinch"); slp.camera("thigh", 0, 1.3); __lab.tick(2, 1/120); slp.remember(); 0');
+    const grip = await evaluate('slp.stocking()');
+    await mouse('down', grip); await tick(4);
+    let swing = 0, posed = 0, under = 0;
+    for (let i = 1; i <= 24; i++) {
+      await mouse("move", { x: grip.x + 3 * i, y: grip.y - i }); await tick(4);
+      const m = await evaluate('({ ...slp.swing(), posed: __lab.reflex.posture.left })'); swing = Math.max(swing, m.disp); posed = Math.max(posed, m.posed); under = Math.max(under, m.under);
+    }
+    await tick(60); await mouse("up", { x: grip.x + 72, y: grip.y - 24 });
+    for (let k = 0; k < 30; k++) { await tick(2); const m = await evaluate('slp.swing()'); swing = Math.max(swing, m.disp); under = Math.max(under, m.under); }
+    if (shots) await capture('stockings-pull-rebound');
+    const settled = await settle();
+    assert.ok(posed > .3 && swing > .5, 'A strong stocking pull must make the body react and the tissue follow. ' + JSON.stringify({ posed, swing }));
+    assert.equal(under, 0, 'Fabric drawn under the reacting, swinging skin');
+    assert.ok(settled.asleep && !settled.on && !settled.drawn && settled.rows, 'After the pull everything must come back to rest. ' + JSON.stringify(settled));
+    console.log('stocking pull: reaction weight', posed.toFixed(2), '· tissue swing', swing.toFixed(2), 'mm · fabric under skin', under, '· back at rest');
+  }
+  if (shots && !only) {
+    // side views, and two lower-body presets from behind and the side
+    await dress('bare');
+    for (const [part, tool] of [['buttock', 'push'], ['buttock', 'hold'], ['thigh', 'hold']]) await gesture('bare', part, tool, 90, `bare-${part}-${tool}-side`);
+    for (const [preset, legs] of [['pear', { hips: .9, buttocks: .4, thigh: .8, calf: .3, length: -.3 }], ['slim', { hips: -.6, buttocks: -.5, thigh: -.8, calf: -.6, length: .4 }]]) {
+      for (const outfit of ['bare', 'stockings']) {
+        await dress(outfit, legs);
+        await gesture(outfit + '-' + preset, 'buttock', 'push', 180, `${preset}-${outfit}-buttock-push`);
+        if (outfit === 'bare') await gesture(outfit + '-' + preset, 'buttock', 'hold', 150, `${preset}-${outfit}-buttock-hold`);
+        await evaluate('slp.camera("buttock", 120); __lab.tick(2, 1/120); click("#bounce"); __lab.tick(14, 1/120); 0'); await capture(`${preset}-${outfit}-bounce-peak-side`);
+        await tick(480); await capture(`${preset}-${outfit}-bounce-settled-side`);
+      }
+    }
+  }
+  assert.deepEqual(errors, []);
+  console.log('ok');
+} finally {
+  socket?.close(); browser.kill(); await exited; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+}
+
+function setupSoftLowerProbe() {
+  const l = window.__lab, T = l.THREE, canvas = document.querySelector('#scene');
+  let skin; l.camera.parent.traverse(o => { if (o.geometry?.hasAttribute('aMask')) skin = o; });
+  const pos = skin.geometry.attributes.position, v = new T.Vector3();
+  const pixel = world => { v.copy(world).project(l.camera); const r = canvas.getBoundingClientRect(); return { x: Math.round(r.x + (1 + v.x) * r.width / 2), y: Math.round(r.y + (1 - v.y) * r.height / 2) }; };
+  const L = () => l.humanData.landmarks, hipY = () => (L().leftHip.position[1] + L().rightHip.position[1]) / 2, kneeY = () => L().leftKnee.position[1];
+  let rest = null;
+  // fabric vertices drawn under the drawn skin of their own skin vertex (the legs' warp, or the rest skin)
+  function under() {
+    const o = l.reaction.offsets; let count = 0, checked = 0;
+    for (const g of l.legwear.values()) {
+      if (!g.mesh.visible || g.state === 'detached') continue;
+      const a = g.mesh.geometry.attributes.position.array, S = o && g.warp ? o.R3 : g.skin, N = o && g.warp ? o.NR3 : g.skinNormals;
+      for (let i = 0; i < g.src.length; i++) {
+        const s = g.fineSeed[g.src[i]], j = 3 * s; if (!l.low.g.mob || !dyn.has(s)) continue;
+        const d = (a[3 * i] - S[j]) * N[j] + (a[3 * i + 1] - S[j + 1]) * N[j + 1] + (a[3 * i + 2] - S[j + 2]) * N[j + 2];
+        checked++; if (d < 0) count++;
+      }
+    }
+    return { count, checked };
+  }
+  let dyn = new Set(), fabric = new Map();
+  window.slp = {
+    camera(part, yaw, d = .95) {
+      const y = part === 'buttock' ? hipY() - .05 : (hipY() + kneeY()) / 2 + .03, z = part === 'buttock' ? -.04 : .03, a = yaw * Math.PI / 180, c = l.camera;
+      c.position.set(Math.sin(a) * d, y + .04, z + Math.cos(a) * d); c.lookAt(0, y, z); c.updateMatrixWorld();
+    },
+    // the drawn leg rows, to compare with after letting go
+    remember() {
+      const R = l.humanData.reaction, { start, count } = R.rows;
+      rest = pos.array.slice(3 * start, 3 * (start + count)); dyn = new Set(l.lowerTissue.dyn3);
+      fabric = new Map([...l.legwear].filter(([, g]) => g.mesh.visible).map(([id, g]) => [id, g.mesh.geometry.attributes.position.array.slice()]));
+    },
+    // how far the worn fabric over the contact went in with the skin (mm, the most of any layer)
+    fabricDent(at) {
+      const { P3, N3 } = l.lowerTissue, c = new T.Vector3(...at).applyMatrix4(new T.Matrix4().copy(skin.matrixWorld).invert()); let most = 0;
+      for (const [id, was] of fabric) {
+        const g = l.legwear.get(id), a = g.mesh.geometry.attributes.position.array;
+        for (let i = 0; i < g.src.length; i++) {
+          const j = 3 * g.fineSeed[g.src[i]]; if (Math.hypot(P3[j] - c.x, P3[j + 1] - c.y, P3[j + 2] - c.z) > .035) continue;
+          most = Math.max(most, -((a[3 * i] - was[3 * i]) * N3[j] + (a[3 * i + 1] - was[3 * i + 1]) * N3[j + 1] + (a[3 * i + 2] - was[3 * i + 2]) * N3[j + 2]));
+        }
+      }
+      return 1000 * most;
+    },
+    // a visible point of the left stocking 13 cm below its top, toward the front
+    stocking() {
+      const g = l.legwear.get('sheer-stockings'), P = g.pos, height = g.tops[0] - .13;
+      const ids = Array.from({ length: g.asset.n }, (_, i) => i).filter(i => P[3 * i] > .02).sort((a, b) => Math.abs(P[3 * a + 1] - height) - .3 * P[3 * a + 2] - Math.abs(P[3 * b + 1] - height) + .3 * P[3 * b + 2]);
+      for (const i of ids) {
+        const w = g.mesh.localToWorld(g.drawnPoint(i, new T.Vector3())), p = pixel(w), hit = l.pickAt(p.x, p.y);
+        if (hit?.kind === 'legwear' && hit.layer === 'sheer-stockings' && document.elementFromPoint(p.x, p.y) === canvas) return p;
+      }
+      throw Error('No visible stocking');
+    },
+    // whether lower wear lies over the soft part (then only a press reaches it)
+    covered(part) {
+      const t = this.target(part, 'push', true);
+      return t ? t.covered : true;
+    },
+    // a visible point of the soft part on the left side, facing the camera: the crown of the buttock, the
+    // front of the thigh
+    target(part, tool, probe = false) {
+      const s = l.low, H = l.humanData, P = s.pos, M = skin.matrixWorld, hy = hipY(), ky = kneeY(), cam = l.camera.position;
+      const ids = [...s.lists[1]].filter(i => {
+        const y = H.base1[3 * i + 1], z = H.base1[3 * i + 2];
+        return s.g.mob[i] > .5 && (part === 'buttock' ? z < -.02 && y > hy - .13 && y < hy + .02 : z > .02 && y < hy - .07 && y > ky + .16);
+      }).sort((a, b) => part === 'buttock' ? H.base1[3 * a + 2] - H.base1[3 * b + 2] : H.base1[3 * b + 2] - H.base1[3 * a + 2]);
+      const w = new T.Vector3(), n = new T.Vector3();
+      for (const i of ids.slice(0, 160)) {
+        w.fromArray(P, 3 * i); n.fromArray(s.g.baseN, 3 * i).transformDirection(M);
+        if (n.dot(v.copy(cam).sub(w).normalize()) < .55) continue;
+        const p = pixel(w); if (document.elementFromPoint(p.x, p.y) !== canvas) continue;
+        const hit = l.pickAt(p.x, p.y);
+        if (!hit) continue;
+        const d = w.distanceTo(cam);
+        if (hit.kind === 'skin' && Math.abs(hit.d - d) < .01) return { ...p, world: w.toArray(), covered: false };
+        if (hit.kind === 'legwear' && d - hit.d < .012 && d - hit.d > -.002) { if (probe || tool === 'push') return { ...p, world: w.toArray(), covered: true }; }
+      }
+      return null;
+    },
+    // a held gesture: dent and bulge of the drawn skin near the contact (mm), volume error, fabric under skin
+    read(tool, at) {
+      const s = l.low, o = l.reaction.offsets, { P3, N3 } = l.lowerTissue;
+      const engaged = Boolean(tool === 'push' ? s.pusher : s.squeeze);
+      let dent = 0, bulge = 0; const hist = [];
+      if (o) {
+        const c = new T.Vector3(...at).applyMatrix4(new T.Matrix4().copy(skin.matrixWorld).invert());
+        for (const vtx of l.lowerTissue.dyn3) {
+          const j = 3 * vtx, dist = Math.hypot(P3[j] - c.x, P3[j + 1] - c.y, P3[j + 2] - c.z); if (dist > .09) continue;
+          const along = (o.R3[j] - P3[j]) * N3[j] + (o.R3[j + 1] - P3[j + 1]) * N3[j + 1] + (o.R3[j + 2] - P3[j + 2]) * N3[j + 2];
+          if (dist < (tool === 'hold' ? .09 : .035)) dent = Math.max(dent, -along); // a whole hand spreads over the part
+          if (dist > .015) bulge = Math.max(bulge, along);
+          const b = Math.floor(dist / .01); hist[b] = Math.max(hist[b] ?? -1, +(1000 * along).toFixed(2));
+        }
+      }
+      { const c = new T.Vector3(...at).applyMatrix4(new T.Matrix4().copy(skin.matrixWorld).invert()), N = s.g.baseN, D = s.disp, R = s.restL, sim = [];
+        for (const i of s.active) { const j = 3 * i, dist = Math.hypot(R[j] - c.x, R[j + 1] - c.y, R[j + 2] - c.z); if (dist > .09) continue; const b = Math.floor(dist / .01); sim[b] = Math.max(sim[b] ?? -1, +(1000 * (D[j] * N[j] + D[j + 1] * N[j + 1] + D[j + 2] * N[j + 2])).toFixed(2)); }
+        hist.push('sim', ...sim, 'pusher', JSON.stringify(s.pusher)); }
+      window.lastHist = hist;
+      let volume = 0; for (const sd of [1, -1]) volume = Math.max(volume, Math.abs(s.volume(sd, s.local, s.origin[sd]) / s.restVolume[sd] - 1));
+      const u = under();
+      let glove = false; l.camera.parent.getObjectByName('Examination glove')?.traverseVisible(m => { if (m.isSkinnedMesh) glove = true; });
+      return { engaged, dent: 1000 * dent, bulge: 1000 * bulge, volume, under: u.count, checked: u.checked, glove };
+    },
+    swing() {
+      const s = l.low, D = s.disp; let m = 0;
+      for (const i of s.active) m = Math.max(m, Math.hypot(D[3 * i], D[3 * i + 1], D[3 * i + 2]));
+      const u = under(); return { disp: 1000 * m, under: u.count, checked: u.checked };
+    },
+    // back at rest: asleep, not drawn, the drawn leg rows bit-identical to before the gesture
+    rest() {
+      const R = l.humanData.reaction, { start, count } = R.rows, a = pos.array.subarray(3 * start, 3 * (start + count)), s = l.low;
+      let rows = true; for (let k = 0; k < a.length; k++) if (a[k] !== rest[k]) { rows = false; break; }
+      let residual = 0; for (const i of s.active) residual = Math.max(residual, Math.abs(s.disp[3 * i]), Math.abs(s.disp[3 * i + 1]), Math.abs(s.disp[3 * i + 2]));
+      return { asleep: s.awake <= 0, on: l.lowerTissue.on, rows, residual, drawn: l.reaction.drawn };
+    },
+  };
+}

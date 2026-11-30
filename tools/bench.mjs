@@ -8,7 +8,7 @@ import fs from 'node:fs'; import path from 'node:path'; import url from 'node:ur
 const root = path.resolve(process.argv[2] ?? path.dirname(path.dirname(url.fileURLToPath(import.meta.url))));
 const rounds = +(process.argv[3] ?? 40);
 const imp = f => import(url.pathToFileURL(path.join(root, 'src', f)).href);
-const { prepareHuman, withBand, withLegs, buildBody, SHAPES, CUPS } = await imp('human.js');
+const { prepareHuman, withBand, withLegs, buildBody, lowerBody, SHAPES, CUPS } = await imp('human.js');
 const { Soft } = await imp('soft.js'); const { Bra } = await imp('bra.js');
 const { fitCupPressure } = await imp('cup-pressure.js');
 const text = fs.readFileSync(path.join(root, 'public/body.json'), 'utf8');
@@ -48,6 +48,8 @@ if (withLegs) {
     const V = time('withLegs', () => withLegs(H, { hips: -1 + 2 * i / rounds, thigh: .3 }));
     const b = time('buildBody (legs)', () => buildBody(V, params)); b.freeSupport = b.sup;
     const soft = new Soft(b.sim, params.soft); bra.useBody(V); bra.fitToBody(b); b.sup = fitCupPressure(V, b, bra, soft);
+    // the buttocks' and thighs' own tissue (when the checkout has it), rebuilt with every new lower body
+    if (lowerBody) time('lower tissue', () => { const t = new Soft(lowerBody(V), .5); t.setSupport(0, 0, true); });
     if (i) (T['rebuild legs'] ??= []).push(performance.now() - t0);
   }
 }

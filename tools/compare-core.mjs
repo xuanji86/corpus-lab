@@ -128,6 +128,20 @@ function* scenarios(L) {
       const M = mat(0, y, yaw); s.wake(1); bra.wake(.5); s.step(1 / 120, M); bra.step(1 / 120, M, s, rmap);
     }
     yield ['step ' + tag, { soft: s.pos, disp: s.disp, bra: bra.pos, support: bra.support, state: bra.state }];
+    // Hands on the bare breast: a fingertip press, a whole hand and a two-finger pinch beside the nipple.
+    const hands = {};
+    for (const kind of ['press', 'hand', 'pinch']) {
+      const t = new L.Soft(body2.sim, p.soft); t.setSupport(0, 0, true); t.place(mat(0, 0));
+      const tip = H.tip[1], o = 3 * tip, side = body2.sim.baseN, n = { x: side[o], y: side[o + 1], z: side[o + 2] }, at = { x: t.pos[o], y: t.pos[o + 1], z: t.pos[o + 2] };
+      if (kind !== 'press') hands[kind + ' held'] = t.beginSqueeze(at, n, { x: kind === 'hand' ? 1 : 0, y: kind === 'hand' ? 0 : 1, z: 0 }, tip, kind === 'hand');
+      for (let f = 0; f < 40; f++) {
+        if (kind === 'press') { const d = .02 * Math.min(1, f / 20); t.pusher = { x: at.x - n.x * (d - .02), y: at.y - n.y * (d - .02), z: at.z - n.z * (d - .02), r: .02, ax: -n.x, ay: -n.y, az: -n.z, back: d + .02 }; }
+        else if (t.squeeze) t.squeezeTo(0, .004 * f / 40, 0, Math.min(1, f / 25));
+        t.wake(); t.step(1 / 120, mat(0, 0));
+      }
+      hands[kind] = { pos: t.pos, disp: t.disp, pressure: t.squeeze?.pressure ?? null };
+    }
+    yield ['hands ' + tag, hands];
   }
 }
 

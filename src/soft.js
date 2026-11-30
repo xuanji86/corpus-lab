@@ -67,6 +67,9 @@ export class Soft {
     // neighbours shear past each other as easily as the tissue under them moves
     for (let e = 0; e < this.ea.length; e++) this.ek[e] = Math.max(.3, Math.min(1, (this.k[this.ea[e]] + this.k[this.eb[e]]) / (2 * KSHEAR)));
     this.lax = lax; this.matchA = .6 - .25 * lax; this.matchB = .15 + .2 * lax; // a lax breast moves less as one piece
+    // g.match [alpha, beta]: broad tissue on a bone (the buttocks and thighs) barely moves as one piece:
+    // a stronger match would carry a press into a shift of the whole region
+    if (this.g.match) [this.matchA, this.matchB] = this.g.match;
   }
   // how far skin at vertex i can be drawn from rest before it is taut
   reach(i) { return Math.min(.09, .012 + .6 * this.give[i]); }
@@ -171,7 +174,7 @@ export class Soft {
     for (const i of this.lists[side]) {
       const o = 3*i, x = P[o]-point.x, y = P[o+1]-point.y, z = P[o+2]-point.z;
       // Tissue displaced here expands most easily in the free space between the pads.
-      pressure[i] *= 1 + (hand ? 2 : 12) * Math.exp(-(x*x + y*y + z*z)/(.8*span)**2);
+      pressure[i] *= this.g.bulge ? nearby(x*x + y*y + z*z, this.g.bulge) : 1 + (hand ? 2 : 12) * Math.exp(-(x*x + y*y + z*z)/(.8*span)**2);
       let nearest;
       for (const pad of pads) {
         const a = 3*pad.vertex, d2 = (P[o]-P[a])**2 + (P[o+1]-P[a+1])**2 + (P[o+2]-P[a+2])**2;
@@ -366,6 +369,7 @@ export class Soft {
       }
       const free = this.pusher || this.squeeze ? this.pressureMobility : mob;
       if (free !== mob) free.set(this.squeeze?.pressure ?? mob);
+      if (this.pusher && this.g.bulge) { const { x, y, z } = this.pusher; for (const i of this.active) { const o = 3 * i; free[i] *= nearby((P[o] - x) ** 2 + (P[o + 1] - y) ** 2 + (P[o + 2] - z) ** 2, this.g.bulge); } }
       if (this.pins) for (const p of this.pins) {
         const o = 3 * p.i, w = p.w * mob[p.i];
         P[o] += (p.x - P[o]) * w; P[o + 1] += (p.y - P[o + 1]) * w; P[o + 2] += (p.z - P[o + 2]) * w;
@@ -548,9 +552,10 @@ export class Soft {
 
 // Build smooth contact normals over the live surface. The grip follows the selected breast as a
 // whole; a click near its rim still cups the lobe rather than gathering a small patch on the ribs.
+// Tissue without a tip (the buttocks and thighs) is held where the hand lands.
 function handSurface(soft, side, hit, approach) {
-  const P = soft.pos, faces = soft.tris[side], tip = 3*soft.g.tip[side];
-  const cx = .75*P[tip] + .25*hit.x, cy = .75*P[tip+1] + .25*hit.y, cz = .75*P[tip+2] + .25*hit.z;
+  const P = soft.pos, faces = soft.tris[side], tip = soft.g.tip ? 3*soft.g.tip[side] : -1;
+  const cx = tip < 0 ? hit.x : .75*P[tip] + .25*hit.x, cy = tip < 0 ? hit.y : .75*P[tip+1] + .25*hit.y, cz = tip < 0 ? hit.z : .75*P[tip+2] + .25*hit.z;
   const volume = Math.abs(soft.restVolume[side] - soft.volume(side, soft.g.base, soft.origin[side]));
   const span = Math.min(.067, Math.max(.038, Math.cbrt(1.5*volume/Math.PI)));
   const N = soft.grad; // shared solver scratch, consumed before the next physics step
@@ -562,7 +567,7 @@ function handSurface(soft, side, hit, approach) {
     const nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
     for (let k=q; k<q+3; k++) { const o=3*faces[k]; N[o]+=nx; N[o+1]+=ny; N[o+2]+=nz; }
   }
-  let anchor = soft.g.tip[side], nearest = Infinity, nx = 0, ny = 0, nz = 0;
+  let anchor = soft.g.tip?.[side] ?? soft.lists[side][0], nearest = Infinity, nx = 0, ny = 0, nz = 0;
   const surface = [];
   for (const i of soft.lists[side]) {
     if (soft.g.mob[i] < .05) continue;
@@ -620,6 +625,10 @@ const HAND_PADS = [
   ['thumb',.0115,-.94,.65,.093], ['index',.009,.84,1.5,.120], ['middle',.009,1.0,.5,.125],
   ['ring',.0085,.94,-.5,.117], ['pinky',.0075,.73,-1.5,.100], ['palm',.022,-.24,-.95]
 ];
+
+// g.bulge (m): in broad tissue (the buttocks and thighs) what a hand displaces comes up around the
+// hand, within about this distance (d2: squared), not over the whole region. A share stays global.
+const nearby = (d2, bulge) => .01 + Math.exp(-d2 / (bulge * bulge));
 
 function unit(x, y, z) {
   const length = Math.hypot(x, y, z);
