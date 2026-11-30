@@ -2,12 +2,15 @@ import {StockingRuns} from './stocking-runs.js';
 import * as THREE from 'three';
 import {catmullClark,applyRows} from './subdiv.js';
 import {accumulateNormals,closestSkinVertex,fitWornGarment,reach} from './human.js';
-import {applyStrainShader,measureStrain} from './strain.js';
+import {applyStrainShader,measureStrain,patchShader} from './strain.js';
 import {getLegCollider} from './bra.js';
-import {FINISH} from './braView.js';
+import {FINISH,textile} from './braView.js';
 import {splitBriefSeams,refinedSeams} from './legwear-tear.js';
 import {HosieryPressure,BriefPressure,releasePressure} from './hosiery-pressure.js';
-import {makeHosieryMaterial} from './hosiery-material.js';
+import {makeHosieryMaterial,knitScale} from './hosiery-material.js';
+import {fabricShader,fabricDefines} from './fabric-detail.js';
+
+const LOOP=[.001,.0008]; // metres per wale and per course of the briefs' jersey
 
 const loader=new THREE.TextureLoader(), maps=new Map();
 function texture(path,color=false) {
@@ -253,20 +256,33 @@ export class Legwear {
       g.setAttribute('aRun',new THREE.BufferAttribute(new Float32Array(src.length),1).setUsage(THREE.DynamicDrawUsage));
     }
     const blended=this.hose || asset.alphaMode==='sheer',maps={map:texture(asset.maps.diffuse,true),normalMap:asset.maps.normal?texture(asset.maps.normal):null};
+    if(!this.hose)maps.normalMap??=textile().flatNormal; // the knit leans the normal on its tangent frame
     const m=this.hose?makeHosieryMaterial(this,g,maps):new THREE.MeshPhysicalMaterial({ ...maps,
       normalScale:new THREE.Vector2(.68,.68), color:'#ffffff',roughness:.79,sheen:.20,
       sheenColor:'#d2d0ce',sheenRoughness:.65,side:THREE.FrontSide,transparent:blended,depthWrite:!blended,alphaTest:blended?.015:this.lace?.34:.11,alphaToCoverage:this.lace,
       ...FINISH[asset.profile] });
     if(!this.hose){
+      // The braView knit tile, one repeat per loop of a fine jersey on this pattern's own scale.
+      const {perU,perV}=knitScale(this),knit={value:textile().knit},repeat={value:new THREE.Vector2(perU/LOOP[0],perV/LOOP[1])};
+      fabricDefines(m,{cut:blended?.5:m.alphaTest,lace:Boolean(asset.alphaMode)});
       m.onBeforeCompile=shader=>{
         applyStrainShader(shader,this.strainUniform);
-        shader.fragmentShader=shader.fragmentShader.replace('#include <map_fragment>',`#include <map_fragment>
-          vec2 yarn=vMapUv*vec2(340.0,570.0);
-          vec2 aa=1.0-smoothstep(vec2(.16),vec2(.57),fwidth(yarn));
-          vec2 thread=cos(6.2831853*yarn)*aa;
-          diffuseColor.rgb*=1.0+.055*thread.x+.035*thread.y;`);
+        Object.assign(shader.uniforms,{uKnit:knit,uKnitRepeat:repeat});
+        shader.fragmentShader=patchShader(shader.fragmentShader,[
+          ['#include <common>','#include <common>\nuniform sampler2D uKnit; uniform vec2 uKnitRepeat;'],
+          ['#include <map_fragment>',`#include <map_fragment>
+          vec3 yarn=texture2D(uKnit,vMapUv*uKnitRepeat).rgb;
+          #ifdef FABRIC_LACE
+            // lace: a finer, fainter cloth stitch (its threads get their own yarn in fabric-detail.js)
+            yarn=mix(mix(vec3(.502,.502,.44),texture2D(uKnit,vMapUv*uKnitRepeat*2.3).rgb,.6),yarn,fabricSolid);
+          #endif
+          diffuseColor.rgb*=1.0+.3*(yarn.b-.44);`],
+          ['#include <roughnessmap_fragment>','#include <roughnessmap_fragment>\nroughnessFactor+=(.44-yarn.b)*.12;'],
+          ['#include <normal_fragment_maps>',THREE.ShaderChunk.normal_fragment_maps.replace('mapN.xy *= normalScale;','mapN.xy += (yarn.rg-.502)*.6;\nmapN.xy *= normalScale;')],
+        ],'briefs');
+        fabricShader(shader);
       };
-      m.customProgramCacheKey=()=>'briefs-weave';
+      m.customProgramCacheKey=()=>'briefs-knit';
     }
     this.mesh=new THREE.Mesh(g,m);this.mesh.name=this.pantyhose?'Pantyhose':this.hose?'Hosiery':asset.label;
     if(this.pantyhose)this.mesh.renderOrder=1;

@@ -27,6 +27,7 @@
 // rendered surface, so the body's stretch and a live pull open the mesh further.
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
+import { fabricShader } from './fabric-detail.js';
 import { fitGarment } from './human.js';
 import { applyRows } from './subdiv.js';
 
@@ -168,6 +169,7 @@ export function makeHosieryMaterial(layer, geometry, { map, normalMap }) {
   const uniforms = { uDensity: layer.density, uKnit: { value: new THREE.Vector2(perU / WALE, perV / COURSE) } };
   const net = { uNetCells: { value: 1 }, uNetYarn: { value: 0 }, uNetPly: { value: 0 }, uNetWelt: { value: new THREE.Vector4(...WELT[layer.asset.id] ?? [2, 0, 0, 0]) } };
   m.userData.hosiery = { layer, net };
+  const laceTop = layer.legCuffs ? WELT[layer.asset.id]?.[0] : null; // the stockings' lace welt
   m.onBeforeCompile = shader => {
     const kind = m.defines.HOSE_NET ?? 0;
     applyStrainShader(shader, layer.strainUniform);
@@ -228,10 +230,35 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
       ] : [],
     ], 'hosiery');
     layer.runs?.shader(shader);
+    if (m.defines.FABRIC_WELT !== undefined) fabricShader(shader, 'vMapUv.y > ' + laceTop.toFixed(4)); // the plain knit below keeps its filtered sample
   };
   m.customProgramCacheKey = () => 'hosiery-sheer' + (m.defines.HOSE_NET ? '-net' + m.defines.HOSE_NET : '');
   geometry.setAttribute('aStretch', new THREE.BufferAttribute(stretch, 1));
+  if (laceTop) laceWelt(layer, geometry, m, laceTop, Math.min(perU, perV));
   return m;
+}
+
+// The stockings' lace welt, up close: the texture filter of fabric-detail.js (its pattern is knitted in
+// flat, so no corded relief; the jersey loops above give its yarn). The filter enters the stocking's
+// program only while the welt is in view and near enough for its texels to cover more than a pixel. Every
+// other frame draws with the plain knit's own program, so the plain knit renders bit for bit as before
+// (a GPU compiler may round the plain path differently inside the larger program).
+// metresPerUv: the finer of the pattern's metres per unit u and v (knitScale).
+function laceWelt(layer, geometry, m, top, metresPerUv) {
+  const box = new THREE.Box3(), p = new THREE.Vector3(), uv = geometry.attributes.uv, P = layer.fineRest;
+  layer.src.forEach((v, i) => { if (uv.getY(i) > top) box.expandByPoint(p.fromArray(P, 3 * v)); });
+  box.expandByScalar(.04); // a lowered or pulled welt
+  const world = new THREE.Box3(), frustum = new THREE.Frustum(), view = new THREE.Matrix4(), size = new THREE.Vector2();
+  m.onBeforeRender = (renderer, scene, camera, geometry, object) => {
+    world.copy(box).applyMatrix4(object.matrixWorld);
+    frustum.setFromProjectionMatrix(view.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    const texel = metresPerUv / (m.map?.image?.height || 1024), height = renderer.getDrawingBufferSize(size).y;
+    const pixel = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * world.distanceToPoint(camera.position) / height;
+    const near = frustum.intersectsBox(world) && pixel < 1.5 * texel;
+    if (near === (m.defines.FABRIC_WELT !== undefined)) return;
+    if (near) m.defines.FABRIC_WELT = ''; else delete m.defines.FABRIC_WELT;
+    m.needsUpdate = true;
+  };
 }
 
 // Pattern ('none', 'small', 'medium', 'large', 'lace') and gloss (0 matte, .5 as modelled, 1 glossy).
@@ -348,20 +375,13 @@ function measureTube(layer) {
   g.setAttribute('aNetEdge', new THREE.BufferAttribute(edge, 2));
 }
 
-// Per render vertex area stretch against the standard figure, and the metres
-// per unit of u (around the leg) and v (along it) of the pattern.
-function measureKnit(layer) {
-  const F = layer.fine, src = layer.src, worn = layer.fineRest;
-  const donor = applyRows(F, applyRows(layer.mid, fitGarment(layer.asset, layer.H.standard.base0), new Float32Array(3 * layer.mid.n)), new Float32Array(3 * F.n));
-  const wornArea = new Float32Array(F.n), donorArea = new Float32Array(F.n), du = [], dv = [];
-  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3();
-  const area = (P, i, j, k) => e1.subVectors(b.fromArray(P, 3 * j), a.fromArray(P, 3 * i)).cross(e2.subVectors(c.fromArray(P, 3 * k), a)).length() / 2;
+// The metres per unit of u and of v of a Legwear's pattern, worn (the median over its refined triangles).
+export function knitScale(layer) {
+  const F = layer.fine, worn = layer.fineRest, du = [], dv = [];
+  const a = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3();
   F.faces.forEach((face, fi) => {
     for (let t = 1; t + 1 < face.length; t++) {
       const i = face[0], j = face[t], k = face[t + 1];
-      for (const [P, out] of [[worn, wornArea], [donor, donorArea]]) {
-        const s = area(P, i, j, k) / 3; out[i] += s; out[j] += s; out[k] += s;
-      }
       // Pattern Jacobian of this triangle: metres per unit u and per unit v.
       const [u0, v0] = F.uvs[fi][0], [u1, v1] = F.uvs[fi][t], [u2, v2] = F.uvs[fi][t + 1];
       const det = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0);
@@ -373,6 +393,25 @@ function measureKnit(layer) {
     }
   });
   const median = list => list.sort((x, y) => x - y)[list.length >> 1] || 1;
+  return { perU: median(du), perV: median(dv) };
+}
+
+// Per render vertex area stretch against the standard figure, and the metres
+// per unit of u (around the leg) and v (along it) of the pattern.
+function measureKnit(layer) {
+  const F = layer.fine, src = layer.src, worn = layer.fineRest;
+  const donor = applyRows(F, applyRows(layer.mid, fitGarment(layer.asset, layer.H.standard.base0), new Float32Array(3 * layer.mid.n)), new Float32Array(3 * F.n));
+  const wornArea = new Float32Array(F.n), donorArea = new Float32Array(F.n);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3();
+  const area = (P, i, j, k) => e1.subVectors(b.fromArray(P, 3 * j), a.fromArray(P, 3 * i)).cross(e2.subVectors(c.fromArray(P, 3 * k), a)).length() / 2;
+  F.faces.forEach(face => {
+    for (let t = 1; t + 1 < face.length; t++) {
+      const i = face[0], j = face[t], k = face[t + 1];
+      for (const [P, out] of [[worn, wornArea], [donor, donorArea]]) {
+        const s = area(P, i, j, k) / 3; out[i] += s; out[j] += s; out[k] += s;
+      }
+    }
+  });
   const stretch = Float32Array.from(src, v => donorArea[v] > 1e-12 ? THREE.MathUtils.clamp(wornArea[v] / donorArea[v], .5, 3) : 1);
-  return { stretch, perU: median(du), perV: median(dv) };
+  return { stretch, ...knitScale(layer) };
 }
