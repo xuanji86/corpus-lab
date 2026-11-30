@@ -3,7 +3,8 @@ import { applyRows } from './subdiv.js';
 import { clothStencil } from './cup-surface.js';
 import { accumulateNormals, packedFaces } from './human.js';
 import { projectFingerPads } from './soft.js';
-import { applyStrainShader, measureStrain } from './strain.js';
+import { applyStrainShader, measureStrain, patchShader } from './strain.js';
+import { fabricShader, fabricDefines } from './fabric-detail.js';
 
 // Draws the simulated garment: its own modelled mesh, smoothed by one round of
 // Catmull-Clark, with the asset's normal map (seams, stitching, hems). The faces that
@@ -39,14 +40,19 @@ function knitTile() {
   tile.generateMipmaps = true; tile.anisotropy = 8; tile.needsUpdate = true;
   return tile;
 }
-function textures(garment) {
-  if (garmentMaps.has(garment)) return garmentMaps.get(garment);
-  const files = garment.maps;
-  if (!files.normal && !flatNormal) {
+// The knit repeat, and a flat normal map: an unmapped fine mesh still leans the procedural knit
+// normal, on the tangent frame a normal map gives it (the lower wear knits with the same tile).
+export function textile() {
+  knit ??= knitTile();
+  if (!flatNormal) {
     flatNormal = new THREE.DataTexture(new Uint8Array([128,128,255,255]),1,1);
     flatNormal.needsUpdate = true;
   }
-  // Unmapped fine mesh still uses the procedural knit normal, on a flat tangent plane.
+  return { knit, flatNormal };
+}
+function textures(garment) {
+  if (garmentMaps.has(garment)) return garmentMaps.get(garment);
+  const files = garment.maps, { knit, flatNormal } = textile();
   const normal = files.normal ? loader.load(files.normal) : flatNormal, print = loader.load(files.diffuse);
   print.colorSpace = THREE.SRGBColorSpace;
   const roughness = files.roughness ? loader.load(files.roughness) : null;
@@ -56,7 +62,6 @@ function textures(garment) {
   }
   const stitches = garment.id === 'triangle' || !garment.id ? loader.load('./public/garments/bikinibra2_stitches.png') : neutralStitches;
   for (const t of [normal, print, roughness, stitches]) if (t) t.anisotropy = 8;
-  knit ??= knitTile();
   const maps = { normal, print, roughness, stitches, knit };
   garmentMaps.set(garment, maps);
   return maps;
@@ -69,15 +74,14 @@ function openwork(material, view) {
   material.alphaHash = !material.alphaToCoverage;
   material.map = textures(view.bra.G).print;
   const compile = material.onBeforeCompile;
+  fabricDefines(material, { lace: true });
   material.onBeforeCompile = function(shader, renderer) {
-    compile.call(this,shader,renderer);
+    compile.call(this,shader,renderer); // the map_fragment chunk is already expanded (fabricShader)
     shader.uniforms.uFabricDye = view.dye;
-    shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>',
-      THREE.ShaderChunk.map_fragment.replace('diffuseColor *= sampledDiffuseColor;', `
+    shader.fragmentShader = patchShader(shader.fragmentShader, [['diffuseColor *= sampledDiffuseColor;', `
         float value = dot(sampledDiffuseColor.rgb, vec3(.2126,.7152,.0722));
         sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, vec3(.66+.40*sqrt(value)), uFabricDye);
-        diffuseColor *= sampledDiffuseColor;`));
-    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uFabricDye;');
+        diffuseColor *= sampledDiffuseColor;`], ['#include <common>', '#include <common>\nuniform float uFabricDye;']], 'openwork');
   };
 }
 
@@ -119,7 +123,9 @@ class SewnShell {
         .replace('#include <color_fragment>', '#include <color_fragment>\nfloat cotton = texture2D(liningKnit, vNormalMapUv * vec2(290.0, 260.0)).b; diffuseColor.rgb *= .91 + .15*cotton;');
       applyStrainShader(shader,view.material.userData.uShowStrain);
       shader.vertexShader=shader.vertexShader.replaceAll('aStrain','aLiningStrain');
+      fabricShader(shader);
     };
+    fabricDefines(this.lining.material);
 
     const edges=new Map();
     A.faces.forEach((f,fi)=>f.forEach((a,k)=>{
@@ -297,6 +303,10 @@ export class BraView {
         .replace('#include <common>', '#include <common>\nuniform sampler2D uKnit, uStitches;')
         .replace('#include <color_fragment>', `#include <color_fragment>
           vec3 yarn = texture2D(uKnit, vNormalMapUv * vec2(320.0, 250.0)).rgb;
+          #ifdef FABRIC_LACE
+            // lace: a finer, fainter cloth stitch (its threads get their own yarn in fabric-detail.js)
+            yarn = mix(mix(vec3(0.502, 0.502, 0.44), texture2D(uKnit, vNormalMapUv * vec2(736.0, 575.0)).rgb, 0.6), yarn, fabricSolid);
+          #endif
           vec3 seam = texture2D(uStitches, vNormalMapUv).rgb;
           float thread = seam.b - 0.502;
           diffuseColor.rgb *= (0.83 + 0.28 * yarn.b + 0.8 * thread) * (gl_FrontFacing ? 1.0 : 0.86);
@@ -305,7 +315,9 @@ export class BraView {
         .replace('#include <normal_fragment_maps>', THREE.ShaderChunk.normal_fragment_maps.replace(
           'mapN.xy *= normalScale;', 'mapN.xy += (yarn.rg - 0.502) * 1.8 + (seam.rg - 0.502) * 1.65;\nmapN.xy *= normalScale;'));
       applyStrainShader(s, this.material.userData.uShowStrain);
+      fabricShader(s);
     };
+    fabricDefines(this.material);
     this.material.side = THREE.FrontSide;
     this.mesh = new THREE.Mesh(g, this.material); this.mesh.castShadow = this.mesh.receiveShadow = true; this.mesh.frustumCulled = false;
     this.mesh.name='Garment outer fabric';

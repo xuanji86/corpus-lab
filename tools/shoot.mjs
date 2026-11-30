@@ -94,8 +94,28 @@ for (const [outfit, hose] of [['stockings', 'sheer-stockings'], ['pantyhose', 'p
 for (const [shape, v] of [['default', []], ['full-hips', [1, 1, 1, 0, 0]]]) for (const on of [true, false])
   LEGS.push([`groove-${shape}-${on ? 'on' : 'off'}-back`, square, `${pick('hoseChoices', 'none')}; ${legs(v)}; __lab.setLegOpeningMarks(${on}); ${hem('s.A[2]<a.A[2]', 175, .34)}`, 1200],
     [`groove-${shape}-${on ? 'on' : 'off'}-side`, square, hem('s.A[0]>a.A[0]', 95, .34)], [`groove-${shape}-${on ? 'on' : 'off'}-front`, square, hem('s.A[2]>a.A[2]', 15, .34)]);
+// Every garment's fabric:   node tools/shoot.mjs <url> <outDir> fabric [prefix...]
+// <garment>-mid and -close (on a lace or print edge), each under the front and the side light.
+const lit = on => `(sideLight.getAttribute('aria-pressed')==='true')!==${on}&&sideLight.click()`;
+const tip = '[0,.045,0].map((d,i)=>__lab.soft.pos[3*__lab.humanData.tip[1]+i]+d)';
+// the most forward point of a lower-wear layer at x, drop metres below its top edge in front (world)
+const front = (id, drop, x) => `(()=>{const g=__lab.legwear.get('${id}'),P=g.finePos;let o=0,z=-1/0,y=-1/0;
+  for(let i=0;i<P.length;i+=3)if(Math.abs(P[i]-${x})<.015&&P[i+2]>0)y=Math.max(y,P[i+1]-${drop});
+  for(let i=0;i<P.length;i+=3)if(Math.abs(P[i]-${x})<.015&&Math.abs(P[i+1]-y)<.01&&P[i+2]>z){z=P[i+2];o=i;}
+  return g.mesh.localToWorld(new __lab.THREE.Vector3(P[o],P[o+1],P[o+2])).toArray();})()`;
+const FABRIC = [], outfit = (briefs, hose, belt) => [pick('briefChoices', briefs), pick('hoseChoices', hose), pick('beltChoices', belt)].join('; ');
+// (the first view aims once the newly chosen garment has been fitted)
+const fabric = (name, setup, mid, close) => FABRIC.push([name + '-mid-front', desktop, `${setup}; ${lit(false)}; setTimeout(()=>${mid}, 800)`, 1500],
+  [name + '-close-front', desktop, close], [name + '-close-side', desktop, lit(true)], [name + '-mid-side', desktop, mid]);
+for (const id of ['triangle', 'bandeau', 'sport', 'classic', 'french', 'transparent', 'cotton-top'])
+  fabric(id, `closePanel.click(); ${outfit('sport-briefs', 'sheer-stockings', 'none')}; ${pick('garments', id)}; ${pick('braColors', 'print')}`, aim(tip, 15, 4, .62), aim(tip, 28, 6, .17));
+for (const [id, briefs, hose, belt, drop, x] of [['sport-briefs', 'sport-briefs', 'none', 'none', .03, .05], ['french-briefs', 'french-briefs', 'none', 'none', .03, .05],
+  ['french-thong', 'french-thong', 'none', 'none', .02, .05], ['cotton-briefs', 'cotton-briefs', 'none', 'none', .03, .05], ['string-2', 'string-2', 'none', 'none', .03, .02],
+  ['string-4', 'string-4', 'none', 'none', .03, .05], ['suspender-belt', 'french-briefs', 'sheer-stockings', 'suspender-belt', .1, .08],
+  ['sheer-stockings', 'sport-briefs', 'sheer-stockings', 'none', .03, .09], ['pantyhose-01', 'sport-briefs', 'pantyhose-01', 'none', .03, .05]])
+  fabric(id, `closePanel.click(); ${pick('garments', 'triangle')}; ${outfit(briefs, hose, belt)}`, aim(front(id, drop, x), 15, 2, .7), aim(front(id, drop, x), 22, 4, .17));
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = process.argv[4] === 'pose' ? POSE : process.argv[4] === 'legs' ? LEGS : VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, fabric: FABRIC }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]

@@ -291,6 +291,10 @@ function onBody(r,x) {
   rebound.push([Math.max(...shapeChanges.map((_,s)=>miss(s))),miss(shapeChanges.length)/REST_WEIGHT]);
   return hit;
 }
+// Prints whose colours meet in hard edges. Lossy WebP keeps colour at half resolution, which bleeds
+// one colour into the other along every edge (the bandeau's blue and brown turn purple); these ship
+// near-lossless instead (full-resolution colour, each channel within 2 levels of the source).
+const SHARP_PRINTS=new Set(['bandbikinibra.png','bikinibra2.png']);
 function garment(id, dir, label, profile, closure, author = 'punkduck', shell = 'bridge') {
   const D = path.join(MH, 'clothes', dir);
   const lines = fs.readFileSync(path.join(D, dir + '.mhclo'), 'utf8').split(/\r?\n/).map(l=>l.trim());
@@ -379,7 +383,7 @@ function garment(id, dir, label, profile, closure, author = 'punkduck', shell = 
     const filename=field(material,key)[0]; if (!filename) continue;
     if (maps[channel]) throw Error(dir+': two '+channel+' textures');
     const source=path.join(D,filename), served=path.join(here,'..','public/garments',id==='triangle'?'':id,filename.replace(/\.\w+$/,'.webp'));
-    if (fs.existsSync(source) && !fs.existsSync(served)) execFileSync('cwebp',['-quiet','-q','90','-alpha_q','100','-exact','-sharp_yuv','-m','6',source,'-o',served]);
+    if (fs.existsSync(source) && !fs.existsSync(served)) execFileSync('cwebp',['-quiet',...(SHARP_PRINTS.has(filename)?['-near_lossless','60','-q','100']:['-q','90','-alpha_q','100','-sharp_yuv']),'-exact','-m','6',source,'-o',served]);
     const local=[filename,filename.replace(/\.\w+$/,'.webp')].map(f=>path.posix.join('public/garments',id==='triangle'?'':id,f))
       .find(f=>fs.existsSync(path.join(here,'..',f)));
     if (!local) throw Error(dir+': missing '+channel+' texture '+filename);

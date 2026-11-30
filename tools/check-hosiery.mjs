@@ -73,11 +73,13 @@ try {
     // The thighs and knees seen from 0.75 m: the bare skin that the plain knit veils.
     const aim = (t, yaw, d) => { const c = l.camera; c.position.set(t[0] + d * Math.sin(yaw), t[1], t[2] + d * Math.cos(yaw)); c.lookAt(...t); c.updateMatrixWorld(); };
     const thighs = () => { const L = l.humanData.landmarks; aim([0, (L.leftHip.position[1] + 2 * L.leftKnee.position[1]) / 3, .03], 0, .75); };
+    // The calves from the same distance: plain knit only, well below the stockings' lace welt.
+    const calves = () => { const L = l.humanData.landmarks; aim([0, L.leftKnee.position[1] - .2, .03], 0, .75); };
     const region = (bare, plain) => { const out = []; for (let i = 0; i < bare.length; i += 4) if (bare[i] > bare[i + 2] + 18 && Math.abs(plain[i] - bare[i]) + Math.abs(plain[i + 1] - bare[i + 1]) > 6) out.push(i); return out; };
     // Skin shows through a pixel when it renders as the bare leg does (an open mesh hole).
     const exposed = (img, bare, at) => at.filter(i => Math.max(Math.abs(img[i] - bare[i]), Math.abs(img[i + 1] - bare[i + 1]), Math.abs(img[i + 2] - bare[i + 2])) <= 2).length / at.length;
     const gloss = v => { hoseGloss.value = v; hoseGloss.oninput(); };
-    return { gl, grab, pick, layer, program, differ, region, exposed, gloss, aim, thighs };
+    return { gl, grab, pick, layer, program, differ, region, exposed, gloss, aim, thighs, calves };
   })(); 0`);
   const reference = execFileSync('git', ['show', PLAIN_REFERENCE + ':src/hosiery-material.js'], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' })
     .replace(/from '\.\/([\w-]+\.js)'/g, (_, file) => `from '${new URL('src/' + file, url)}'`).replace(`from 'three'`, `from '${new URL('public/vendor/three-r170/three.module.min.js', url)}'`);
@@ -98,6 +100,10 @@ try {
     P.pick('hoseChoices', 'sheer-stockings'); P.pick('hosePattern', 'none');
     const again = P.grab();
     out.roundTripDiffer = P.differ(plain, again);
+    // The lace welt is drawn sharper up close than it was (fabric-detail.js) and the thigh view holds part
+    // of it: the plain knit is compared on the calves.
+    P.calves(); P.pick('hoseChoices', 'none'); const bareBelow = P.grab(); P.pick('hoseChoices', 'sheer-stockings');
+    const plainBelow = P.grab(); out.belowPixels = P.region(bareBelow, plainBelow).length;
     // The material exactly as it was before patterns, swapped in for one frame.
     const old = await import(URL.createObjectURL(new Blob([${JSON.stringify(reference)}], { type: 'text/javascript' })));
     const { key } = await import(new URL('src/app/stage.js', location.href)), { softboxShadow } = await import(new URL('src/studio-shadow.js', location.href));
@@ -109,7 +115,8 @@ try {
     const uniforms = m => __lab.renderer.properties.get(m).uniforms;
     layer.mesh.material = before; P.grab(); uniforms(before).uKnit.value.copy(uniforms(live).uKnit.value);
     const then = P.grab(); layer.mesh.material = live; before.dispose();
-    out.referenceDiffer = P.differ(plain, then); out.pixels = plain.length / 4;
+    out.referenceDiffer = P.differ(plainBelow, then); out.pixels = plain.length / 4;
+    P.thighs();
     return out;
   })()`);
 
@@ -192,6 +199,7 @@ try {
     assert.ok(r.program && r.runnable && r.error === 0, `${hose} / ${p}: the pattern's shader must compile and draw without a WebGL error. ` + JSON.stringify(r));
   }
   assert.equal(patterns.roundTripDiffer, 0, 'Back on the plain knit after every pattern, the frame must match the first plain frame exactly');
+  assert.ok(patterns.belowPixels > 50000, 'Too little stocking over bare leg in the calf view');
   assert.equal(patterns.referenceDiffer, 0, `The plain knit must render pixel for pixel as the hosiery material of ${PLAIN_REFERENCE} does`);
   const e = name => patterns.stockings[name].exposed;
   assert.ok(patterns.regionPixels > 50000, 'Too little stocking over bare leg in the thigh view');
