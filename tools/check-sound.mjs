@@ -88,7 +88,7 @@ try {
     await evaluate(`soundProbe.advance(${after})`);
     return evaluate(`soundProbe.end(${JSON.stringify(name)},${JSON.stringify(id)})`);
   }
-  await evaluate('document.querySelector("[data-frame=lower]").click(); __lab.tick(3,1/120)');
+  await evaluate('document.querySelector("#toolPinch").click(); document.querySelector("[data-frame=lower]").click(); __lab.tick(3,1/120)');
   const runs = {};
   runs.slow = await pull('stocking-slow-pull', 'sheer-stockings', .28, .10, .015, 30, 8, 30, 120);
   runs.fast = await pull('stocking-fast-tear', 'sheer-stockings', .28, .26, .02, 6, 2, 20, 120);

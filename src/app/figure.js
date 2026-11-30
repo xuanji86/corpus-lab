@@ -327,7 +327,9 @@ function localPadsOf(squeeze) {
   });
 }
 // The posed hand on drawn body-local skin P (the lower tissue, writeReaction): its pads and the glove
-// surface, over verts and their faces, as writeSkin does for the breasts.
+// surface, over verts and their faces, as writeSkin does for the breasts. handOnLegs: the same hand for the
+// fabric lying on that skin (Legwear.bend).
+const handOnLegs = () => lowState.on && low.squeeze?.surfaceContact ? { contact: low.squeeze.surfaceContact, body: body.matrixWorld } : null;
 function pressDrawn(squeeze, P, verts, faces) {
   const pads = localPadsOf(squeeze);
   projectFingerPads(P, pads, verts);
@@ -613,7 +615,7 @@ function writeReaction(lower, tissue, legs = false) {
   }
   if (pose === ZERO_POSE && react.zero && react.written && !lower && !react.stale) {
     writeLow(W); proxyLegs(W, l1);
-    react.version++; react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version };
+    react.version++; react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version, hand: handOnLegs() };
     for (const layer of legwear.values()) layer.warp = react.warp;
     return true;
   }
@@ -657,7 +659,7 @@ function writeReaction(lower, tissue, legs = false) {
   proxyLegs(W, l1);
   followLegs(H, D0);
   react.normalVerts = R.normalVerts; react.rows = R.rows; react.armRows = R.armRows; react.written = true; react.version++;
-  react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version };
+  react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version, hand: handOnLegs() };
   for (const layer of legwear.values()) layer.warp = react.warp;
   return true;
 }

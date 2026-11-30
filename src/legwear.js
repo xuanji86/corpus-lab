@@ -184,6 +184,12 @@ function layOver(outer,inner,innerPos) {
   outer.drawSurface(out);return out;
 }
 
+// Each edge of a face list once, as vertex pairs.
+function fineEdges(faces){
+  const seen=new Set(),out=[];
+  for(const f of faces)for(let k=0;k<f.length;k++){const a=f[k],b=f[(k+1)%f.length],key=a<b?a*4194304+b:b*4194304+a;if(!seen.has(key)){seen.add(key);out.push(a,b);}}
+  return Uint32Array.from(out);
+}
 export class Legwear {
   constructor(asset,shape,H,skin,normals) {
     this.H=H;this.skin=skin;this.skinNormals=normals;this.hose=asset.category==='hosiery';this.briefs=asset.category==='briefs';this.lace=asset.alphaMode==='lace';
@@ -697,7 +703,7 @@ export class Legwear {
   // fabric's offset from it turned as its normal turned (so the clearance stays along the normal).
   // lazy: one skin vertex per fabric vertex and no twist about the normal (sub-mm for the ~20° pose);
   // interpolate over the seed's skin faces if the reaction ever bends a joint much further.
-  bend(P,{D3,R3,NR3,mask}) {
+  bend(P,{D3,R3,NR3,mask,hand}) {
     if(this.bent?.length!==P.length)this.bent=new Float32Array(P.length);
     const out=this.bent,seed=this.fineSeed,S=this.skin,N=this.skinNormals;
     for(let i=0,o=0;i<seed.length;i++,o+=3){
@@ -706,6 +712,44 @@ export class Legwear {
       const x=P[o]-S[j],y=P[o+1]-S[j+1],z=P[o+2]-S[j+2],ax=N[j],ay=N[j+1],az=N[j+2],bx=NR3[j],by=NR3[j+1],bz=NR3[j+2];
       const c=ax*bx+ay*by+az*bz,wx=ay*bz-az*by,wy=az*bx-ax*bz,wz=ax*by-ay*bx,f=(wx*x+wy*y+wz*z)/(1+Math.max(c,-.9));
       out[o]=R3[j]+c*x+wy*z-wz*y+wx*f;out[o+1]=R3[j+1]+c*y+wz*x-wx*z+wy*f;out[o+2]=R3[j+2]+c*z+wx*y-wy*x+wz*f;
+    }
+    // A hand holding the tissue under the fabric (figure.js): what stands into the glove goes under it, into
+    // the 1.4 mm the skin leaves there, and the fabric around follows each push by 0.6 a ring, as cloth drapes
+    // over a fingertip; never under its own skin (where that skin is itself inside a fingertip, so is the fabric).
+    // lazy: a 4-ring falloff over the mesh, not a cloth solve; drape it with the cloth step if the folds look stiff.
+    if(hand){
+      const before=this.unheld??=new Float32Array(out.length);before.set(out);
+      if(hand.contact.project(out,null,hand.body,.0007,null,true)){
+        let push=this.push??=new Float32Array(seed.length),next=this.pushNext??=new Float32Array(seed.length),dx=0,dy=0,dz=0;
+        for(let i=0,o=0;i<seed.length;i++,o+=3){
+          const x=before[o]-out[o],y=before[o+1]-out[o+1],z=before[o+2]-out[o+2];push[i]=Math.hypot(x,y,z);dx+=x;dy+=y;dz+=z;
+        }
+        const l=Math.hypot(dx,dy,dz);dx/=l;dy/=l;dz/=l;
+        if(this.fineEdges?.faces!==this.fine.faces)this.fineEdges={faces:this.fine.faces,pairs:fineEdges(this.fine.faces)};
+        const E=this.fineEdges.pairs;
+        for(let ring=0;ring<4;ring++){
+          next.set(push);
+          for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];next[a]=Math.max(next[a],.6*push[b]);next[b]=Math.max(next[b],.6*push[a]);}
+          [push,next]=[next,push];
+        }
+        this.push=push;this.pushNext=next;
+        // the glove's own pushes stay as they are; the fabric beside them goes the mean way, unless that takes it
+        // into a finger
+        const beside=[];
+        for(let i=0,o=0;i<seed.length;i++,o+=3)if(push[i]&&out[o]===before[o]&&out[o+1]===before[o+1]&&out[o+2]===before[o+2]){
+          out[o]-=dx*push[i];out[o+1]-=dy*push[i];out[o+2]-=dz*push[i];beside.push(i);
+        }
+        const probe=this.probe??=new Float32Array(out.length);probe.set(out);
+        if(hand.contact.project(probe,beside,hand.body,.0007,null,true))for(const i of beside){
+          const o=3*i;if(probe[o]!==out[o]||probe[o+1]!==out[o+1]||probe[o+2]!==out[o+2]){out[o]=before[o];out[o+1]=before[o+1];out[o+2]=before[o+2];}
+        }
+        for(let i=0,o=0;i<seed.length;i++,o+=3){
+          if(!push[i])continue;
+          const j=3*seed[i];if(!mask[seed[i]])continue;
+          const d=(out[o]-R3[j])*NR3[j]+(out[o+1]-R3[j+1])*NR3[j+1]+(out[o+2]-R3[j+2])*NR3[j+2];
+          if(d<.0001){out[o]+=(.0001-d)*NR3[j];out[o+1]+=(.0001-d)*NR3[j+1];out[o+2]+=(.0001-d)*NR3[j+2];}
+        }
+      }
     }
     return out;
   }
