@@ -1,7 +1,10 @@
 // With the preview running: node tools/check-interaction.mjs [http://localhost:5178/]
 // Add --hand-surface for the independent full glove / torso mesh intersection suite.
 // Add --pinch-surface to check those same drawn skin and garment surfaces against the two-finger glove.
-// Add --legwear to test waistband and hosiery pulls and check the knees, hips and feet.
+// Add --legwear to test waistband and hosiery pulls and check the knees, hips and feet. The local pull
+// measures how far the drawn cloth moves away from the grip and on the other leg: that is the cloth's
+// own locality, so the legs' pull reaction is switched off for that pull (__lab.reflex.enabled = false;
+// tools/check-reaction.mjs checks the cloth on the reacting legs). The cuff slides and coverage keep it on.
 // Add --pinch-pose to inspect both two-finger grips from the front and side at three closure levels.
 // Add --garment-shell to audit the outside, lining and rolled hems before and after removal.
 // HAND_SCREENSHOTS saves the checked hand poses as PNGs.
@@ -346,6 +349,7 @@ async function legwearTrial(evaluate,call,hz,style) {
     const read=()=>evaluate('wearProbe.read('+JSON.stringify(id)+')');
     const pt=await evaluate('wearProbe.target('+JSON.stringify(id)+')');
     const mouse=(type,points)=>call('Input.dispatchMouseEvent',{type,...points,button:'left',buttons:type==='mouseReleased'?0:1,clickCount:1});
+    await evaluate('__lab.reflex.enabled=false');
     await mouse('mousePressed',pt);assert.ok((await read()).gripped,id+' must capture its own visible cloth.');
     const end={x:pt.x+34,y:pt.y-16};await mouse('mouseMoved',end);await evaluate('__lab.tick('+Math.round(hz*.5)+','+1/hz+')');
     const held=await read();
@@ -353,6 +357,7 @@ async function legwearTrial(evaluate,call,hz,style) {
     if(id==='hosiery')assert.ok(held.otherLeg<.1,'Pulling one stocking must leave the other leg at rest.');
     await mouse('mouseReleased',end);await evaluate('__lab.tick('+3*hz+','+1/hz+')');const rest=await read();
     assert.ok(!rest.gripped&&rest.active===0&&rest.peak<.35,id+': cloth did not settle onto its fitted rest surface. '+JSON.stringify(rest));
+    await evaluate('__lab.reflex.enabled=true');
     const shots=id==='briefs'?[['waist',0],['waist',Math.PI],['waist',Math.PI/2]]:[['knee',0],['knee',Math.PI],['foot',.7],['foot',Math.PI]];
     for(const [part,az] of (hz===60?shots:[])){
       const m=await evaluate('wearProbe.mask('+[JSON.stringify(id),JSON.stringify(part),az].join(',')+')');
