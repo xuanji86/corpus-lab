@@ -166,6 +166,22 @@ export class HandContact {
     this.roofReady=true;
   }
 
+  // Grow a body-space box (THREE.Box3 and the world-to-body matrix) by the skin
+  // that the tissue ceiling actually presses down, sampled every other cell.
+  pressedBounds(box, toBody) {
+    if (!this.roofReady || !this.tissueKey) return;
+    const {w,h,roof,front,t,b,n}=this, e=toBody.elements;
+    for (let y=0;y<h;y+=2) for (let x=0;x<w;x+=2) {
+      const k=y*w+x;
+      if (!(roof[k] < front[k]-.0002)) continue;
+      const u=(x+.5+this.left)*CELL, v=(y+.5+this.bottom)*CELL, z=roof[k];
+      const X=this.ox+u*t.x+v*b.x+z*n.x, Y=this.oy+u*t.y+v*b.y+z*n.y, Z=this.oz+u*t.z+v*b.z+z*n.z;
+      const px=e[0]*X+e[4]*Y+e[8]*Z+e[12], py=e[1]*X+e[5]*Y+e[9]*Z+e[13], pz=e[2]*X+e[6]*Y+e[10]*Z+e[14];
+      box.min.x=Math.min(box.min.x,px); box.min.y=Math.min(box.min.y,py); box.min.z=Math.min(box.min.z,pz);
+      box.max.x=Math.max(box.max.x,px); box.max.y=Math.max(box.max.y,py); box.max.z=Math.max(box.max.z,pz);
+    }
+  }
+
   rasterBody(surface,a,b,c) {
     const p=this.bodyXYZ, ax=p[a],ay=p[a+1],az=p[a+2], bx=p[b],by=p[b+1],bz=p[b+2], cx=p[c],cy=p[c+1],cz=p[c+2];
     const ux=bx-ax,uy=by-ay,vx=cx-ax,vy=cy-ay,det=ux*vy-uy*vx;

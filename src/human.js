@@ -9,18 +9,22 @@ export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); r
 const SHIFT_Y = -.09; // Preserve the original torso's world-space composition.
 export const FLOOR_Y = -.125;
 
+// spacing .5 is MakeHuman's authored cup, whose nipple sits ~2.8 cm outside the
+// centre of its base. The presets sit closer, so at 36D each axis opens ~9-13°
+// outward; east-west keeps its wider set.
 export const SHAPES = {
-  round:    { spacing: .5, turn: 0, sag: .1, upper: .85, point: .35 },
-  teardrop: { spacing: .5, turn: 0, sag: .45, upper: .35, point: .5 },
-  bell:     { spacing: .45, turn: 0, sag: .7, upper: .05, point: .45 },
-  conical:  { spacing: .55, turn: 0, sag: .25, upper: .4, point: 1 },
+  round:    { spacing: .3, turn: 0, sag: .1, upper: .85, point: .35 },
+  teardrop: { spacing: .17, turn: 0, sag: .45, upper: .35, point: .5 },
+  bell:     { spacing: .27, turn: 0, sag: .7, upper: .05, point: .45 },
+  conical:  { spacing: .05, turn: 0, sag: .25, upper: .4, point: 1 },
   eastwest: { spacing: .55, turn: .55, sag: .4, upper: .45, point: .6 }, // set a little apart and turned out: the base stays on the ribs
-  relaxed:  { spacing: .6, turn: 0, sag: 1, upper: 0, point: .4 },
+  relaxed:  { spacing: .45, turn: 0, sag: 1, upper: 0, point: .4 },
 };
 const TURN = .7; // radians the breasts face outward at turn = 1
 export const areolaRadius = p => .013 + .019 * p.areola; // metres
 export { CUPS };
 
+const fineScale = size => clamp(Math.min(1, (size - .32) * 1.5) * .5 + .5, .15, 1.1);
 // slider values -> MakeHuman target weights. mode: 'natural' | 'supported' (in a bra) | 'flat' (chest wall)
 export function weights(p, mode) {
   const w = {};
@@ -32,9 +36,14 @@ export function weights(p, mode) {
   const cup = { maxcup: Math.max(0, c), mincup: Math.max(0, -c), averagecup: 1 - Math.min(1, Math.abs(c)) };
   const firm = { maxfirmness: Math.max(0, f), minfirmness: Math.max(0, -f), averagefirmness: 1 - Math.abs(f) };
   for (const [ck, cw] of Object.entries(cup)) for (const [fk, fw] of Object.entries(firm)) if (cw * fw > 0 && !(ck === 'averagecup' && fk === 'averagefirmness')) w[ck + '-' + fk] = cw * fw;
-  const big = clamp(c * .5 + .5, .15, 1.1); // the fine controls scale with the amount of tissue there is to move
+  const big = fineScale(p.size); // the fine controls scale with the amount of tissue there is to move
   const pair = (name, v, up, down) => { if (v > 0) w[name + '-' + up] = v * big; else if (v < 0) w[name + '-' + down] = -v * big; };
-  pair('dist', (p.spacing * 2 - 1) - (sup ? .45 : 0), 'incr', 'decr');
+  // Drawing the breasts together is bounded by the sternum rather than by the
+  // tissue: beyond a D cup the inward part of the spacing stops growing.
+  const spread = p.spacing * 2 - 1, inward = Math.min(big, fineScale(CUPS.D)) / big, set = spread < 0 ? spread * inward : spread;
+  // A bra gathers both breasts toward its centre gore. Breasts already set
+  // closer than that are held where they are, not pushed further together.
+  pair('dist', sup ? (set > 0 ? set - .45 : Math.min(set, -.45)) : set, 'incr', 'decr');
   pair('point', p.point * 2 - 1, 'incr', 'decr');
   pair('volume-vert', (sup ? Math.min(1, p.upper + .35) : p.upper * (1 - .4 * sag)) * 2 - 1, 'up', 'down');
   pair('trans', sup ? .55 : -.5 * sag, 'up', 'down');
