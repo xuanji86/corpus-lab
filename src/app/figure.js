@@ -4,13 +4,13 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, buildBody, accumulateNormals, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, buildBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Legwear } from '../legwear.js';
 import { fitCupPressure } from '../cup-pressure.js';
 import { applyRows } from '../subdiv.js';
 import { nippleParams, nippleHeight, rng } from '../paint.js';
 import { Soft, projectFingerPads } from '../soft.js';
-import { Bra, RadiusMap } from '../bra.js';
+import { Bra, RadiusMap, followLegs } from '../bra.js';
 import { makeSkinMaterial, setSkinTone } from '../skin.js';
 import { BraView } from '../braView.js';
 import { measureStrain } from '../strain.js';
@@ -138,6 +138,8 @@ export function regenerate(newBody = false, preserveLower=false) {
     if(bra.state==='on') { bra.dress(body.matrixWorld,soft); braView.fitted=false; }
   }
   writeSkin(first ? 'all' : 'wide');
+  if (first) { react.rest = null; reflex.hipY = (H.landmarks.leftHip.position[1] + H.landmarks.rightHip.position[1]) / 2; }
+  react.stale = true; // the soft tissue (and with it the picking proxy) and possibly the body were replaced
   notify('sizing');
   if(first && preserveLower) {
     for(const layer of legwear.values()) {
@@ -159,7 +161,7 @@ function fitLower(id) {
   const asset = H.lowerGarments[id];
   let layer = legwear.get(id);
   if (!layer) {
-    layer = new Legwear(asset, human.sup, H, P3, N3);
+    layer = new Legwear(asset, human.sup, H, P3, N3); layer.skinOffset = skinOffset;
     legwear.set(id, layer);
     (asset.alphaMode ? sheerLayers : body).add(layer.mesh);
     softboxShadow(key, layer.mesh.material);
@@ -338,15 +340,208 @@ function updateBody(dt) {
   motion.xV += (-motion.x * 120 - motion.xV * 10) * dt; motion.x += motion.xV * dt;
   if (held?.tension > 0) reflex.pull(held.at, held.dir, held.tension);
   reflex.step(dt);
-  // The sway (body-local, at hip height) leans the body about where it stands, so the feet stay put:
-  // roll and pitch about the floor (a torso: the plinth top), under the turn (Euler order YXZ).
-  const pivot = H.fullBody ? H.floorY : FLOOR_Y, lever = Math.max(.3, H.pelvisY - pivot);
-  body.rotation.set(reflex.sway.z.v / lever, motion.yaw + reflex.twist.v, -reflex.sway.x.v / lever, 'YXZ');
-  leanPivot.set(0, pivot, 0).applyEuler(body.rotation);
-  body.position.set(motion.x, motion.y + pivot - leanPivot.y, -leanPivot.z); body.position.x -= leanPivot.x;
+  if (H.reaction && H.fullBody && !reflex.idle) poseBody(reflex.posture);
+  else {
+    react.pose = null;
+    // Without a reaction asset the sway (body-local, at hip height) leans the whole body about where it
+    // stands: roll and pitch about the floor (a torso: the plinth top), under the turn (Euler order YXZ).
+    const pivot = H.fullBody ? H.floorY : FLOOR_Y, lever = Math.max(.3, H.pelvisY - pivot);
+    body.rotation.set(reflex.sway.z.v / lever, motion.yaw + reflex.twist.v, -reflex.sway.x.v / lever, 'YXZ');
+    leanPivot.set(0, pivot, 0).applyEuler(body.rotation);
+    body.position.set(motion.x, motion.y + pivot - leanPivot.y, -leanPivot.z); body.position.x -= leanPivot.x;
+  }
   body.updateMatrixWorld();
   sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
   return Math.abs(motion.yawV) + Math.abs(motion.yV) + Math.abs(motion.xV) > 1e-3 || reflex.moving;
+}
+
+// ---- the pull reaction (reflex.posture → the drawn body) -----------------------------
+// Two parts. The lean, shift and turn move the whole body about its hips through the body transform,
+// like any other motion (the tissue and the upper garment ride it). The pelvis and legs carry the rest as
+// level-0 offsets (H.reaction, built by tools/build-body.mjs): each side's pull pose by its weight, and
+// both legs turned back under the lean and shift, so the feet stay where they stood; a last vertical shift
+// keeps the lowest sole on the floor.
+// The offsets are a draw-time deformation. The simulated surfaces stay in the rest frame (P3/N3, the
+// tissue, the cloth, the cuffs and their pressure): writeReaction() adds the refined offsets to the drawn
+// skin, Legwear bends its fabric with the skin it lies on (Legwear.warp), the picking proxy and the
+// loose-garment leg collider (followLegs) move with them, and a grip on moving legwear holds its place.
+const react = { pose: null, warp: null, version: 0, written: false, armsOut: false, stale: false, rest: null, last: new Float64Array(9) };
+const reactPose = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
+const leanEuler = new THREE.Euler(), leanMatrix = new THREE.Matrix4(), leanAt = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+function poseBody(p) {
+  const L = H.landmarks, cy = reflex.hipY, O = [p.pitch, p.twist, p.roll];
+  reactPose.left = p.left; reactPose.right = p.right;
+  const legs = [['left', L.leftHip.position, L.leftAnkle.position], ['right', L.rightHip.position, L.rightAnkle.position]];
+  // Where the lean and shift carry each hip; the leg turns back by the lean and on by the hip's slide,
+  // the foot back by that slide: the ankle and the sole keep their place and their angle. A leg that is
+  // not quite vertical then also lifts or lowers its ankle a little (the leg cannot change length):
+  // a slight roll of the pelvis evens that out between the feet. The roll the reflex asks for is kept.
+  const lift = () => legs.map(([, hip, ankle]) => {
+    const rx = hip[0], ry = hip[1] - cy, rz = hip[2], dx = ankle[0] - hip[0], dy = ankle[1] - hip[1], dz = ankle[2] - hip[2];
+    const hx = O[1] * rz - O[2] * ry + p.shift.x, hz = O[0] * ry - O[1] * rx + p.shift.z;
+    return (O[2] - p.roll) * rx - O[0] * rz + (hx * dx + hz * dz) / dy;
+  });
+  const [ll, lr] = lift(); O[2] += (lr - ll) / (legs[0][1][0] - legs[1][1][0]);
+  for (const [s, hip, ankle] of legs) {
+    const rx = hip[0], ry = hip[1] - cy, rz = hip[2], dy = ankle[1] - hip[1];
+    const hx = O[1] * rz - O[2] * ry + p.shift.x, hz = O[0] * ry - O[1] * rx + p.shift.z;
+    const bz = hx / dy, bx = -hz / dy, t = reactPose.turns[s];
+    t.leg[0] = bx - O[0]; t.leg[1] = -O[1]; t.leg[2] = bz - O[2]; t.foot[0] = -bx; t.foot[1] = 0; t.foot[2] = -bz;
+  }
+  const R = H.reaction, roll = O[2];
+  // the lowest sole stays on the floor
+  const D0 = reactArrays().D0, P = H.base0;
+  reactionOffsets(H, reactPose, D0, R.soles);
+  leanMatrix.makeRotationFromEuler(leanEuler.set(p.pitch, p.twist, roll, 'YXZ'));
+  let low = Infinity;
+  for (const k of R.soles) {
+    const o = 3 * R.idx[k];
+    leanAt.set(P[o] + D0[o], P[o + 1] + D0[o + 1] - cy, P[o + 2] + D0[o + 2]).applyMatrix4(leanMatrix);
+    low = Math.min(low, leanAt.y + cy);
+  }
+  if (!react.rest || react.rest.H !== H) { let y = Infinity; for (const k of R.soles) y = Math.min(y, P[3 * R.idx[k] + 1]); react.rest = { H, y }; }
+  // body = motion · yaw · translate(shift, lift) · (turn about the hip height)
+  body.rotation.set(p.pitch, motion.yaw + p.twist, roll, 'YXZ');
+  leanAt.set(0, cy, 0).applyMatrix4(leanMatrix);
+  leanAt.set(p.shift.x - leanAt.x, react.rest.y - low + cy - leanAt.y, p.shift.z - leanAt.z).applyAxisAngle(up, motion.yaw);
+  body.position.set(motion.x + leanAt.x, motion.y + leanAt.y, leanAt.z);
+  react.pose = reactPose;
+}
+// For the checks (debug.js): the posture drawn now, and the offsets it drew with (null at rest).
+export const reaction = {
+  get pose() { return react.pose; }, get drawn() { return react.written; },
+  get offsets() { return react.written ? reactWork : null; },
+};
+// The reaction's offset of one drawn skin vertex for the posture of this fixed step (zero at rest), into out:
+// its refinement stencil down to level 0, applied to those level-0 offsets alone.
+const stencils = new Map(), stencilD0 = { D: null };
+function skinOffset(v, out) {
+  const R = H.reaction, pose = react.pose;
+  if (!pose || !R?.mask3[v]) return out.set(0, 0, 0);
+  let st = stencils.get(v);
+  if (!st) {
+    let row = new Map([[v, 1]]);
+    for (const S of [H.S3, H.S2, H.S1]) {
+      const next = new Map();
+      for (const [i, w] of row) for (let k = S.rowStart[i]; k < S.rowStart[i + 1]; k++) next.set(S.col[k], (next.get(S.col[k]) ?? 0) + w * S.w[k]);
+      row = next;
+    }
+    const kept = [...row].filter(([i]) => R.at[i] >= 0);
+    stencils.set(v, st = { entries: Uint32Array.from(kept, ([i]) => R.at[i]), verts: Uint32Array.from(kept, ([i]) => i), w: Float64Array.from(kept, ([, w]) => w) });
+  }
+  const D = stencilD0.D ??= new Float32Array(3 * H.n0);
+  reactionOffsets(H, pose, D, st.entries);
+  let x = 0, y = 0, z = 0;
+  for (let j = 0; j < st.verts.length; j++) { const o = 3 * st.verts[j], w = st.w[j]; x += w * D[o]; y += w * D[o + 1]; z += w * D[o + 2]; }
+  return out.set(x, y, z);
+}
+// lazy: the hand only keeps its distance from the thigh beside it (3 cm probe radius); a pose that
+// brings the thigh against the forearm or the hand onto the hip needs contact, not just clearance.
+// Per side: the thigh skin within 3 cm of the hanging hand (support entries), the horizontal direction
+// from each to the nearest point of the hand, and the hand's depth below the elbow.
+let probeCache = null;
+function handProbes() {
+  if (probeCache?.H === H) return probeCache;
+  const R = H.reaction, L = H.landmarks, P = H.base0, at = k => 3 * R.idx[k];
+  probeCache = { H };
+  for (const [s, side, wrist, elbow] of [['left', 1, L.leftWrist.position, L.leftElbow.position], ['right', -1, L.rightWrist.position, L.rightElbow.position]]) {
+    const share = (w, k) => side > 0 ? w[k] : w[R.mirror[k]], all = [...R.idx.keys()].filter(k => side * P[at(k)] > 0);
+    const hand = all.filter(k => share(R.arm, k) > .95 && P[at(k) + 1] < wrist[1] + .01);
+    const near = [];
+    for (const k of all) {
+      if (share(R.leg, k) < .9 || P[at(k) + 1] < wrist[1] - .22) continue;
+      let best = .03 ** 2, h = -1;
+      for (const q of hand) { const d = (P[at(q)] - P[at(k)]) ** 2 + (P[at(q) + 1] - P[at(k) + 1]) ** 2 + (P[at(q) + 2] - P[at(k) + 2]) ** 2; if (d < best) { best = d; h = q; } }
+      if (h >= 0) { const dx = P[at(h)] - P[at(k)], dz = P[at(h) + 2] - P[at(k) + 2], l = Math.hypot(dx, dz) || 1; near.push([k, dx / l, dz / l]); }
+    }
+    probeCache[s] = { entries: Uint32Array.from(near, n => n[0]), toward: Float32Array.from(near.flatMap(n => [n[1], n[2]])), reach: elbow[1] - wrist[1] + .08 };
+  }
+  return probeCache;
+}
+// Work arrays, shared by every body style (same topology).
+let reactWork = null;
+function reactArrays() {
+  return reactWork ??= { D0: new Float32Array(3 * H.n0), D1: new Float32Array(3 * H.n1), D2: new Float32Array(3 * H.n2), D3: new Float32Array(3 * H.n3),
+    R3: new Float32Array(3 * H.n3), NR3: new Float32Array(3 * H.n3), proxy: new Float32Array(3 * H.n1) };
+}
+// Per frame, after the skin and the cuff pressure were written. lower: P3 under the legs may have changed
+// (cuff pressure); tissue: the simulated tissue moved (the picking proxy copies it). Returns whether the
+// drawn body changed.
+function writeReaction(lower, tissue) {
+  const R = H.reaction, pose = react.pose, pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
+  if (!pose || !R) {
+    if (!react.written) return false;
+    // back to the rest frame, exactly: the rest positions and normals, the shared proxy
+    for (const v of react.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+    const { forearm } = H.reaction ?? {};
+    if (forearm && react.armsOut) for (const v of forearm.list3) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+    for (const a of [pA, nA]) { markSkinRange(a, 3 * react.rows.start, 3 * react.rows.count); if (react.armsOut) markSkinRange(a, 3 * react.armRows.start, 3 * react.armRows.count); }
+    react.armsOut = false;
+    proxyGeo.setAttribute('position', new THREE.BufferAttribute(soft.local, 3));
+    followLegs(H, null);
+    react.written = false; react.warp = null; react.version++;
+    for (const layer of legwear.values()) layer.warp = null;
+    return true;
+  }
+  const last = react.last, now = [pose.left, pose.right, ...pose.turns.left.leg, ...pose.turns.right.leg, pose.turns.left.foot[0]];
+  const W = reactArrays(), { D0, D1, D2, D3, R3, NR3 } = W, [, l1, l2, l3] = R.lists;
+  if (!lower && !react.stale && react.written && now.every((v, i) => v === last[i])) {
+    if (tissue) { proxyLegs(W, l1); return true; }
+    return false;
+  }
+  last.set(now); react.stale = false;
+  // A hand hangs beside its thigh: where the thigh moves toward it, the forearm swings away as far.
+  const probes = handProbes();
+  for (const [s, side] of [['left', 1], ['right', -1]]) {
+    const { entries, toward, reach } = probes[s]; let fx = 0, fz = 0, most = 0;
+    reactionOffsets(H, pose, D0, entries);
+    entries.forEach((k, j) => {
+      // the first millimetre of approach is left to the gap (the hands hang 6-8 mm off the thighs)
+      const o = 3 * R.idx[k], ux = toward[2 * j], uz = toward[2 * j + 1], push = D0[o] * ux + D0[o + 2] * uz - .001;
+      if (push > most) { most = push; fx = ux * push; fz = uz * push; }
+    });
+    const arm = pose.turns[s].arm;
+    arm[0] = -fz / reach; arm[1] = 0; arm[2] = fx / reach;
+  }
+  reactionOffsets(H, pose, D0, R.legEntries);
+  applyRows(H.S1, D0, D1, 3, l1); applyRows(H.S2, D1, D2, 3, l2); applyRows(H.S3, D2, D3, 3, l3);
+  for (const v of l3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
+  for (const v of R.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
+  accumulateNormals(H.faces3, R.faces, R3, NR3, R.normalVerts);
+  for (const v of R.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+  // the forearms turn rigidly at the elbow, by their refined share: positions and normals turn together
+  // (only while a hand has to make room, or once more to put them back)
+  const { forearm } = R, L = H.landmarks, turning = pose.turns.left.arm.some(Boolean) || pose.turns.right.arm.some(Boolean);
+  if (turning || react.armsOut) for (const v of forearm.list3) {
+    if (!turning) { for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; } continue; }
+    const o = 3 * v, side = P3[o] > 0 ? 0 : 1, w = forearm.share3[v], t = (side ? pose.turns.right : pose.turns.left).arm, c = (side ? L.rightElbow : L.leftElbow).position;
+    const x = P3[o] - c[0], y = P3[o + 1] - c[1], z = P3[o + 2] - c[2], nx = N3[o], ny = N3[o + 1], nz = N3[o + 2];
+    R3[o] = P3[o] + w * (t[1] * z - t[2] * y); R3[o + 1] = P3[o + 1] + w * (t[2] * x - t[0] * z); R3[o + 2] = P3[o + 2] + w * (t[0] * y - t[1] * x);
+    let mx = nx + w * (t[1] * nz - t[2] * ny), my = ny + w * (t[2] * nx - t[0] * nz), mz = nz + w * (t[0] * ny - t[1] * nx); const l = Math.hypot(mx, my, mz) || 1;
+    NR3[o] = mx / l; NR3[o + 1] = my / l; NR3[o + 2] = mz / l;
+    for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q]; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+  }
+  for (const a of [pA, nA]) { markSkinRange(a, 3 * R.rows.start, 3 * R.rows.count); if (turning || react.armsOut) markSkinRange(a, 3 * R.armRows.start, 3 * R.armRows.count); }
+  react.armsOut = turning;
+  proxyLegs(W, l1);
+  followLegs(H, D0);
+  react.normalVerts = R.normalVerts; react.rows = R.rows; react.armRows = R.armRows; react.written = true; react.version++;
+  react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version };
+  for (const layer of legwear.values()) layer.warp = react.warp;
+  return true;
+}
+// Picking sees the moved legs and forearms: the simulated level-1 surface plus the refined offsets.
+function proxyLegs(W, l1) {
+  const { proxy, D1 } = W, { forearm } = H.reaction, L = H.landmarks, pose = react.pose;
+  proxy.set(soft.local);
+  for (const v of l1) { const o = 3 * v; proxy[o] += D1[o]; proxy[o + 1] += D1[o + 1]; proxy[o + 2] += D1[o + 2]; }
+  if (react.armsOut) for (const v of forearm.list1) {
+    const o = 3 * v, side = proxy[o] > 0 ? 0 : 1, w = forearm.share1[v], t = (side ? pose.turns.right : pose.turns.left).arm, c = (side ? L.rightElbow : L.leftElbow).position;
+    const x = proxy[o] - c[0], y = proxy[o + 1] - c[1], z = proxy[o + 2] - c[2];
+    proxy[o] += w * (t[1] * z - t[2] * y); proxy[o + 1] += w * (t[2] * x - t[0] * z); proxy[o + 2] += w * (t[0] * y - t[1] * x);
+  }
+  if (proxyGeo.attributes.position.array !== proxy) proxyGeo.setAttribute('position', new THREE.BufferAttribute(proxy, 3));
+  else proxyGeo.attributes.position.needsUpdate = true;
 }
 
 // ---- what the hand pulls on ------------------------------------------------------
@@ -451,9 +646,18 @@ export function stepCloth(STEP, moving, onLayerState) {
 export function finishFrame(elapsed) {
   const fitLayers = changes.skin && changes.cloth && soft.squeeze && bra.state !== 'off';
   if (changes.skin) { writeSkin('live', fitLayers); proxyGeo.attributes.position.needsUpdate = true; }
-  if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();}
+  if (!react.pose && !react.written) { if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();} }
+  else {
+    // the cuffs press the rest skin first; the posture then moves skin and fabric together
+    if (changes.lower) for (const layer of legwear.values()) syncHosePressure(layer);
+    if (writeReaction(changes.lower, changes.skin)) changes.skin = true;
+    if (changes.lower) for (const layer of legwear.values()) layer.update();
+  }
   const hosiery=legwear.get(lowerSelection.hosiery);
   if(hosiery?.pantyhose && hosiery.fitOver(legwear.get(lowerSelection.briefs)??null,legwear.get(lowerSelection.belt)??null))changes.lower=true;
+  // fabric still drawn over an earlier posture of the legs
+  const warp = react.warp ? react.warp.version : -1;
+  for (const layer of legwear.values()) if (layer.mesh.visible && layer.state !== 'detached' && layer.drawnWarp !== warp) { layer.warp = react.warp; layer.redraw(); changes.lower = true; }
   const wasFlushing = flushing;
   if (flushing) updateFlush(elapsed);
   if (changes.cloth) {

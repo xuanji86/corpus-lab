@@ -197,11 +197,17 @@ export function prepareHuman(j) {
     corners[nc++] = c[0]; corners[nc++] = c[1]; corners[nc++] = c[2];
     if (face.length === 4) { corners[nc++] = c[0]; corners[nc++] = c[2]; corners[nc++] = c[3]; }
   }
-  let wide = 0; for (let old = 0; old < count; old++) wide += H.wide3.mask[src[old]];
+  // Render order: the reshapable (wide) vertices first, then the skin a pull reaction moves (legs, then
+  // forearms), then the rest; each upload stays one contiguous range.
+  H.reaction = j.reaction && H.n0 === j.pos.length / 3 && Number.isFinite(j.feetY) ? prepareReaction(H, j.reaction) : null;
+  const moved = H.reaction?.normalMask, turned = H.reaction?.armMask, groups = [0, 0, 0, 0];
+  const group = v => H.wide3.mask[v] ? 0 : moved?.[v] ? 1 : turned?.[v] ? 2 : 3;
+  for (let old = 0; old < count; old++) groups[group(src[old])]++;
+  const slot = [0, groups[0], groups[0] + groups[1], groups[0] + groups[1] + groups[2]], wide = groups[0];
+  if (H.reaction) { H.reaction.rows = { start: wide, count: groups[1] }; H.reaction.armRows = { start: wide + groups[1], count: groups[2] }; }
   const rank = new Uint32Array(count), renderSrc = new Uint32Array(count), renderUV = new Float32Array(2 * count);
-  let mobile = 0, fixed = wide;
   for (let old = 0; old < count; old++) {
-    const v = src[old], r = H.wide3.mask[v] ? mobile++ : fixed++;
+    const v = src[old], r = slot[group(v)]++;
     rank[old] = r; renderSrc[r] = v; renderUV[2 * r] = uv[2 * old]; renderUV[2 * r + 1] = uv[2 * old + 1];
   }
   const index = new Uint32Array(nc); for (let i = 0; i < nc; i++) index[i] = rank[corners[i]];
@@ -220,6 +226,111 @@ export function prepareHuman(j) {
     const f1 = applyRows(S1, f0, new Float32Array(S1.n), 1);
     H.mob1 = f1.map(v => smooth(.06, .34, v / mx)); }
   return H;
+}
+
+// ---- pull reaction (tools/build-body.mjs: pullPose) -------------------------------------
+// Sparse level-0 offsets of the pelvis, legs and arms, for the vertices `idx` (with their mirror
+// partners). Per entry k: pull[3k..] the left pull at full load, leg[k] / foot[k] / arm[k] the share
+// that turns with the left leg / left foot / left arm; the right side reads its mirror partner
+// (where own[k]: the grafted pelvic detail, not authored symmetric, has its right pull in right[3k..]).
+// Structure only here (the same for every style and band); the offsets of a style replace
+// `pull` and `right` (applyBodyStyle). Which refined vertices it can reach: lists[1..3]; the drawn
+// vertices whose normals it changes: normalVerts (normalMask), from the faces `faces`.
+function prepareReaction(H, asset) {
+  const m = asset.idx.length, idx = new Uint32Array(m);
+  for (let k = 0, v = 0; k < m; k++) idx[k] = v += asset.idx[k];
+  const gaps = list => { const out = new Uint32Array(list.length); for (let j = 0, k = 0; j < out.length; j++) out[j] = k += list[j]; return out; };
+  const pullAt = gaps(asset.pullAt), rightAt = gaps(asset.rightAt);
+  if (asset.leg.length !== m || asset.foot.length !== m || asset.arm.length !== m || asset.pull.length !== 3 * pullAt.length ||
+      idx[m - 1] >= H.n0 || pullAt[pullAt.length - 1] >= m || asset.pullRight.length !== 3 * rightAt.length || rightAt[rightAt.length - 1] >= m) throw new Error('Invalid pull reaction in body.json');
+  const P = H.base0, at = new Int32Array(H.n0).fill(-1); idx.forEach((v, k) => { at[v] = k; });
+  // mirror partner: the support vertex at the reflection (the build made the support closed); the grafted
+  // pelvic detail is not authored symmetric and takes the nearest one within 4 mm
+  const cellOf = (x, y, z, c) => (Math.round(x / c) * 4096 + Math.round(y / c)) * 4096 + Math.round(z / c);
+  const exact = new Map(), grid = new Map(), mirror = new Int32Array(m).fill(-1), cell = .004;
+  for (let k = 0; k < m; k++) {
+    const o = 3 * idx[k], e = cellOf(P[o], P[o + 1], P[o + 2], 1e-4); exact.set(e, exact.has(e) ? -1 : k); // -1: coincident vertices
+    const g = cellOf(P[o], P[o + 1], P[o + 2], cell); let list = grid.get(g); if (!list) grid.set(g, list = []); list.push(k);
+  }
+  for (let k = 0; k < m; k++) {
+    const o = 3 * idx[k], x = -P[o], y = P[o + 1], z = P[o + 2], q = exact.get(cellOf(x, y, z, 1e-4));
+    if (q >= 0 && Math.abs(P[3 * idx[q]] - x) + Math.abs(P[3 * idx[q] + 1] - y) + Math.abs(P[3 * idx[q] + 2] - z) < 3e-5) { mirror[k] = q; continue; }
+    const cx = Math.round(x / cell), cy = Math.round(y / cell), cz = Math.round(z / cell); let best = cell * cell;
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) for (const r of grid.get(((cx + a) * 4096 + cy + b) * 4096 + cz + c) ?? []) {
+      const e = (P[3 * idx[r]] - x) ** 2 + (P[3 * idx[r] + 1] - y) ** 2 + (P[3 * idx[r] + 2] - z) ** 2; if (e < best) { best = e; mirror[k] = r; }
+    }
+    if (mirror[k] < 0) throw new Error('Pull reaction vertex ' + idx[k] + ' has no mirror partner');
+  }
+  // The pelvis and legs (refined from level 0 every frame) and the forearms (they only turn a little at
+  // the elbow: their refined share turns the drawn skin directly; the two sides never meet, so one field
+  // carries both shares and each refined vertex reads its own side).
+  const own = new Uint8Array(m); for (const k of rightAt) own[k] = 1;
+  const legEntries = [], mask0 = new Uint8Array(H.n0), arm0 = new Float32Array(H.n0), pulled = new Uint8Array(m);
+  for (const k of pullAt) pulled[k] = 1;
+  for (let k = 0; k < m; k++) {
+    const mk = mirror[k];
+    if (pulled[k] || pulled[mk] || asset.leg[k] || asset.foot[k] || asset.leg[mk] || asset.foot[mk]) { legEntries.push(k); mask0[idx[k]] = 1; }
+    arm0[idx[k]] = (P[3 * idx[k]] > 0 ? asset.arm[k] : asset.arm[mk]) / 1000;
+  }
+  const share1 = applyRows(H.S1, arm0, new Float32Array(H.n1), 1), share3 = applyRows(H.S3, applyRows(H.S2, share1, new Float32Array(H.n2), 1), new Float32Array(H.n3), 1);
+  const nonzero = (f) => { const out = []; for (let v = 0; v < f.length; v++) if (f[v]) out.push(v); return Uint32Array.from(out); };
+  const forearm = { share1, share3, list1: nonzero(share1), list3: nonzero(share3) };
+  const armMask = new Uint8Array(H.n3), wide3 = H.wide3.mask;
+  for (const v of forearm.list3) { if (wide3[v]) throw new Error('A forearm turn reaches the reshapable skin'); armMask[v] = 1; }
+  const l1 = reach(H.S1, mask0), l2 = reach(H.S2, l1.mask), l3 = reach(H.S3, l2.mask), { faces3, vf3 } = H;
+  // The reshapable skin (H.wide3) belongs to the tissue and the cup fit: the offsets taper out below
+  // it (under 0.1 mm at its edge) and are not applied there, so the two writers never share a vertex.
+  const list3 = []; for (const v of l3.list) { if (wide3[v]) l3.mask[v] = 0; else list3.push(v); }
+  l3.list = Uint32Array.from(list3);
+  // normals change on every vertex of a face that moves; their own faces complete those normals
+  const flat = packedFaces(faces3), faceMark = new Uint8Array(faces3.length);
+  const touch = (verts, visit) => { for (const v of verts) for (let q = vf3.start[v]; q < vf3.start[v + 1]; q++) { const f = vf3.list[q]; if (faceMark[f] !== 1) { faceMark[f] = 1; visit(f); } } };
+  const normalMask = new Uint8Array(H.n3), normalVerts = [];
+  touch(l3.list, f => { for (let c = 0; c < 4; c++) { const v = flat[4 * f + c]; if (v >= 0 && !normalMask[v] && !wide3[v]) { normalMask[v] = 1; normalVerts.push(v); } } });
+  faceMark.fill(0); const faceList = [], fixed = new Uint8Array(H.n3), still = []; // still: corners of those faces that the offsets never reach
+  touch(normalVerts, f => { faceList.push(f); for (let c = 0; c < 4; c++) { const v = flat[4 * f + c]; if (v >= 0 && !l3.mask[v] && !fixed[v]) { fixed[v] = 1; still.push(v); } } });
+  const faces = Uint32Array.from(faceList);
+  // the soles (both feet), for keeping the planted foot on the floor
+  let floor = Infinity; for (const v of idx) floor = Math.min(floor, P[3 * v + 1]);
+  const soles = Uint32Array.from([...idx.keys()].filter(k => P[3 * idx[k] + 1] < floor + .012));
+  return { idx, at, mirror, leg: Float32Array.from(asset.leg, w => w / 1000), foot: Float32Array.from(asset.foot, w => w / 1000),
+    arm: Float32Array.from(asset.arm, w => w / 1000), pullAt, pull: spreadPull(m, pullAt, asset.pull), pull0: asset.pull,
+    own, rightAt, right: spreadPull(m, rightAt, asset.pullRight), right0: asset.pullRight, lists: [null, l1.list, l2.list, l3.list], mask3: l3.mask,
+    normalVerts: Uint32Array.from(normalVerts), normalMask, faces, still: Uint32Array.from(still), soles, legEntries: Uint32Array.from(legEntries), forearm, armMask };
+}
+
+// The pull offsets (integers, 10 µm) of the entries pullAt, over the whole support (metres). plus: a style's differences.
+function spreadPull(m, pullAt, ints, plus = null) {
+  const out = new Float32Array(3 * m);
+  for (let j = 0; j < pullAt.length; j++) for (let c = 0; c < 3; c++) out[3 * pullAt[j] + c] = (ints[3 * j + c] + (plus ? plus[3 * j + c] : 0)) * 1e-5;
+  return out;
+}
+// Level-0 offsets of the reaction over its support, into out (3 * n0; entries outside stay as they are):
+//   pose.left, pose.right   weights of the left / right pull (load, ~0..1.2)
+//   pose.turns              { left, right }: { leg, foot, arm } small turns (rad, axis * angle) of each leg
+//                           about its hip, each foot about its ankle and each forearm about its elbow
+// entries: a subset of support positions (default: all). Linear in every input.
+export function reactionOffsets(H, pose, out, entries = null) {
+  const R = H.reaction, P = H.base0, L = H.landmarks, { left, right, turns } = pose, count = entries ? entries.length : R.idx.length;
+  const hl = L.leftHip.position, al = L.leftAnkle.position, hr = L.rightHip.position, ar = L.rightAnkle.position;
+  const sl = L.leftElbow.position, sr = L.rightElbow.position;
+  const tl = turns.left, tr = turns.right, d = [0, 0, 0];
+  const turn = (w, t, c, x, y, z) => {
+    if (!w) return;
+    const rx = x - c[0], ry = y - c[1], rz = z - c[2];
+    d[0] += w * (t[1] * rz - t[2] * ry); d[1] += w * (t[2] * rx - t[0] * rz); d[2] += w * (t[0] * ry - t[1] * rx);
+  };
+  for (let e = 0; e < count; e++) {
+    const k = entries ? entries[e] : e, mk = R.mirror[k], o = 3 * R.idx[k], x = P[o], y = P[o + 1], z = P[o + 2], a = 3 * k, b = 3 * mk;
+    d[0] = left * R.pull[a]; d[1] = left * R.pull[a + 1]; d[2] = left * R.pull[a + 2];
+    if (R.own[k]) { d[0] += right * R.right[a]; d[1] += right * R.right[a + 1]; d[2] += right * R.right[a + 2]; }
+    else { d[0] -= right * R.pull[b]; d[1] += right * R.pull[b + 1]; d[2] += right * R.pull[b + 2]; }
+    turn(R.leg[k], tl.leg, hl, x, y, z); turn(R.foot[k], tl.foot, al, x, y, z);
+    turn(R.leg[mk], tr.leg, hr, x, y, z); turn(R.foot[mk], tr.foot, ar, x, y, z);
+    turn(R.arm[k], tl.arm, sl, x, y, z); turn(R.arm[mk], tr.arm, sr, x, y, z);
+    out[o] = d[0]; out[o + 1] = d[1]; out[o + 2] = d[2];
+  }
+  return out;
 }
 
 function refineBase(H) {
@@ -262,6 +373,12 @@ export function applyBodyStyle(H, id, asset) {
     for (let c=0;c<3;c++) base0[3*v+c]+=asset.d[o+c];
   }
   const view={...standard,base0,styleId:id};
+  // This style's own pull offsets over the shared support; without them the style stands still.
+  const own=asset.reaction?.pull;
+  view.reaction=standard.reaction && Array.isArray(own) && own.length===standard.reaction.pull0.length && own.every(Number.isFinite) &&
+    asset.reaction.pullRight?.length===standard.reaction.right0.length ?
+    {...standard.reaction,pull:spreadPull(standard.reaction.idx.length,standard.reaction.pullAt,standard.reaction.pull0,own),
+      right:spreadPull(standard.reaction.idx.length,standard.reaction.rightAt,standard.reaction.right0,asset.reaction.pullRight)} : null;
   refineBase(view);
   setBodyMeasurements(view,asset,SHIFT_Y+vertical);
   return view;

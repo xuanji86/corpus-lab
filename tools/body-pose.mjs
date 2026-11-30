@@ -15,6 +15,8 @@
 //                                (knee, elbow: positive flexes; e.g. {bone:'lowerleg01.L',bend:25})
 //   {bone, curl} / {bone, spread} finger flexion toward the palm / abduction in the palm plane
 //   {bone, ..., extra:{bone:s}}  also move the weights of other bones, scaled by s
+//   {bone, ..., about:'otherBone'} turn about that bone's head instead of this one's (e.g. tilt the
+//                                root about spine05 and turn spine05 back: only the pelvis moves)
 // Entries for one bone apply in list order.
 // '.L' bones are on +x. mirror() / symmetric() derive the '.R' entries from them.
 import fs from 'node:fs'; import path from 'node:path';
@@ -58,15 +60,18 @@ export function loadRig(MH, vertexCount) {
   return {skel,W,total,children,chain,carry,joint,vertexCount};
 }
 
+// The same entry for the other side of the body (.L <-> .R; unsided bones turn the mirrored way).
+const SIDE=/\.([LR])$/, swap=(_,s)=>s==='L'?'.R':'.L';
 export function mirror(entry) {
-  const bone=entry.bone.replace(/\.L$/,'.R'), out={...entry,bone};
+  const bone=entry.bone.replace(SIDE,swap), out={...entry,bone};
   if(entry.axis)out.axis=[entry.axis[0],-entry.axis[1],-entry.axis[2]]; // an axial vector under x -> -x
   if(entry.aim)out.aim=[-entry.aim[0],entry.aim[1],entry.aim[2]];
   if(entry.twist)out.twist=-entry.twist;
   if(entry.curl)out.curl=-entry.curl; // palm normal x bone: a polar vector, like the twist axis
   // bend and spread turn about a plane normal, which mirrors as an axial vector already
-  if(entry.to)out.to=entry.to.replace(/\.L$/,'.R');
-  if(entry.extra)out.extra=Object.fromEntries(Object.entries(entry.extra).map(([b,s])=>[b.replace(/\.L$/,'.R'),s]));
+  if(entry.to)out.to=entry.to.replace(SIDE,swap);
+  if(entry.about)out.about=entry.about.replace(SIDE,swap);
+  if(entry.extra)out.extra=Object.fromEntries(Object.entries(entry.extra).map(([b,s])=>[b.replace(SIDE,swap),s]));
   return out;
 }
 export function symmetric(entries){return entries.flatMap(e=>e.bone.endsWith('.L')?[e,mirror(e)]:[e]);}
@@ -167,7 +172,7 @@ export function poseVertices(points, rig, pose) {
         else {axis=unit(cross(palm,along()));ang=e.curl*deg;}
       }
       else {axis=unit(mulVec(frame,e.axis));ang=e.angle*deg;}
-      turnAll(P,bone,head,axis,ang,e.extra);
+      turnAll(P,bone,e.about?joint(P,skel.bones[e.about].head):head,axis,ang,e.extra);
       frame=mulMat(axisMatrix(axis,ang),frame);
     }
     const next=(children[bone]??[]).filter(hasPose);
