@@ -45,11 +45,12 @@ function breastRays(P,tris,origins) {
     const lon=v=>Math.floor((Math.atan2(v.x-origin.x,v.z-origin.z)+Math.PI)*16);
     const lat=v=>Math.floor((Math.atan2(v.y-origin.y,Math.hypot(v.x-origin.x,v.z-origin.z))+Math.PI/2)*16);
     for(let i=0;i<list.length;i+=3){
-      const [a,b,c]=[list[i],list[i+1],list[i+2]].map(j=>new Vector3().fromArray(P,3*j));
-      const tri=new Triangle(a,b,c),x=[lon(a),lon(b),lon(c)],y=[lat(a),lat(b),lat(c)];
-      if(Math.max(...x)-Math.min(...x)>50)continue;
-      for(let u=Math.min(...x)-1;u<=Math.max(...x)+1;u++)for(let v=Math.min(...y)-1;v<=Math.max(...y)+1;v++){
-        const id=u*96+v;if(!cells.has(id))cells.set(id,[]);cells.get(id).push(tri);
+      const a=new Vector3().fromArray(P,3*list[i]),b=new Vector3().fromArray(P,3*list[i+1]),c=new Vector3().fromArray(P,3*list[i+2]);
+      const xa=lon(a),xb=lon(b),xc=lon(c),x0=Math.min(xa,xb,xc),x1=Math.max(xa,xb,xc);
+      if(x1-x0>50)continue;
+      const ya=lat(a),yb=lat(b),yc=lat(c),y0=Math.min(ya,yb,yc),y1=Math.max(ya,yb,yc),tri=new Triangle(a,b,c);
+      for(let u=x0-1;u<=x1+1;u++)for(let v=y0-1;v<=y1+1;v++){
+        const id=u*96+v;let items=cells.get(id);if(!items)cells.set(id,items=[]);items.push(tri);
       }
     }
     maps[sd]={origin,at(point){
@@ -61,16 +62,48 @@ function breastRays(P,tris,origins) {
   }
   surfaces.set(P,maps);return maps;
 }
+// Everything in drapeCup that depends only on the garment pattern and its
+// reference body: the seated offset of each sample, and the averaging stencil.
+const drapes=new WeakMap();
+function drapeStencil(bra,ref) {
+  const cached=drapes.get(bra);
+  if(cached && cached.ref===ref && cached.R===bra.pattern)return cached;
+  const R=bra.pattern,pt=new Vector3(),offsets=new Float64Array(bra.n),seated=new Uint8Array(bra.n);
+  for(let i=0;i<bra.n;i++){
+    const k=3*i,old=ref[bra.sideIdx[i]?-1:1];
+    pt.fromArray(R,k); const skin=old.at(pt);if(!skin)continue;
+    const offset=pt.distanceTo(old.origin)-skin;
+    if(offset<-.007 || offset>.025)continue;
+    offsets[i]=offset;seated[i]=1;
+  }
+  const ids=new Map(),cellOf=new Uint32Array(bra.n),step=.012,key=(x,y,z)=>(x+64)*128*128+(y+64)*128+z+64;
+  for(let i=0;i<bra.n;i++){
+    const k=3*i,id=key(Math.floor(R[k]/step),Math.floor(R[k+1]/step),Math.floor(R[k+2]/step));
+    if(!ids.has(id))ids.set(id,ids.size);
+    cellOf[i]=ids.get(id);
+  }
+  const start=new Uint32Array(bra.n+1),cell=[],weight=[];
+  for(let i=0;i<bra.n;i++){
+    const k=3*i,u=R[k]/step,v=R[k+1]/step,t=R[k+2]/step;
+    for(let x=Math.floor(u)-2;x<=Math.floor(u)+2;x++)for(let y=Math.floor(v)-2;y<=Math.floor(v)+2;y++)for(let z=Math.floor(t)-2;z<=Math.floor(t)+2;z++){
+      const c=ids.get(key(x,y,z));if(c===undefined)continue;
+      cell.push(c);weight.push(Math.exp(-((x+.5-u)**2+(y+.5-v)**2+(z+.5-t)**2)*.8));
+    }
+    start[i+1]=cell.length;
+  }
+  const stencil={ref,R,offsets,seated,cells:ids.size,cellOf,start,cell:Uint32Array.from(cell),weight:Float64Array.from(weight)};
+  drapes.set(bra,stencil);return stencil;
+}
 export function drapeCup(bra,shape,out) {
   if(Math.min(...bra.coverage)>.998)return;
   const {tris,origin}=bra.sizingSim;
   const ref=breastRays(bra.reference.shape.p1,tris,bra.reference.origin),body=breastRays(shape.p1,tris,origin);
-  const pt=new Vector3(),p=new Vector3(),d=new Vector3(),R=bra.pattern,correction=new Float32Array(out.length);
+  const S=drapeStencil(bra,ref);
+  const p=new Vector3(),d=new Vector3(),correction=new Float32Array(out.length);
   for(let i=0;i<bra.n;i++){
-    const k=3*i,side=bra.sideIdx[i]?-1:1,old=ref[side],now=body[side];
-    pt.fromArray(R,k); const skin=old.at(pt);if(!skin)continue;
-    const offset=pt.distanceTo(old.origin)-skin;
-    if(offset<-.007 || offset>.025)continue;
+    if(!S.seated[i])continue;
+    const offset=S.offsets[i];
+    const k=3*i,now=body[bra.sideIdx[i]?-1:1];
     p.fromArray(out,k);const hit=now.at(p);if(!hit)continue;
     const desired=hit+offset-.0025*(1-bra.coverage[bra.sideIdx[i]]), radius=p.distanceTo(now.origin);
     const load=Math.max(0,desired-radius);
@@ -78,31 +111,37 @@ export function drapeCup(bra,shape,out) {
   }
   // Thick hems and decorative knots comprise many closely spaced vertices.
   // Average the load over the nearby physical cloth before seating either layer.
-  const cells=new Map(),step=.012,key=(x,y,z)=>(x+64)*128*128+(y+64)*128+z+64;
+  const C=new Float64Array(4*S.cells);
   for(let i=0;i<bra.n;i++){
-    const k=3*i,id=key(Math.floor(R[k]/step),Math.floor(R[k+1]/step),Math.floor(R[k+2]/step));
-    if(!cells.has(id))cells.set(id,{x:0,y:0,z:0,w:0});
-    const c=cells.get(id),w=bra.area[i];c.w+=w;c.x+=w*correction[k];c.y+=w*correction[k+1];c.z+=w*correction[k+2];
+    const k=3*i,c=4*S.cellOf[i],w=bra.area[i];C[c+3]+=w;C[c]+=w*correction[k];C[c+1]+=w*correction[k+1];C[c+2]+=w*correction[k+2];
   }
   for(let i=0;i<bra.n;i++){
-    const k=3*i,u=R[k]/step,v=R[k+1]/step,t=R[k+2]/step;
-    let sum=0;d.set(0,0,0);
-    for(let x=Math.floor(u)-2;x<=Math.floor(u)+2;x++)for(let y=Math.floor(v)-2;y<=Math.floor(v)+2;y++)for(let z=Math.floor(t)-2;z<=Math.floor(t)+2;z++){
-      const c=cells.get(key(x,y,z));if(!c)continue;
-      const w=Math.exp(-((x+.5-u)**2+(y+.5-v)**2+(z+.5-t)**2)*.8);sum+=c.w*w;d.x+=c.x*w;d.y+=c.y*w;d.z+=c.z*w;
+    const k=3*i;let sum=0,x=0,y=0,z=0;
+    for(let q=S.start[i];q<S.start[i+1];q++){
+      const c=4*S.cell[q],w=S.weight[q];sum+=C[c+3]*w;x+=C[c]*w;y+=C[c+1]*w;z+=C[c+2]*w;
     }
-    if(sum>0){out[k]+=d.x/sum;out[k+1]+=d.y/sum;out[k+2]+=d.z/sum;}
+    if(sum>0){out[k]+=x/sum;out[k+1]+=y/sum;out[k+2]+=z/sum;}
   }
 }
 
 // Anterior intersections of the seated, subdivided textile around the apex.
 // Leave uncovered points free, including the skin beyond the edge of a small cup.
+const textileThickness=new WeakMap();
+// The query is the highest covering face, less its clearance. Faces are filed in
+// coarse bins keyed x*32+y; neighbouring keys can alias. A finer grid only finds
+// candidates: a face counts only if the coarse bin of the query holds it too.
 export function apexLining(bra,tip) {
   const A=clothStencil(bra),P=applyRows(A,bra.fitS,new Float32Array(3*A.n));
-  const thickness=applyRows(A,Float32Array.from({length:bra.n},(_,i)=>bra.thicknessAt(i)),new Float32Array(A.n),1);
-  const cell=.012, maps={};
+  let thickness=textileThickness.get(bra);
+  if(!thickness||thickness.length!==A.n){
+    thickness=applyRows(A,Float32Array.from({length:bra.n},(_,i)=>bra.thicknessAt(i)),new Float32Array(A.n),1);
+    textileThickness.set(bra,thickness);
+  }
+  const cell=.012, fine=.0015, slack=1e-6, maps={};
+  let triangles=0;for(const f of A.faces)triangles+=f.length-2;
   for(const sd of [1,-1]){
-    const [cx,cy,cz]=tip[sd],bins=new Map(),id=(x,y)=>x*32+y;
+    const [cx,cy,cz]=tip[sd],F=new Float64Array(11*triangles),box=new Int32Array(4*triangles),near=new Float64Array(4*triangles);
+    let m=0,gx0=Infinity,gx1=-Infinity,gy0=Infinity,gy1=-Infinity;
     for(const f of A.faces)for(let j=1;j+1<f.length;j++){
       const aa=f[0],bb=f[j],cc=f[j+1],a=3*aa,b=3*bb,c=3*cc;
       const x=P[a]-cx,y=P[a+1]-cy,z=P[a+2],ux=P[b]-P[a],uy=P[b+1]-P[a+1],uz=P[b+2]-z;
@@ -110,19 +149,41 @@ export function apexLining(bra,tip) {
       if(det<1e-11 || Math.max(z,P[b+2],P[c+2])<cz-.075)continue;
       const xmin=Math.min(x,x+ux,x+vx),xmax=Math.max(x,x+ux,x+vx),ymin=Math.min(y,y+uy,y+vy),ymax=Math.max(y,y+uy,y+vy);
       if(xmin>.09||xmax<-.09||ymin>.09||ymax<-.09)continue;
+      // A bound that is not a number files the face in no coarse bin either.
+      if(Number.isNaN(xmin+xmax+ymin+ymax))continue;
       const nz=det/Math.hypot(uy*vz-uz*vy,uz*vx-ux*vz,det);
       const clearance=(.00045+(thickness[aa]+thickness[bb]+thickness[cc])/6)/Math.max(.28,nz);
-      const face={x,y,z,ux,uy,uz,vx,vy,vz,det,clearance};
-      for(let i=Math.floor(xmin/cell);i<=Math.floor(xmax/cell);i++)for(let k=Math.floor(ymin/cell);k<=Math.floor(ymax/cell);k++){
-        const key=id(i,k);if(!bins.has(key))bins.set(key,[]);bins.get(key).push(face);
-      }
+      const o=11*m;F[o]=x;F[o+1]=y;F[o+2]=z;F[o+3]=ux;F[o+4]=uy;F[o+5]=uz;F[o+6]=vx;F[o+7]=vy;F[o+8]=vz;F[o+9]=det;F[o+10]=clearance;
+      box[4*m]=Math.floor(xmin/cell);box[4*m+1]=Math.floor(xmax/cell);box[4*m+2]=Math.floor(ymin/cell);box[4*m+3]=Math.floor(ymax/cell);
+      near[4*m]=xmin;near[4*m+1]=xmax;near[4*m+2]=ymin;near[4*m+3]=ymax;
+      gx0=Math.min(gx0,xmin);gx1=Math.max(gx1,xmax);gy0=Math.min(gy0,ymin);gy1=Math.max(gy1,ymax);
+      m++;
     }
+    // Candidate grid. Bounds grow by far more than the rounding of a passing
+    // barycentric test (det >= 1e-11 over a few centimetres), so none is missed.
+    const i0=m?Math.floor((gx0-slack)/fine):0, j0=m?Math.floor((gy0-slack)/fine):0;
+    const w=m?Math.floor((gx1+slack)/fine)+1-i0:0, h=m?Math.floor((gy1+slack)/fine)+1-j0:0;
+    const start=new Uint32Array(w*h+1);
+    const range=new Int32Array(4*m);
+    for(let f=0;f<m;f++){
+      const x0=range[4*f]=Math.floor((near[4*f]-slack)/fine)-i0,x1=range[4*f+1]=Math.floor((near[4*f+1]+slack)/fine)-i0;
+      const y0=range[4*f+2]=Math.floor((near[4*f+2]-slack)/fine)-j0,y1=range[4*f+3]=Math.floor((near[4*f+3]+slack)/fine)-j0;
+      for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++)start[y*w+x+1]++;
+    }
+    for(let q=0;q<w*h;q++)start[q+1]+=start[q];
+    const list=new Uint32Array(start[w*h]),fill=start.slice(0,w*h);
+    for(let f=0;f<m;f++)for(let y=range[4*f+2];y<=range[4*f+3];y++)for(let x=range[4*f];x<=range[4*f+1];x++)list[fill[y*w+x]++]=f;
     maps[sd]=(x,y)=>{
-      const dx=x-cx,dy=y-cy,candidates=bins.get(id(Math.floor(dx/cell),Math.floor(dy/cell)));
+      const dx=x-cx,dy=y-cy,gi=Math.floor(dx/fine)-i0,gj=Math.floor(dy/fine)-j0;
       let top=-Infinity;
-      if(candidates)for(const f of candidates){
-        const xx=dx-f.x,yy=dy-f.y,s=(xx*f.vy-yy*f.vx)/f.det,t=(f.ux*yy-f.uy*xx)/f.det;
-        if(s>=0 && t>=0 && s+t<=1)top=Math.max(top,f.z+s*f.uz+t*f.vz-f.clearance);
+      if(gi<0||gj<0||gi>=w||gj>=h)return top;
+      const key=Math.floor(dx/cell)*32+Math.floor(dy/cell),q=gj*w+gi;
+      for(let r=start[q];r<start[q+1];r++){
+        const f=list[r],o=11*f,xx=dx-F[o],yy=dy-F[o+1],s=(xx*F[o+7]-yy*F[o+6])/F[o+9],t=(F[o+3]*yy-F[o+4]*xx)/F[o+9];
+        if(!(s>=0 && t>=0 && s+t<=1))continue;
+        let filed=false;
+        for(let i=box[4*f];i<=box[4*f+1]&&!filed;i++){const k=key-32*i;filed=k>=box[4*f+2]&&k<=box[4*f+3];}
+        if(filed)top=Math.max(top,F[o+2]+s*F[o+5]+t*F[o+8]-F[o+10]);
       }
       return top;
     };
