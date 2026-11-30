@@ -349,11 +349,13 @@ export class HandView {
     const cameraDir=vec().subVectors(this.camera?.position??this.center,this.center).normalize();
     // Choose a roll once. The unused digits and the wrist must clear the local
     // chest contour as well as leave the working pads visible from the camera.
+    // Near the cleavage that contour includes the other breast: a hand posed
+    // into it would shove that breast aside when contact is resolved.
     const rig=this.rig, samples=[];
     const count=rig.mesh.geometry.attributes.position.count;
     for(let i=0;i<count;i+=13)samples.push([rig.skinPoint(i,vec()),.0015]);
     const cell=.009, heights=new Map(), local=vec();
-    if(tissue) for(const i of tissue.lists[squeeze.side]) {
+    if(tissue) for(const side of [1,-1]) for(const i of tissue.lists[side]) {
       local.fromArray(tissue.pos,3*i).sub(this.center);
       const ix=Math.floor(local.dot(this.x)/cell), iy=Math.floor(local.dot(this.y)/cell), k=ix+256*iy;
       heights.set(k,Math.max(heights.get(k)??-Infinity,local.dot(this.z)));

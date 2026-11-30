@@ -204,13 +204,22 @@ function fixedPattern(H,G,size) {
 // Compare the lower edge of the real panel to the downward-facing mobile
 // skin at the same lateral stations. The horizontal band tape crosses the
 // ribs and cannot locate a breast's curved inframammary fold.
+// Faces with any vertex mobile enough to be a fold; the rest never qualify.
+const foldFaces=new WeakMap();
+function mobileFaces(faces,mob) {
+  let cached=foldFaces.get(faces);
+  if(!cached || cached.mob!==mob)foldFaces.set(faces,cached={mob,faces:faces.filter(f=>f.some(i=>mob[i]>=.22))});
+  return cached.faces;
+}
 function foldClearance(bra,shape,cloth) {
   const {H,sizingSim:sim}=bra,P=shape.p1,folds=[],hems=[],stations=[];
   for(const sd of [1,-1]){
     const cx=P[3*H.tip[sd]];
     for(let i=0;i<7;i++){stations.push(cx*(.54+i*.11));folds.push(Infinity);hems.push(Infinity);}
   }
-  const {mob,base}=sim, settled=i=>Math.hypot(P[3*i]-base[3*i],P[3*i+1]-base[3*i+1],P[3*i+2]-base[3*i+2])<.012;
+  // Only skin that stands out from the chest wall belongs to the breast. Tissue
+  // the shape targets merely slide along the wall, below the mound, is no fold.
+  const {mob,base,baseN}=sim, settled=i=>(P[3*i]-base[3*i])*baseN[3*i]+(P[3*i+1]-base[3*i+1])*baseN[3*i+1]+(P[3*i+2]-base[3*i+2])*baseN[3*i+2]<.012;
   const trace=(z,faces,body)=>{
     const low=body?folds:hems;
     for(const f of faces)for(let j=1;j+1<f.length;j++){
@@ -233,7 +242,7 @@ function foldClearance(bra,shape,cloth) {
       }
     }
   };
-  trace(P,H.faces1,true);trace(cloth,bra.G.faces,false);
+  trace(P,mobileFaces(H.faces1,mob),true);trace(cloth,bra.G.faces,false);
   const misses=folds.map((f,i)=>hems[i]-f).filter(x=>Number.isFinite(x)).sort((a,b)=>a-b);
   return misses[Math.floor(.9*misses.length)]??0;
 }

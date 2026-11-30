@@ -88,8 +88,8 @@ h3 { margin:0 0 12px; font-size:12px; font-weight:600; letter-spacing:.08em; col
 .chip[aria-pressed=true] { background:var(--teal); border-color:var(--teal); color:#fff }
 .thirds { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) }
 .halves { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
-.sizes { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:4px }
-.sizes .chip { padding:0; font-variant-numeric:tabular-nums }
+.sizes,.fifths { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:4px }
+.sizes .chip,.fifths .chip { padding:0; font-variant-numeric:tabular-nums }
 
 input[type=range] { --fill:50%; appearance:none; -webkit-appearance:none; display:block; width:100%; height:var(--hit); margin:0; background:transparent; cursor:pointer; accent-color:var(--teal) }
 input[type=range]::-webkit-slider-runnable-track { height:3px; border-radius:4px; background:linear-gradient(to right,#76988e var(--fill),#cbd5cd var(--fill)) }

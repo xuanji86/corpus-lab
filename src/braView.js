@@ -348,7 +348,7 @@ export class BraView {
     this.shell.updateStrain(this.strainMid);
     attr.needsUpdate = true;
   }
-  fitToSkin(fingers, bodyMatrix, skin, normals) {
+  fitToSkin(fingers, bodyMatrix, skin, normals, contact = null) {
     const { bra, A, mid, skinVertex, clothPoint } = this, { faces3, vf3 } = bra.H;
     const box = this.contactBounds;
     if (bra.state === 'off') { box.makeEmpty(); return; }
@@ -357,6 +357,9 @@ export class BraView {
       box.makeEmpty();
       for (const pad of fingers) box.expandByPoint(clothPoint.copy(pad).applyMatrix4(inverse));
       box.expandByScalar(.065); // upper cup and strap near the gathering hand
+      // The glove's tissue ceiling reshapes skin wherever it presses, which can
+      // reach past that margin. The fabric there must be refitted to it too.
+      contact?.pressedBounds(box, inverse);
     }
     let penetrating = false;
     const firstFit = !this.fitted, slack = bra.bandFit==='loose' || bra.bandFit==='open';
@@ -603,7 +606,7 @@ export class BraView {
       const o=3*v,t=.5*this.shell.thickness[v];
       mid[o]+=t*fn[o];mid[o+1]+=t*fn[o+1];mid[o+2]+=t*fn[o+2];
     }
-    if (bodyMatrix && bra.state !== 'off') this.fitToSkin(fingers, bodyMatrix, skin, normals);
+    if (bodyMatrix && bra.state !== 'off') this.fitToSkin(fingers, bodyMatrix, skin, normals, grip?.surfaceContact);
     if (bodyMatrix && bra.state === 'on' && !fingers) this.fitCupFront(bodyMatrix, skin);
     if (fingers) projectFingerPads(mid, fingers);
     if (grip?.surfaceContact) {
