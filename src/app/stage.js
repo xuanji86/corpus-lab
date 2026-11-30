@@ -1,0 +1,123 @@
+// Renderer, scene graph, camera, lights, floor, environment and post-processing.
+// Also the redraw flag (invalidate) and the one change-notification list the other app modules share.
+import * as THREE from 'three';
+import { RoomEnvironment, EffectComposer, RenderPass, GTAOPass, OutputPass, RGBELoader } from '../../public/vendor/three-r170/addons.js';
+import { PLINTH_PROFILE } from '../bra.js';
+import { HandView } from '../hand-view.js';
+import { softboxShadow } from '../studio-shadow.js';
+
+// ---- change notification ----------------------------------------------------
+// Listeners run synchronously, in registration order (module evaluation order: view, input, ui).
+// Reasons:
+//   figure: 'rebuild' (the simulated body is about to be replaced), 'release' (drop whatever the hand holds),
+//           'redress' (a garment is about to be put on), 'dressed', 'sizing', 'lower' (lower-wear choice changed)
+//   view:   'framing' (body framing reset), 'cloth-view' (camera started following the removed garment)
+//   loop:   'cloth' (the upper garment moved; its state may have changed), 'rendered'
+const listeners = [];
+export function onChange(fn) { listeners.push(fn); }
+export function notify(what) { for (const fn of listeners) fn(what); }
+
+// ---- renderer / scene ----------------------------------------------------
+export const canvas = document.getElementById('scene');
+export const stageEl = document.getElementById('stage');
+export const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = .97;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.BasicShadowMap;
+renderer.shadowMap.autoUpdate = false;
+let dirty = true;
+export const invalidate = () => { dirty = true; };
+export const isDirty = () => dirty;
+THREE.DefaultLoadingManager.onLoad = invalidate;
+export const scene = new THREE.Scene();
+// Only physical surfaces contribute normals and depth to ambient occlusion.
+// Three r170 also draws the photographic backdrop as a quad during a material override.
+export const surfaces = new THREE.Scene();
+scene.add(surfaces);
+const sweep = document.createElement('canvas');
+sweep.width = 1024; sweep.height = 768;
+const ctx = sweep.getContext('2d');
+const wash = ctx.createRadialGradient(403, 326, 12, 470, 348, 690);
+wash.addColorStop(0, '#849a98'); wash.addColorStop(.44, '#607e80'); wash.addColorStop(.82, '#3b565d'); wash.addColorStop(1, '#293e47');
+ctx.fillStyle = wash; ctx.fillRect(0, 0, sweep.width, sweep.height);
+scene.background = new THREE.CanvasTexture(sweep); scene.background.colorSpace = THREE.SRGBColorSpace;
+const pmrem = new THREE.PMREMGenerator(renderer), room = new RoomEnvironment();
+const fallback = pmrem.fromScene(room, .04);
+room.dispose();
+scene.environment = fallback.texture; scene.environmentIntensity = .38;
+new RGBELoader().load('./public/env/studio_small_09_1k.hdr', hdr => {
+  hdr.mapping = THREE.EquirectangularReflectionMapping;
+  scene.environment = pmrem.fromEquirectangular(hdr).texture;
+  scene.environmentRotation.y = 2.4;
+  hdr.dispose(); fallback.dispose(); pmrem.dispose(); invalidate();
+}, undefined, () => pmrem.dispose());
+
+export const camera = new THREE.PerspectiveCamera(29, 1, .05, 15);
+scene.add(camera);
+scene.add(new THREE.HemisphereLight('#e9f3ef', '#586566', .34));
+export const key = new THREE.DirectionalLight('#ffefd9', 2.05);
+key.position.set(-.85, 1.25, .95); key.target.position.set(0, .18, 0); key.castShadow = true;
+key.shadow.mapSize.set(1024, 1024);
+Object.assign(key.shadow.camera, { left: -.58, right: .58, top: .58, bottom: -.58, near: .25, far: 3.4 });
+key.shadow.bias = -.00024; key.shadow.normalBias = .0012;
+scene.add(key, key.target);
+const rim = new THREE.DirectionalLight('#daecff', 1.35); rim.position.set(.72, .86, -.95); scene.add(rim);
+const fill = new THREE.DirectionalLight('#e7ece8', .65); fill.position.set(.85, .34, .85); scene.add(fill);
+
+// The legged mesh stands directly on the shadow-catching floor.
+export const floor = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.ShadowMaterial({ opacity:.18 }));
+softboxShadow(key, floor.material);
+export const shadowCatcher = floor.material;
+export const inspectionFloor = new THREE.MeshStandardMaterial({ color:'#536766', roughness:.91, envMapIntensity:.22 });
+softboxShadow(key, inspectionFloor);
+floor.rotation.x = -Math.PI / 2; floor.position.y = -.501; floor.receiveShadow = true; scene.add(floor);
+
+// The figure's own transform (moved by figure.js) and the glove (posed by input.js).
+// Created here, in this order, so object and material ids keep their original sort order.
+export const body = new THREE.Group(); surfaces.add(body);
+export const handView = new HandView(camera);
+surfaces.add(handView.group);
+
+const gl = renderer.getContext();
+const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES);
+export const renderTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: Array.from(samples).find(n => n <= 4) ?? 0 });
+export const composer = new EffectComposer(renderer, renderTarget);
+composer.addPass(new RenderPass(scene, camera));
+export const gtao = new GTAOPass(surfaces, camera, innerWidth, innerHeight);
+gtao.updateGtaoMaterial({ radius: .026, distanceExponent: 2, thickness: .008, scale: .9, samples: 12 });
+gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 5, rings: 2, samples: 12 });
+gtao.blendIntensity = .52;
+composer.addPass(gtao);
+composer.addPass(new OutputPass());
+
+export function render() { composer.render(); dirty = false; }
+
+// Floor height and key light for the loaded body: a full figure stands on the floor, a torso on a plinth.
+export function fitStageTo(H) {
+  floor.position.y=H.floorY-.0005;
+  if (H.fullBody) {
+    const lightCenter=(H.bounds.max[1]+H.floorY)*.5;
+    key.position.y+=lightCenter-key.target.position.y;key.target.position.y=lightCenter;
+    key.shadow.mapSize.set(1024,1536);
+    Object.assign(key.shadow.camera,{left:-.70,right:.70,top:.91,bottom:-.91,near:.16,far:3.96});
+    key.shadow.camera.updateProjectionMatrix();
+  } else {
+    const pedestal = new THREE.Mesh(new THREE.LatheGeometry(PLINTH_PROFILE.map(([r,y]) => new THREE.Vector2(r,y)),96),new THREE.MeshStandardMaterial({color:'#465d60',roughness:.42,metalness:.45}));
+    softboxShadow(key,pedestal.material); pedestal.castShadow=pedestal.receiveShadow=true; surfaces.add(pedestal);
+  }
+}
+
+export function setSideLight(side) {
+  key.position.set(side ? -1.42 : -.85, key.target.position.y+(side ? .37 : 1.07), side ? .20 : .95);
+  fill.intensity = side ? .34 : .65; rim.intensity = side ? 1.65 : 1.35; renderer.shadowMap.needsUpdate = true; invalidate();
+}
+
+export function setStageSize(w, h) {
+  renderer.setSize(w,h,false); composer.setSize(w,h);
+  // Occlusion is a low-frequency contact cue. Keep material and silhouette samples at full resolution.
+  const aoRatio = renderer.getPixelRatio() * .65;
+  gtao.setSize(Math.max(1,Math.round(w*aoRatio)), Math.max(1,Math.round(h*aoRatio)));
+  camera.aspect = w/h; camera.updateProjectionMatrix();
+}
