@@ -4,7 +4,7 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, buildBody, accumulateNormals, SHAPES, CUPS, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, buildBody, accumulateNormals, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Legwear } from '../legwear.js';
 import { fitCupPressure } from '../cup-pressure.js';
 import { applyRows } from '../subdiv.js';
@@ -15,6 +15,7 @@ import { makeSkinMaterial, setSkinTone } from '../skin.js';
 import { BraView } from '../braView.js';
 import { measureStrain } from '../strain.js';
 import { softboxShadow } from '../studio-shadow.js';
+import { Reflex } from './reflex.js';
 import { renderer, scene, surfaces, key, body, renderTarget, invalidate, notify, fitStageTo } from './stage.js';
 
 export const params = { ...SHAPES.teardrop, size: CUPS.D, band:36, soft: .55, nipple: 'protrude', areola: .45, nippleSize: .5, areolaColor: '#c07c74', skin: '#e0b293', bra: '#23494d', shape: 'teardrop' };
@@ -324,17 +325,83 @@ function updateFlush(dt) {
 }
 
 // ---- body motion (drives inertia) ----------------------------------------
+// motion: the turn, bounce and sideways jolt. reflex: the lean of a standing body pulled by the hand
+// (fed from `held` below; reflex.enabled = false holds the body still under a pull).
 export const motion = { yaw: 0, yawV: 0, yawT: 0, y: 0, yV: 0, x: 0, xV: 0 };
+export const reflex = new Reflex();
+const leanPivot = new THREE.Vector3();
 function updateBody(dt) {
   const k = 70, c = 2 * Math.sqrt(k) * .62;
   motion.yawV += ((motion.yawT - motion.yaw) * k - motion.yawV * c) * dt; motion.yaw += motion.yawV * dt;
   motion.yV += (-motion.y * 160 - motion.yV * 9) * dt; motion.y += motion.yV * dt;
   if (H.fullBody && motion.y < 0) { motion.y = 0; motion.yV = 0; }
   motion.xV += (-motion.x * 120 - motion.xV * 10) * dt; motion.x += motion.xV * dt;
-  body.rotation.y = motion.yaw; body.position.set(motion.x, motion.y, 0);
+  if (held?.tension > 0) reflex.pull(held.at, held.dir, held.tension);
+  reflex.step(dt);
+  // The sway (body-local, at hip height) leans the body about where it stands, so the feet stay put:
+  // roll and pitch about the floor (a torso: the plinth top), under the turn (Euler order YXZ).
+  const pivot = H.fullBody ? H.floorY : FLOOR_Y, lever = Math.max(.3, H.pelvisY - pivot);
+  body.rotation.set(reflex.sway.z.v / lever, motion.yaw + reflex.twist.v, -reflex.sway.x.v / lever, 'YXZ');
+  leanPivot.set(0, pivot, 0).applyEuler(body.rotation);
+  body.position.set(motion.x, motion.y + pivot - leanPivot.y, -leanPivot.z); body.position.x -= leanPivot.x;
   body.updateMatrixWorld();
   sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
-  return Math.abs(motion.yawV) + Math.abs(motion.yV) + Math.abs(motion.xV) > 1e-3;
+  return Math.abs(motion.yawV) + Math.abs(motion.yV) + Math.abs(motion.xV) > 1e-3 || reflex.moving;
+}
+
+// ---- what the hand pulls on ------------------------------------------------------
+// Measured after every fixed step from the held material (never written back): null, or
+//   { kind: 'legwear' | 'bra' | 'skin', material: 'nylon' | 'cotton' | 'lace' | 'skin', tension: 0..1, at, dir, hand }
+// in body-local coordinates: at, where the held material is led to; dir, the pull direction; hand, where the pointer
+// itself is (beyond at once the material stops following). Read by the reflex and by sound.
+//   legwear: the pinned patch's lag behind the hand (elastic load), or half its share of the stretch limit,
+//            whichever is larger; a detached garment carries no load.
+//   bra:     the grip's travel from where it took the cloth, while any of it is still on the body.
+//   skin:    how near the pinched skin is to taut (soft.draw).
+export let held = null;
+const heldState = { kind: '', material: '', tension: 0, at: new THREE.Vector3(), dir: new THREE.Vector3(), hand: new THREE.Vector3() };
+const toBody = new THREE.Matrix4(), gripFrom = new THREE.Vector3();
+function measureHeld() {
+  held = null;
+  toBody.copy(body.matrixWorld).invert();
+  const h = heldState, at = h.at, dir = h.dir;
+  for (const layer of legwear.values()) {
+    if (!layer.gripped || !layer.mesh.visible || layer.grabVertex < 0) continue;
+    const o = 3 * layer.grabVertex, free = layer.state === 'detached';
+    h.kind = 'legwear'; h.material = layer.hose ? 'nylon' : layer.lace ? 'lace' : 'cotton';
+    h.hand.fromArray(layer.grabStart, o).add(layer.rawDrag);
+    if (free) { at.fromArray(layer.pos, o); dir.set(0, 0, 0); h.tension = 0; }
+    else {
+      at.fromArray(layer.grabStart, o).add(layer.hand); dir.copy(layer.hand);
+      let lag = 0, weight = 0;
+      for (const i of layer.active) {
+        const f = layer.falloff[i]; if (f < .17) continue;
+        const k = 3 * i;
+        lag += f * Math.hypot(layer.grabStart[k] + layer.hand.x - layer.pos[k], layer.grabStart[k + 1] + layer.hand.y - layer.pos[k + 1], layer.grabStart[k + 2] + layer.hand.z - layer.pos[k + 2]);
+        weight += f;
+      }
+      h.tension = Math.min(1, Math.max(lag / (weight || 1) / .042, .5 * layer.hand.length() / (layer.hose ? .095 : .125)));
+    }
+    at.applyMatrix4(layer.mesh.matrixWorld).applyMatrix4(toBody); h.hand.applyMatrix4(layer.mesh.matrixWorld).applyMatrix4(toBody);
+    dir.transformDirection(layer.mesh.matrixWorld).transformDirection(toBody);
+    held = h; return;
+  }
+  const pins = bra.pins ?? (soft.pins && !soft.squeeze ? soft.pins : null);
+  if (!pins) return;
+  // where the firmly held pins are and where they were taken
+  let weight = 0; at.set(0, 0, 0); gripFrom.set(0, 0, 0);
+  for (const p of pins) {
+    const f = pins === bra.pins ? (p.f > .5 ? p.f : 0) : p.f;
+    at.x += f * p.x; at.y += f * p.y; at.z += f * p.z; gripFrom.x += f * p.x0; gripFrom.y += f * p.y0; gripFrom.z += f * p.z0; weight += f;
+  }
+  if (!weight) return;
+  at.multiplyScalar(1 / weight); gripFrom.multiplyScalar(1 / weight);
+  dir.subVectors(at, gripFrom); const travel = dir.length();
+  if (pins === bra.pins) { h.kind = 'bra'; h.material = bra.G.alphaMode === 'lace' ? 'lace' : 'cotton'; h.tension = bra.state === 'off' ? 0 : Math.min(1, travel / .06); }
+  else { h.kind = 'skin'; h.material = 'skin'; h.tension = soft.hand?.taut ?? 0; }
+  at.applyMatrix4(toBody); h.hand.copy(at); dir.transformDirection(toBody);
+  if (!travel) dir.set(0, 0, 0);
+  held = h;
 }
 // Dragging empty space turns the body toward an absolute yaw; the jolt sways it sideways.
 export function turnBodyTo(yaw) {
@@ -378,6 +445,7 @@ export function stepCloth(STEP, moving, onLayerState) {
     if (bra.state !== 'on' && !mapReady) { rmap.build(soft.local, H.n1); mapReady = true; }
     bra.step(STEP, body.matrixWorld, soft, rmap); changes.cloth = true;
   }
+  measureHeld();
 }
 // Write what the steps changed into the drawn buffers. Returns whether the flush was fading this frame.
 export function finishFrame(elapsed) {

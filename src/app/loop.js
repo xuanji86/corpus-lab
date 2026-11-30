@@ -3,6 +3,7 @@ import { renderer, isDirty, render, notify } from './stage.js';
 import * as figure from './figure.js';
 import * as view from './view.js';
 import * as input from './input.js';
+import { soundFrame } from './sound.js';
 
 export const perf = { sim: 0, fine: 0 };
 const STEP = 1 / 120;
@@ -34,6 +35,7 @@ export function update(dt) {
   }
   const tB = performance.now();
   const wasFlushing = figure.finishFrame(elapsed);
+  soundFrame(elapsed);
   if (changes.cloth) { notify('cloth'); view.trackCloth(); }
   view.autoFrame(elapsed);
   perf.sim = perf.sim * .9 + (tB-tA) * .1; perf.fine = perf.fine * .9 + (performance.now()-tB) * .1;

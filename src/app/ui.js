@@ -6,6 +6,7 @@ import { setSideLight, onChange } from './stage.js';
 import * as figure from './figure.js';
 import * as view from './view.js';
 import * as input from './input.js';
+import { setSound, isOn } from './sound.js';
 
 const { params, lowerSelection, lowerDyes } = figure;
 const $ = id => document.getElementById(id);
@@ -223,6 +224,8 @@ sideLight.onclick = () => {
   const side = sideLight.getAttribute('aria-pressed') === 'false'; sideLight.setAttribute('aria-pressed', side);
   setSideLight(side);
 };
+const soundButton = $('sound');
+soundButton.onclick = () => soundButton.setAttribute('aria-pressed', setSound(!isOn()));
 for (const id of ['surfaceMode','strainMode']) $(id).onclick = () => {
   const on = id === 'strainMode';
   $('surfaceMode').setAttribute('aria-pressed', !on);

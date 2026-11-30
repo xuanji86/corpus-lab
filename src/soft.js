@@ -91,7 +91,7 @@ export class Soft {
     // No point goes further than the skin between it and the chest can stretch (STRETCH of its span).
     const sf = far + (.9 * Lc) ** 2, sw = (.022 * q) ** 2 + (.45 * Lc) ** 2, cap = STRETCH / Math.max(1e-6, Lc), span = this.span;
     for (const p of pins) { const f = Math.min(p.out * Math.exp(-p.d2 / sf), cap * span[p.i]); p.w = .5 * Math.exp(-p.d2 / sw) + .1 * f; p.x = p.x0 + dx * s * f; p.y = p.y0 + dy * s * f; p.z = p.z0 + dz * s * f; }
-    return Math.min(1, L / (.6 * lim));
+    return this.hand.taut = Math.min(1, L / (.6 * lim)); // also kept for readers (body reflex, sound)
   }
   // Find the hand contacts on the live, same-side surface in world coordinates.
   beginSqueeze(point, normal, tangent, at, wholeHand = false, tipRadius = 0) {

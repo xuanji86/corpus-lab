@@ -162,3 +162,8 @@ input[type=range]::-moz-range-thumb { width:var(--thumb); height:var(--thumb); b
   .keys { display:none !important }
   #legend { bottom:116px }
 }
+/* ---- narrowest stage: the brand stacks so the two capsules on its right keep their row ---- */
+@container (max-width:400px) {
+  .brand { flex-direction:column; align-items:flex-start; gap:3px }
+  .brand span { border-left:0; padding-left:2px }
+}
