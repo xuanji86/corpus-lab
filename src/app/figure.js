@@ -4,8 +4,9 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, buildBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, withLegs, LEG_KEYS, buildBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Legwear } from '../legwear.js';
+import { legOpenings } from '../hosiery-pressure.js';
 import { fitCupPressure } from '../cup-pressure.js';
 import { applyRows } from '../subdiv.js';
 import { nippleParams, nippleHeight, rng } from '../paint.js';
@@ -30,6 +31,7 @@ params.bodyStyle = H.styleId;
 params.braCup = 'D';
 params.braBand=36;
 params.autoBraSize=true;
+params.legs = Object.fromEntries(LEG_KEYS.map(k => [k, 0])); // lower-body sliders, -1..1 (human.js: withLegs)
 export const legwear = new Map();
 export const lowerSelection = { briefs:'sport-briefs', hosiery:'sheer-stockings', belt:null };
 export const lowerDyes = new Map([['sport-briefs','#23494d'],['sheer-stockings','#22252a']]);
@@ -81,7 +83,7 @@ function facesOf(verts) {
   return Uint32Array.from(l);
 }
 
-export function regenerate(newBody = false, preserveLower=false) {
+export function regenerate(newBody = false, preserveLower=false, sameUpper=false) {
   const first = newBody || !human;
   notify('rebuild');
   invalidate();
@@ -128,7 +130,8 @@ export function regenerate(newBody = false, preserveLower=false) {
   live = { verts: Uint32Array.from(lv) }; live.faces = facesOf(live.verts);
   d3.fill(0);
   const matched=matchBraToBody();
-  if(!bra || first && !(preserveLower && bra.state==='off') || matched && bra.state!=='off') dressBra();
+  if(sameUpper) bra?.useBody(H); // only the legs changed: the garment stays as it is
+  if(!bra || first && !sameUpper && !(preserveLower && bra.state==='off') || matched && bra.state!=='off') dressBra();
   else if(bra.state==='off') {
     supDisplay.fill(0);soft.setSupport(0,0,true);soft.place(body.matrixWorld);
   } else {
@@ -145,6 +148,7 @@ export function regenerate(newBody = false, preserveLower=false) {
     for(const layer of legwear.values()) {
       layer.H=H;
       if(layer.hose) {layer.cuffRevision=(layer.cuffRevision??0)+1;syncHosePressure(layer);layer.update();}
+      else if(layer.briefs) {syncHosePressure(layer);layer.update();}
     }
   } else if (first) {
     for (const layer of legwear.values()) { layer.mesh.removeFromParent(); layer.dispose(); }
@@ -154,8 +158,11 @@ export function regenerate(newBody = false, preserveLower=false) {
 }
 
 // Parameter changes are collected and rebuilt once, at the start of the next frame.
-let rebuildQueued = false;
-export function rebuildIfQueued() { if (rebuildQueued) { rebuildQueued = false; regenerate(); } }
+let rebuildQueued = false, legsQueued = false;
+export function rebuildIfQueued() {
+  if (legsQueued) { legsQueued = rebuildQueued = false; fitLegs(); }
+  else if (rebuildQueued) { rebuildQueued = false; regenerate(); }
+}
 
 function fitLower(id) {
   const asset = H.lowerGarments[id];
@@ -169,7 +176,7 @@ function fitLower(id) {
   layer.setColor(lowerDyes.get(id) ?? 'print'); layer.setStrainVisible(showStrain);
   if (layer.hose) layer.setOpacity(hoseDensity);
   layer.setVisible(true);
-  if(layer.hose){syncHosePressure(layer);layer.update();}
+  if(layer.hose || layer.briefs){syncHosePressure(layer);layer.update();}
 }
 
 // Three clears these ranges after the GPU upload. Multiple physics updates can
@@ -182,9 +189,9 @@ function markSkinRange(attribute,start,count) {
 }
 // After a render has uploaded the skin buffers, later writes upload only their own ranges again.
 export function markUploaded() { fullUpload = false; }
-// The calf/thigh is normally static. Only upload the bit of skin whose sock cuff moved.
+// The calf/thigh is normally static. Only upload the bit of skin whose sock cuff or brief leg opening moved.
 function syncHosePressure(layer) {
-  if(!layer?.hose)return;
+  if(!layer?.hose && !layer?.briefs)return;
   const verts=layer.applyCuffPressure(P3,human.nat.p3);
   if(!verts?.length)return;
   const normalVerts=new Set();
@@ -220,9 +227,16 @@ function applyGarmentSupport() {
 
 // Rebuild the upper body after its rib cage (band) or style changed. The caller reframes the camera.
 function fitUpperBody(keepLower) {
-  notify('release');H=withBand(rawBody,params.band); params.bodyStyle=rawBody.styleId;
+  notify('release');H=withLegs(withBand(rawBody,params.band),params.legs); params.bodyStyle=rawBody.styleId;
   flush1.fill(0); skinGeo.attributes.aFlush.array.fill(0); skinGeo.attributes.aFlush.needsUpdate=true; flushing=0;
   regenerate(true,keepLower);
+}
+// The lower body changed shape: the skin, its pull reaction and the lower wear are rebuilt on it. The
+// upper body is the same (or lifted with longer legs): the upper garment refits as for a breast slider.
+// The view hears 'reshaped' once the new body is drawn.
+function fitLegs() {
+  notify('release');H=withLegs(withBand(rawBody,params.band),params.legs);
+  regenerate(true,false,true);notify('reshaped');
 }
 
 function dressBra() {
@@ -691,6 +705,8 @@ export function setParam(k, value) {
 export function setShape(name) { Object.assign(params, SHAPES[name]); params.shape = name; rebuildQueued = true; }
 // Body band (rib cage) and body style rebuild the upper body at once.
 export function setBand(band) { params.band = band; fitUpperBody(true); }
+// Lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1): rebuilt at the next frame.
+export function setLegs(values) { Object.assign(params.legs, values); legsQueued = true; }
 export const loadStyle = id => loadBodyStyle(rawBody, id);
 export function useStyle(next) { rawBody = next; fitUpperBody(false); }
 
@@ -729,6 +745,12 @@ export function chooseLower(kind, id) {
   lowerSelection[kind]=id==='none' ? null : id;
   if (lowerSelection[kind]) fitLower(id);
   notify('lower'); invalidate();
+}
+// The groove under brief leg openings on (default) or off, for before/after views (debug.js).
+export function setLegOpeningMarks(on) {
+  legOpenings.press=on;
+  for(const layer of legwear.values())if(layer.briefs){syncHosePressure(layer);layer.update();}
+  invalidate();
 }
 export function setHoseDensity(value) {
   hoseDensity=value;

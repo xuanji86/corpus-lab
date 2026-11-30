@@ -26,7 +26,8 @@ const note = (name, d, bad = '') => {
   const r = report.get(name) ?? { max: 0, count: 0, bad: '' }; report.set(name, r);
   r.count++; if (d > r.max || Number.isNaN(d)) r.max = Number.isNaN(d) ? Infinity : d; if (bad && !r.bad) r.bad = bad;
 };
-const SKIP = new Set(['H', 'G', 'standard', 'bandSource', 'styleCache', 'sizingSim', 'legs', 'assetRoot', 'adj']);
+// legAsset: the lower-body slider ends (src/human.js: withLegs), absent from references older than them.
+const SKIP = new Set(['H', 'G', 'standard', 'bandSource', 'styleCache', 'sizingSim', 'legs', 'assetRoot', 'adj', 'legAsset']);
 function diff(name, a, b, at = '', seen = new Set(), depth = 0) {
   if (typeof a === 'function' || typeof b === 'function') return;
   if (typeof a === 'number' && typeof b === 'number') {

@@ -267,8 +267,9 @@ function setupDamageProbe(){
       return {holePixels};
     },
     read(id){
-      const g=layer(id),savedP=saved[id]?.base??g.worn;let peak=0,residual=0,lowY=Infinity;
-      for(let i=0;i<g.pos.length;i+=3){peak=Math.max(peak,Math.hypot(g.pos[i]-savedP[i],g.pos[i+1]-savedP[i+1],g.pos[i+2]-savedP[i+2]));residual=Math.max(residual,Math.hypot(g.pos[i]-g.worn[i],g.pos[i+1]-g.worn[i+1],g.pos[i+2]-g.worn[i+2]));lowY=Math.min(lowY,g.pos[i+1]);}
+      // the cloth's rest: its fit, pressed into the skin by its own cuff or leg-opening elastic (hosiery-pressure.js)
+      const g=layer(id),savedP=saved[id]?.base??g.worn,rest=g.cuffPressure?.applied?g.cuffPressure.coarseRest:g.worn;let peak=0,residual=0,lowY=Infinity;
+      for(let i=0;i<g.pos.length;i+=3){peak=Math.max(peak,Math.hypot(g.pos[i]-savedP[i],g.pos[i+1]-savedP[i+1],g.pos[i+2]-savedP[i+2]));residual=Math.max(residual,Math.hypot(g.pos[i]-rest[i],g.pos[i+1]-rest[i+1],g.pos[i+2]-rest[i+2]));lowY=Math.min(lowY,g.pos[i+1]);}
       let remoteTrianglesMissing=0;
       for(const f of g.damageFaces??[])if(g.asset.faces[f].every(i=>Math.sign(g.worn[3*i])!==saved[id]?.side))remoteTrianglesMissing++;
       const pos=g.mesh.geometry.attributes.position, sample=new Map();g.src.forEach((v,r)=>sample.set(v,r));

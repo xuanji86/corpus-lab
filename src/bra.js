@@ -373,6 +373,8 @@ export class Bra {
     });
     this.fitToBody(body);
   }
+  // The same upper body standing on reshaped legs (figure.js: fitLegs): fall onto those.
+  useBody(H) { this.H=H; this.legs=null; }
   fitToBody(body) {
     this.sizingSim=body.sim;
     const current=cupSurfaceAreas(body.sim);

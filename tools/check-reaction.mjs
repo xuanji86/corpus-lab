@@ -12,6 +12,7 @@
 //     and the body transform bit-identical to rest;
 //   - a pull on the right cuff moves the right side; a pull on the bra leans the trunk, bends no knee
 //     and keeps both feet planted.
+// --legs: only the left thigh pull, on every body style at corners of the lower-body sliders (human.js: withLegs).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -22,6 +23,8 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { setupLegwearProbe } from './legwear-check.mjs';
 
 const url = process.argv.slice(2).find(a => !a.startsWith('--')) ?? 'http://localhost:5178/';
+const legsMode = process.argv.includes('--legs');
+const LEG_CORNERS = [{ hips: 1, buttocks: 1, thigh: 1, calf: 1, length: 1 }, { hips: -1, buttocks: -1, thigh: -1, calf: -1, length: -1 }, { hips: 1, buttocks: -1, thigh: 1, calf: -1, length: -1 }];
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-reaction-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
@@ -87,9 +90,9 @@ try {
   const thigh = [.12, .015, .05];
 
   // ---- off: nothing moves -------------------------------------------------------------------------
-  await dress('standard');
-  await evaluate('__lab.reflex.enabled = false; 0');
   let offGrip = 0;
+  await dress('standard', legsMode ? `__lab.setLegs(${JSON.stringify(LEG_CORNERS[0])})` : '');
+  await evaluate('__lab.reflex.enabled = false; 0');
   const offDrag = await pull('sheer-stockings', .13, 1, thigh, async i => {
     if (i % 6) return;
     const s = await evaluate('rp.still()');
@@ -103,8 +106,9 @@ try {
   console.log('reflex off: drawn legs and body transform bit-identical through a full stocking pull; grip error', (offGrip * 1000).toFixed(1), 'mm');
 
   // ---- left thigh pull on every body style ------------------------------------------------------------
-  for (const style of ['standard', 'full', 'mature']) {
-    await dress(style);
+  for (const style of ['standard', 'full', 'mature']) for (const legs of legsMode ? LEG_CORNERS : [null]) {
+    await dress(style, legs ? `__lab.setLegs(${JSON.stringify(legs)})` : '');
+    const tag = legs ? style + ' ' + JSON.stringify(legs) : style;
     const worst = { stance: 0, slide: 0, lowest: 0, thigh: 0, hand: Infinity, under: 0, peak: 0 };
     const sample = async () => {
       const m = await evaluate('rp.measure(-1)');
@@ -114,40 +118,40 @@ try {
     };
     const { end } = await pull('sheer-stockings', .13, 1, thigh, async i => { if (i % 4 === 0) await sample(); });
     await tick(60); const checked = (await sample()).checked;
-    assert.ok(checked > 20000, style + ': too few fabric vertices on the moving skin were checked (' + checked + ')');
+    assert.ok(checked > 20000, tag + ': too few fabric vertices on the moving skin were checked (' + checked + ')');
     // hold still: the reflex and the tension it changes must settle, not ring
     const held = [];
     for (let k = 0; k < 60; k++) { await tick(2); if (k >= 30) held.push(await evaluate('__lab.reflex.posture.left')); }
     const ring = Math.max(...held) - Math.min(...held);
     const grip = await evaluate(`rp.grip(${JSON.stringify(end)})`), m = await sample(), knee = await evaluate('rp.pickKnee()');
-    assert.ok(knee.layer === 'sheer-stockings' && knee.error < .006 && knee.moved > .003, style + ': the moved stocking must be picked where it is drawn. ' + JSON.stringify(knee));
+    assert.ok(knee.layer === 'sheer-stockings' && knee.error < .006 && knee.moved > .003, tag + ': the moved stocking must be picked where it is drawn. ' + JSON.stringify(knee));
     const cover = [];
     for (const [part, az] of [['knee', 0], ['knee', Math.PI], ['foot', .7], ['foot', Math.PI]]) cover.push(await evaluate(`wearProbe.mask('hosiery', ${JSON.stringify(part)}, ${az})`));
-    assert.ok(worst.peak > .5 && m.left > .5 && m.right === 0, style + ': a strong left thigh pull must bend the left side only. ' + JSON.stringify(m));
-    assert.ok(worst.stance < .0005 && worst.slide < .001, style + ': the planted foot must keep its contact (gap / slide in mm) ' + [worst.stance, worst.slide].map(v => (v * 1000).toFixed(2)));
-    assert.ok(worst.lowest < .0003, style + ': the lowest sole left the floor level by ' + (worst.lowest * 1000).toFixed(2) + ' mm');
-    assert.ok(worst.thigh < .0001 && worst.hand > .0015, style + ': legs and hands must stay apart (thigh overlap ' + (worst.thigh * 1000).toFixed(2) + ' mm, closest hand ' + (worst.hand * 1000).toFixed(2) + ' mm)');
-    assert.ok(worst.under < .0003, style + ': worn fabric drawn ' + (worst.under * 1000).toFixed(2) + ' mm under its skin');
-    assert.ok(cover.every(c => c.total > 1000 && c.largest < 20 && c.count / c.total < .001), style + ': the reacting leg breaks through the stocking. ' + JSON.stringify(cover));
-    assert.ok(ring < .01, style + ': holding still must settle, the pull weight rings by ' + ring.toFixed(4));
-    assert.ok(grip.error < offGrip + .003, style + ': the held point drifts from the pointer (' + (grip.error * 1000).toFixed(1) + ' mm, reflex off ' + (offGrip * 1000).toFixed(1) + ' mm)');
+    assert.ok(worst.peak > .5 && m.left > .5 && m.right === 0, tag + ': a strong left thigh pull must bend the left side only. ' + JSON.stringify(m));
+    assert.ok(worst.stance < .0005 && worst.slide < .001, tag + ': the planted foot must keep its contact (gap / slide in mm) ' + [worst.stance, worst.slide].map(v => (v * 1000).toFixed(2)));
+    assert.ok(worst.lowest < .0003, tag + ': the lowest sole left the floor level by ' + (worst.lowest * 1000).toFixed(2) + ' mm');
+    assert.ok(worst.thigh < .0001 && worst.hand > .0015, tag + ': legs and hands must stay apart (thigh overlap ' + (worst.thigh * 1000).toFixed(2) + ' mm, closest hand ' + (worst.hand * 1000).toFixed(2) + ' mm)');
+    assert.ok(worst.under < .0003, tag + ': worn fabric drawn ' + (worst.under * 1000).toFixed(2) + ' mm under its skin');
+    assert.ok(cover.every(c => c.total > 1000 && c.largest < 20 && c.count / c.total < .001), tag + ': the reacting leg breaks through the stocking. ' + JSON.stringify(cover));
+    assert.ok(ring < .01, tag + ': holding still must settle, the pull weight rings by ' + ring.toFixed(4));
+    assert.ok(grip.error < offGrip + .003, tag + ': the held point drifts from the pointer (' + (grip.error * 1000).toFixed(1) + ' mm, reflex off ' + (offGrip * 1000).toFixed(1) + ' mm)');
     // let go: back past rest, then exactly at rest
     await mouse('up', end);
     let low = Infinity;
     for (let k = 0; k < 60; k++) { await tick(2); low = Math.min(low, await evaluate('__lab.reflex.posture.shift.x')); if (k % 6 === 0) await sample(); }
     await tick(480);
     const rest = await evaluate('rp.still()');
-    assert.ok(low < -.0003, style + ': letting go must spring the hips back past rest (' + (low * 1000).toFixed(2) + ' mm)');
-    assert.ok(worst.stance < .0005 && worst.slide < .001 && worst.lowest < .0003, style + ': the feet must stay planted through the rebound too. ' + JSON.stringify(worst));
-    assert.ok(rest.idle && !rest.drawn && rest.legs && rest.normals && rest.body && rest.fabric < .00035, style + ': after letting go everything must return to rest. ' + JSON.stringify(rest));
-    console.log(style, 'thigh pull: weight', worst.peak.toFixed(2), '· planted sole gap / slide', (worst.stance * 1000).toFixed(2), '/', (worst.slide * 1000).toFixed(2),
+    assert.ok(low < -.0003, tag + ': letting go must spring the hips back past rest (' + (low * 1000).toFixed(2) + ' mm)');
+    assert.ok(worst.stance < .0005 && worst.slide < .001 && worst.lowest < .0003, tag + ': the feet must stay planted through the rebound too. ' + JSON.stringify(worst));
+    assert.ok(rest.idle && !rest.drawn && rest.legs && rest.normals && rest.body && rest.fabric < .00035, tag + ': after letting go everything must return to rest. ' + JSON.stringify(rest));
+    console.log(tag, 'thigh pull: weight', worst.peak.toFixed(2), '· planted sole gap / slide', (worst.stance * 1000).toFixed(2), '/', (worst.slide * 1000).toFixed(2),
       'mm · lowest sole off the floor', (worst.lowest * 1000).toFixed(2), 'mm · thigh overlap', (worst.thigh * 1000).toFixed(2), 'mm · closest hand', (worst.hand * 1000).toFixed(1),
       'mm · fabric under skin', (worst.under * 1000).toFixed(2), 'mm · hold ring', ring.toFixed(4), '· grip', (grip.error * 1000).toFixed(1), 'mm (off', (offGrip * 1000).toFixed(1), 'mm) · hips spring back past rest by', (-low * 1000).toFixed(1), 'mm · back at rest');
   }
 
   // ---- the right cuff and the bra ---------------------------------------------------------------------
-  await dress('standard');
-  {
+  if (!legsMode) await dress('standard');
+  if (!legsMode) {
     let peak = { left: 0, right: 0 };
     const { end } = await pull('sheer-stockings', .015, -1, [-.07, -.10, .06], async i => {
       if (i % 4) return; const m = await evaluate('rp.measure(1)'); peak.left = Math.max(peak.left, m.left); peak.right = Math.max(peak.right, m.right);
@@ -160,7 +164,7 @@ try {
     assert.ok(after.idle && !after.drawn && after.body, 'The right cuff pull must return to rest. ' + JSON.stringify(after));
     console.log('right cuff pull: weights', JSON.stringify(peak));
   }
-  {
+  if (!legsMode) {
     let lean = 0, knees = 0;
     const { end } = await pull('bra', 0, 1, [.07, .02, .08], async i => {
       if (i % 4) return; const m = await evaluate('rp.measure(2)'); lean = Math.max(lean, Math.hypot(m.roll, m.pitch)); knees = Math.max(knees, Math.abs(m.left) + Math.abs(m.right));

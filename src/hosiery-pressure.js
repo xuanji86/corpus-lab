@@ -1,6 +1,6 @@
 import {Vector2} from '../public/vendor/three-r170/three.module.min.js';
 import {applyRows} from './subdiv.js';
-import {fitGarment} from './human.js';
+import {fitGarment,closestSkinVertex} from './human.js';
 
 const TAU=2*Math.PI;
 const smooth=t=>{t=Math.max(0,Math.min(1,t));return t*t*(3-2*t);};
@@ -84,17 +84,32 @@ function distanceFromRest(side,y,k,f) {
   if(t<-.90||t>1.90)return 0;
   const kDepth=side.depths.length-1,u=Math.max(0,Math.min(1,t))*kDepth,idx=Math.min(kDepth-1,Math.floor(u));
   const depth=side.depths[idx]+(side.depths[idx+1]-side.depths[idx])*smooth(u-idx);
+  return press(t,depth);
+}
+// Across an elastic band (t: 0 and 1 at its edges): pressed in under it, with the soft tissue rolled
+// up a little on either side (more on the t < 0 side). Outward offset along the skin normal.
+function press(t,depth) {
   const band=smooth((t+.06)/.33)*smooth((1.06-t)/.33);
   const rim=t<0 ? .30*Math.sin(Math.PI*smooth(-t/.90))**2 : t>1 ? .22*Math.sin(Math.PI*smooth((t-1)/.90))**2 : 0;
   return depth*(rim-band);
 }
 
+// Several garments can press the same skin (a stocking cuff beside a brief's leg opening): each keeps its
+// own offset along the skin normal (own[i]) and the skin takes their sum. releasePressure drops a disposed garment's share.
+const pressing=new WeakMap();
+function pressSkin(self,P,base,i,d) {
+  let list=pressing.get(P);if(!list)pressing.set(P,list=new Set());list.add(self);self.skin=P;
+  self.own[i]=d;const o=3*i;let x=base[o],y=base[o+1],z=base[o+2];
+  for(const p of list){const e=p.own[i],N=p.healthyNormals;if(e){x+=N[o]*e;y+=N[o+1]*e;z+=N[o+2]*e;}}
+  P[o]=x;P[o+1]=y;P[o+2]=z;
+}
+export function releasePressure(pressure) { if(pressure?.skin)pressing.get(pressure.skin)?.delete(pressure); }
 export class HosieryPressure {
   constructor(layer,base,charts) {
     this.layer=layer;this.base=base;this.healthyNormals=layer.skinNormals.slice();
     const donor=fitGarment(layer.asset,layer.H.standard.base0),sides=this.sides=cuffCourses(layer.asset,layer.worn,layer.pantyhose);
     this.coarseOffset=new Float32Array(layer.rest.length);this.coarseRest=layer.rest.slice();this.fineRest=layer.fineRest.slice();
-    this.sideSignature=[];this.affected=sides.map(()=>new Uint32Array(0));this.center=new Vector2();
+    this.own=new Float32Array(base.length/3);this.sideSignature=[];this.affected=sides.map(()=>new Uint32Array(0));this.center=new Vector2();
     const {legs,arms}=weights(layer.H),c=this.center;
     this.mask=layer.pantyhose?arms.map(w=>1-smooth(w/.16)):legs.map(w=>smooth((Math.abs(w)-.08)/.32));
     for(let part=0;part<sides.length;part++){
@@ -129,7 +144,7 @@ export class HosieryPressure {
       const signature=levels?levels.flatMap(a=>Array.from(a)):[];const old=this.sideSignature[part];
       if(!baseChanged&&old&&old.length===signature.length&&old.every((v,k)=>Math.abs(v-signature[k])<.000005))continue;
       this.sideSignature[part]=signature;
-      for(const i of this.affected[part]){const o=3*i;P[o]=base[o];P[o+1]=base[o+1];P[o+2]=base[o+2];changed.add(i);}
+      for(const i of this.affected[part]){pressSkin(this,P,base,i,0);changed.add(i);}
       const live=[];
       if(intact){
         side.top=levels[0];side.bottom=levels.at(-1);side.girth=levels.map(row=>legPerimeter(row,side.chart));
@@ -140,8 +155,7 @@ export class HosieryPressure {
         side.depths=side.girth.map((g,k)=>.0024*Math.tanh(.34*Math.max(0,g-side.relaxed[k])/(TAU*.0024)));
         for(const q of side.points){
           const d=distanceFromRest(side,q.y,q.k,q.f)*this.mask[q.i];if(Math.abs(d)<.000006)continue;
-          const o=3*q.i,N=this.healthyNormals;
-          P[o]=base[o]+N[o]*d;P[o+1]=base[o+1]+N[o+1]*d;P[o+2]=base[o+2]+N[o+2]*d;
+          pressSkin(this,P,base,q.i,d);
           changed.add(q.i);live.push(q.i);
         }
       }else{side.depths=side.rows.map(()=>0);}
@@ -176,3 +190,126 @@ export class HosieryPressure {
     }
   }
 }
+
+// The leg openings of briefs press a narrow groove into the buttocks and thighs under their elastic,
+// with the bare tissue rolled up a little below it (press, as at a stocking cuff; under the fabric the
+// tissue has no room to roll); the fabric sinks with the skin under it. The elastic is the free hem
+// (not a torn-open side seam) running on one side over leg tissue, the longest such run per side; a
+// thong's openings meet the string at the back and stay unpressed. Its depth follows how far the worn
+// hem is stretched beyond the same hem on the standard body, cut ELASTIC shorter: fuller hips,
+// buttocks and thighs press deeper. Same interface as HosieryPressure for Legwear.
+const ELASTIC=.06, HEM=.009, GROOVE=.0026, CLEAR=.0021; // CLEAR: as Legwear.correctSkin for briefs
+export const legOpenings={press:true}; // false: no groove (for before/after views)
+export class BriefPressure {
+  constructor(layer,base) {
+    this.layer=layer;this.base=base;this.healthyNormals=layer.skinNormals.slice();
+    this.coarseOffset=new Float32Array(layer.rest.length);this.coarseRest=layer.rest.slice();this.fineRest=layer.fineRest.slice();
+    const G=layer.asset,n=G.n,P=layer.worn,donor=fitGarment(G,layer.H.standard.base0),{legs}=weights(layer.H);
+    this.mask=legs.map(w=>smooth((Math.abs(w)-.08)/.32));
+    const joined=new Set(),uses=new Map(),key=(a,b)=>Math.min(a,b)*n+Math.max(a,b),inward=new Map();
+    for(const [a,b] of layer.seams.flatMap(s=>s.pairs)){joined.add(a);joined.add(b);}
+    G.faces.forEach(f=>f.forEach((a,j)=>{const k=key(a,f[(j+1)%f.length]);uses.set(k,(uses.get(k)??0)+1);}));
+    const next=new Map();
+    G.faces.forEach(f=>f.forEach((a,j)=>{
+      const b=f[(j+1)%f.length];if(uses.get(key(a,b))!==1)return;
+      next.set(a,b);const c=[0,1,2].map(k=>f.reduce((s,v)=>s+P[3*v+k],0)/f.length);inward.set(a,c); // toward the face it bounds
+    }));
+    const hem=(a,b)=>!(joined.has(a)&&joined.has(b))&&Math.min(Math.abs(legs[layer.seed[a]]),Math.abs(legs[layer.seed[b]]))>.15;
+    const best={1:[],[-1]:[]};
+    while(next.size){
+      const start=next.keys().next().value,loop=[];let v=start;
+      do{loop.push(v);const b=next.get(v);next.delete(v);v=b;}while(v!==undefined&&v!==start&&next.has(v));
+      // runs of hem edges along this loop, walked from just after a non-hem edge
+      const L=loop.length,isHem=loop.map((a,j)=>hem(a,loop[(j+1)%L])),c=isHem.indexOf(false);
+      let run=[];
+      // a leg opening lies on one side, over leg tissue, along at least 8 edges
+      const close=()=>{
+        if(run.length>8){
+          const side=run.reduce((s,v)=>s+P[3*v],0)>0?1:-1,leg=run.reduce((s,v)=>s+Math.abs(legs[layer.seed[v]]),0)/run.length;
+          if(leg>.3&&run.every(v=>side*P[3*v]>-.01)&&run.length>best[side].length)best[side]=run;
+        }
+        run=[];
+      };
+      for(let s=1;s<=L;s++){
+        const j=c<0?s-1:(c+s)%L;
+        if(isHem[j]){if(!run.length)run.push(loop[j]);run.push(loop[(j+1)%L]);}else close();
+      }
+      close();
+    }
+    // segments of each side's elastic: ends, the direction into the fabric, stretch
+    this.segments=[];this.depth={};
+    for(const side of [1,-1]){
+      const run=best[side];let now=0,cut=0;
+      for(let j=0;j+1<run.length;j++){
+        const a=run[j],b=run[j+1],A=P.subarray(3*a,3*a+3),B=P.subarray(3*b,3*b+3),e=[0,1,2].map(k=>B[k]-A[k]),c=inward.get(a);
+        const len=Math.hypot(...e),m=[0,1,2].map(k=>c[k]-(A[k]+B[k])/2),t=(m[0]*e[0]+m[1]*e[1]+m[2]*e[2])/(len*len),v=m.map((x,k)=>x-t*e[k]),vl=Math.hypot(...v)||1;
+        now+=len;cut+=Math.hypot(donor[3*b]-donor[3*a],donor[3*b+1]-donor[3*a+1],donor[3*b+2]-donor[3*a+2]);
+        this.segments.push({side,A,e,len,v:v.map(x=>x/vl)});
+      }
+      this.depth[side]=cut?GROOVE*Math.tanh(6*Math.max(0,now/(cut*(1-ELASTIC))-1)):0;
+    }
+    // skin within reach of the elastic: the signed distance across it (t: 0 at the free edge, 1 a hem's
+    // width inside); fabric within reach (it keeps its clearance there)
+    const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity],reach=2*HEM;
+    for(const s of this.segments)for(const p of [s.A,s.A.map((x,k)=>x+s.e[k])])for(let k=0;k<3;k++){lo[k]=Math.min(lo[k],p[k]-reach);hi[k]=Math.max(hi[k],p[k]+reach);}
+    const across=(x,y,z)=>{
+      if(x<lo[0]||x>hi[0]||y<lo[1]||y>hi[1]||z<lo[2]||z>hi[2])return null;
+      let near=Infinity,u=0,side=0;
+      for(const s of this.segments){
+        const dx=x-s.A[0],dy=y-s.A[1],dz=z-s.A[2],t=Math.min(1,Math.max(0,(dx*s.e[0]+dy*s.e[1]+dz*s.e[2])/(s.len*s.len)));
+        const rx=dx-t*s.e[0],ry=dy-t*s.e[1],rz=dz-t*s.e[2],d=rx*rx+ry*ry+rz*rz;
+        if(d<near){near=d;u=rx*s.v[0]+ry*s.v[1]+rz*s.v[2];side=s.side;}
+      }
+      return near<reach*reach?{t:u/HEM,side}:null;
+    };
+    this.points=[];
+    for(let i=0;i<this.mask.length;i++){const q=this.mask[i]&&across(base[3*i],base[3*i+1],base[3*i+2]);if(q)this.points.push({i,...q});}
+    // a cell of fabric spans more than one skin vertex across the groove's steep walls: near the elastic
+    // the fabric sinks only as far as the least pressed skin within two rings of the vertex it lies on
+    const {faces3,vf3}=layer.H,ring=v=>{const out=new Set([v]);for(let k=0;k<2;k++)for(const u of [...out])for(let q=vf3.start[u];q<vf3.start[u+1];q++)for(const w of faces3[vf3.list[q]])out.add(w);return Uint32Array.from(out);};
+    const cloth=(P,seeds)=>Array.from(seeds,(s,i)=>across(P[3*i],P[3*i+1],P[3*i+2])?ring(s):null);
+    this.coarse=cloth(layer.worn,layer.restSeed);this.fine=cloth(layer.fineWorn,layer.fineWornSeed);
+    this.affected=new Uint32Array(0);this.own=new Float32Array(base.length/3);
+  }
+  apply(P,base) {
+    const l=this.layer,enabled=l.mesh.visible&&l.state!=='detached',open={1:l.openSeams.has(1),[-1]:l.openSeams.has(-1)};
+    // cuffRevision: the waistband slid down (Legwear.slideCuff), the fabric's rest moved
+    const revision=enabled+'/'+open[1]+'/'+open[-1]+'/'+legOpenings.press+'/'+(l.cuffRevision||0);
+    if(this.base===base&&this.revision===revision)return null;
+    this.base=base;this.revision=revision;
+    const changed=new Set(this.affected),live=[];
+    for(const i of this.affected)pressSkin(this,P,base,i,0);
+    // a torn side seam lets that leg opening go slack
+    if(enabled&&legOpenings.press)for(const q of this.points){
+      if(open[q.side]||q.t<-.90||q.t>1)continue;
+      const d=press(q.t,this.depth[q.side])*this.mask[q.i];if(Math.abs(d)<.000006)continue;
+      pressSkin(this,P,base,q.i,d);
+      changed.add(q.i);live.push(q.i);
+    }
+    this.affected=Uint32Array.from(live);
+    if(enabled){
+      this.fitCloth(l.rest,this.coarseRest,l.restSeed,this.coarse,true,P);this.fitCloth(l.fineRest,this.fineRest,l.fineSeed,this.fine,false,P);
+      this.applied=true;l.finePos.set(this.fineRest);l.dirty=true;
+    }else if(this.applied){this.clearGarment(l.state!=='detached');this.revision=revision;}
+    return changed.size?Uint32Array.from(changed):null;
+  }
+  // the fabric moves with the skin it lies on (its seed), and keeps its clearance off the pressed skin P
+  fitCloth(input,out,seeds,near,coarse,P) {
+    const l=this.layer,N=this.healthyNormals,deltas=this.coarseOffset;
+    out.set(input);
+    for(let i=0;i<seeds.length;i++){
+      const o=3*i,j=3*seeds[i];let d=this.own[seeds[i]];
+      if(near[i])for(const v of near[i])d=Math.max(d,this.own[v]);
+      let x=out[o]+d*N[j],y=out[o+1]+d*N[j+1],z=out[o+2]+d*N[j+2];
+      if(near[i]&&legOpenings.press){
+        const v=closestSkinVertex(l.H,P,x,y,z,seeds[i]),m=3*v,gap=(x-P[m])*N[m]+(y-P[m+1])*N[m+1]+(z-P[m+2])*N[m+2];
+        if(gap<CLEAR){x+=(CLEAR-gap)*N[m];y+=(CLEAR-gap)*N[m+1];z+=(CLEAR-gap)*N[m+2];}
+      }
+      for(let a=0;a<3;a++){
+        const k=o+a,next=[x,y,z][a]-out[k];out[k]+=next;
+        if(coarse){const change=next-deltas[k];l.pos[k]+=change;l.prev[k]+=change;if(l.grabStart)l.grabStart[k]+=change;deltas[k]=next;}
+      }
+    }
+  }
+}
+BriefPressure.prototype.clearGarment=HosieryPressure.prototype.clearGarment;

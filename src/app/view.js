@@ -90,8 +90,8 @@ export function preset(name) {
   figure.wakeSoft();
   repositionCamera();
 }
-// Putting a garment back on ends the garment inspection.
-onChange(what => { if (what === 'redress' && followingCloth) preset('home'); });
+// Putting a garment back on ends the garment inspection. A reshaped lower body keeps the view.
+onChange(what => { if (what === 'redress' && followingCloth) preset('home'); if (what === 'reshaped') reframeAfterRefit(!followingCloth); });
 
 // ---- orbit, zoom -------------------------------------------------------------
 // Values a drag on empty space starts from.
