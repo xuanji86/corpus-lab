@@ -1,0 +1,415 @@
+// Builds public/body.json from the MakeHuman base mesh (CC0, see tools/makehuman/LICENSE.ASSETS.md).
+//   node tools/build-body.mjs
+// Adult female ("young" = 25 in MakeHuman's age scale), neck to feet, neck opening capped,
+// arms and hands kept and lowered to the sides. Breast modifiers are kept as sparse morph targets.
+import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
+import { graftPelvis } from './build-pelvis.mjs';
+const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
+const SCALE = .1; // decimetres -> metres
+
+// ---- base mesh ---------------------------------------------------------------
+const donor = [], VT = [], F = [], FT = []; let group = '';
+for (const l of fs.readFileSync(path.join(MH, 'base.obj'), 'utf8').split('\n')) {
+  if (l.startsWith('v ')) { const p = l.split(/\s+/); donor.push([+p[1], +p[2], +p[3]]); }
+  else if (l.startsWith('vt ')) { const p = l.split(/\s+/); VT.push([+p[1], +p[2]]); }
+  else if (l.startsWith('g ')) group = l.slice(2).trim();
+  else if (l.startsWith('f ') && group === 'body') {
+    const c = l.trim().split(/\s+/).slice(1).map(s => s.split('/'));
+    F.push(c.map(s => +s[0] - 1)); FT.push(c.map(s => VT[+s[1] - 1]));
+  }
+}
+const targetCache=new Map();
+function readTarget(name) {
+  if(!targetCache.has(name)) {
+    const rows=fs.readFileSync(path.join(MH,'targets',name+'.target'),'utf8').split('\n')
+      .map(l=>l.trim()).filter(l=>l&&!l.startsWith('#')).map(l=>l.split(/\s+/).map(Number));
+    if(rows.some(r=>r.length!==4 || !Number.isInteger(r[0]) || !donor[r[0]] || !r.every(Number.isFinite)))
+      throw Error(name+': invalid MakeHuman target vertex or displacement');
+    targetCache.set(name,rows);
+  }
+  return targetCache.get(name);
+}
+function applyTarget(points,name,weight) {
+  if(!weight)return;
+  for(const [i,x,y,z] of readTarget(name)) {
+    points[i][0]+=x*weight; points[i][1]+=y*weight; points[i][2]+=z*weight;
+  }
+}
+// Standard is the adult donor used by the original project. The alternatives
+// interpolate official body macros before posing; breast controls stay independent.
+const profiles={
+  standard:{label:'标准'},
+  full:{label:'丰满',macro:'young-averagemuscle-maxweight',blend:.80},
+  mature:{label:'成熟',age:.60,macro:'old-minmuscle-averageweight',blend:.34}
+};
+
+// ---- arms: full arms and hands, lowered from MakeHuman's A-pose with its own rig (CC0) ----------
+const skel = JSON.parse(fs.readFileSync(path.join(MH, 'rigs', 'default.mhskel'), 'utf8'));
+const W = JSON.parse(fs.readFileSync(path.join(MH, 'rigs', 'default_weights.mhw'), 'utf8')).weights;
+const chain = root => { const out = [root]; for (let i = 0; i < out.length; i++) for (const [k, b] of Object.entries(skel.bones)) if (b.parent === out[i]) out.push(k); return out; };
+const joint = (points,name) => { const ids = skel.joints[name], c = [0, 0, 0]; for (const i of ids) for (let k = 0; k < 3; k++) c[k] += points[i][k] / ids.length; return c; };
+const weightOf = (bones, scale = 1, into = new Float32Array(donor.length)) => { for (const b of bones) for (const [i, w] of W[b] || []) into[i] += w * scale; return into; };
+const armW = new Float32Array(donor.length); // how much of each vertex belongs to an arm (either side)
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], unit = a => { const l = Math.hypot(...a) || 1; return a.map(x => x / l); };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const rotate = (p, pivot, k, ang) => { // Rodrigues, in place
+  const v = sub(p, pivot), c = Math.cos(ang), s = Math.sin(ang), kv = cross(k, v), kd = dot(k, v) * (1 - c);
+  for (let i = 0; i < 3; i++) p[i] = pivot[i] + v[i] * c + kv[i] * s + k[i] * kd;
+};
+const turn = (from, to) => { const k = cross(from, to), l = Math.hypot(...k); return { axis: l > 1e-9 ? k.map(x => x / l) : [0, 0, 1], ang: Math.atan2(l, dot(from, to)) }; };
+const HANG = 11 * Math.PI / 180, FLEX = 16 * Math.PI / 180; // upper arm off vertical; forearm flexed forward of it
+const arms=[['L',1],['R',-1]].map(([sd,sign])=>{
+  const arm = chain('upperarm01.' + sd), fore = chain('lowerarm01.' + sd);
+  const wa = weightOf(arm); weightOf(['shoulder01.' + sd], .3, wa); const wf = weightOf(fore);
+  for(let i=0;i<wa.length;i++) armW[i]=Math.max(armW[i],Math.min(1,wa[i]));
+  return {sd,sign,wa,wf};
+});
+function adult(profile) {
+  const points=donor.map(p=>p.slice()), blend=profile.blend??0, age=profile.age??0;
+  applyTarget(points,'universal-female-young-averagemuscle-averageweight',1-blend);
+  if(blend)applyTarget(points,'universal-female-'+profile.macro,blend);
+  for(const ethnicity of ['asian','caucasian','african']) {
+    applyTarget(points,ethnicity+'-female-young',(1-age)/3);
+    applyTarget(points,ethnicity+'-female-old',age/3);
+  }
+  for(const {sd,sign,wa,wf} of arms) {
+    const shoulder = joint(points,'upperarm01.' + sd + '____head'), elbow = joint(points,'lowerarm01.' + sd + '____head'), wrist = joint(points,'wrist.' + sd + '____head');
+    // 1. swing the whole arm about the shoulder until the upper arm hangs just off vertical
+    const upper = [sign * Math.sin(HANG), -Math.cos(HANG), 0], r1 = turn(unit(sub(elbow, shoulder)), upper);
+    rotate(elbow, shoulder, r1.axis, r1.ang); rotate(wrist, shoulder, r1.axis, r1.ang);
+    // 2. open the elbow: forearm nearly in line with the upper arm, a little forward
+    const lower = unit([upper[0] * Math.cos(FLEX), upper[1] * Math.cos(FLEX), Math.sin(FLEX)]), r2 = turn(unit(sub(wrist, elbow)), lower);
+    // the angle, not the position, is blended by weight: joints bend instead of collapsing
+    for (let i = 0; i < points.length; i++) {
+      if (wa[i] > 0) rotate(points[i], shoulder, r1.axis, r1.ang * Math.min(1, wa[i]));
+      if (wf[i] > 0) rotate(points[i], elbow, r2.axis, r2.ang * Math.min(1, wf[i]));
+    }
+  }
+  return points;
+}
+const V=adult(profiles.standard);
+
+// ---- crop --------------------------------------------------------------------
+const NECK = 5.62; // dm
+// the neck is cut on a slant, low under the chin and high at the nape, so a halter tie has skin to sit on
+const cut = (p, i) => armW[i] < .5 && p[1] > NECK + (.75 - p[2]) * .3;
+let faces = [], fuv = [];
+F.forEach((f, i) => { if (!f.some(v => cut(V[v], v))) { faces.push(f); fuv.push(FT[i]); } });
+// keep the largest connected piece only (drops stray islands such as inner mouth parts)
+{
+  const parent = new Map(); const find = a => { while (parent.get(a) !== a) { parent.set(a, parent.get(parent.get(a))); a = parent.get(a); } return a; };
+  for (const f of faces) for (const v of f) if (!parent.has(v)) parent.set(v, v);
+  for (const f of faces) for (let k = 1; k < f.length; k++) parent.set(find(f[k]), find(f[0]));
+  const size = new Map(); for (const f of faces) size.set(find(f[0]), (size.get(find(f[0])) || 0) + 1);
+  const best = [...size].sort((a, b) => b[1] - a[1])[0][0];
+  const keep = faces.map(f => find(f[0]) === best); faces = faces.filter((_, i) => keep[i]); fuv = fuv.filter((_, i) => keep[i]);
+}
+// compact
+const remap = new Map(), P = [];
+const arm = [];
+for (const f of faces) for (const v of f) if (!remap.has(v)) { remap.set(v, P.length); P.push(V[v].slice()); arm.push(+armW[v].toFixed(3)); }
+faces = faces.map(f => f.map(v => remap.get(v)));
+
+// ---- caps: fan every boundary loop to its centroid ---------------------------------
+const half = new Map(); // directed edge -> exists
+for (const f of faces) f.forEach((a, k) => half.set(a + '>' + f[(k + 1) % f.length], true));
+const next = new Map();
+for (const f of faces) f.forEach((a, k) => { const b = f[(k + 1) % f.length]; if (!half.has(b + '>' + a)) next.set(b, a); }); // walk the hole against the face winding
+const seen = new Set(), caps = [];
+const mc = [0, 0, 0]; for (const p of P) for (let k = 0; k < 3; k++) mc[k] += p[k] / P.length;
+const capRecipes=[];
+function flattenCut(P,loop) {
+  const L = loop.length, c = [0, 0, 0]; for (const i of loop) for (let k = 0; k < 3; k++) c[k] += P[i][k] / L;
+  // flatten the ragged cut onto its mean plane (Newell normal), then close it with an inset ring and a centre
+  let nrm = [0, 0, 0];
+  loop.forEach((a, k) => { const p = P[a], q = P[loop[(k + 1) % L]]; nrm[0] += (p[1] - q[1]) * (p[2] + q[2]); nrm[1] += (p[2] - q[2]) * (p[0] + q[0]); nrm[2] += (p[0] - q[0]) * (p[1] + q[1]); });
+  const nl = Math.hypot(...nrm); nrm = nrm.map(x => x / nl);
+  for (const i of loop) { const d = (P[i][0] - c[0]) * nrm[0] + (P[i][1] - c[1]) * nrm[1] + (P[i][2] - c[2]) * nrm[2]; for (let k = 0; k < 3; k++) P[i][k] -= d * nrm[k]; }
+  return {c,nrm};
+}
+for (const start of [...next.keys()]) {
+  if (seen.has(start)) continue; const loop = []; let v = start;
+  while (!seen.has(v)) { seen.add(v); loop.push(v); v = next.get(v); }
+  const L=loop.length, {c,nrm}=flattenCut(P,loop);
+  const out = (c[0] - mc[0]) * nrm[0] + (c[1] - mc[1]) * nrm[1] + (c[2] - mc[2]) * nrm[2] > 0 ? 1 : -1; // does the loop normal point away from the body?
+  const ring = loop.map(i => { P.push(P[i].map((x, k) => c[k] + (x - c[k]) * .86)); return P.length - 1; });
+  const ci = P.length; P.push(c.slice()); capRecipes.push({loop,ring,ci});
+  const uvq = [[.02, .02], [.03, .02], [.03, .03], [.02, .03]];
+  loop.forEach((a, k) => {
+    const b = loop[(k + 1) % L], a2 = ring[k], b2 = ring[(k + 1) % L];
+    faces.push([a, b, b2, a2]); fuv.push(uvq); faces.push([a2, b2, ci]); fuv.push(uvq.slice(0, 3));
+  });
+  caps.push({ at: c.map(x => +(x * SCALE).toFixed(3)), n: L, normal: nrm.map(x => +(x * out).toFixed(2)) });
+}
+
+// ---- MakeHuman clothes: exact vertex copies or weighted three-vertex bindings ----
+const packPage = n => 'https://static.makehumancommunity.org/assets/assetpacks/underwear' + n + '.html';
+// Consistent face/UV winding is needed to distinguish a fabric's front and lining.
+// Follow each component from the donor mesh and preserve its majority orientation.
+function orientCloth(faces, uvs, vertexCount) {
+  const edges=new Map(), neighbors=faces.map(()=>[]);
+  faces.forEach((face,i)=>face.forEach((a,k)=>{
+    const b=face[(k+1)%face.length], key=Math.min(a,b)*vertexCount+Math.max(a,b), prior=edges.get(key);
+    if (!prior) { edges.set(key,{a,i}); return; }
+    if (prior.paired) throw Error('Non-manifold edge in garment at '+a+'/'+b);
+    prior.paired=true;
+    neighbors[i].push([prior.i,a===prior.a]); neighbors[prior.i].push([i,a===prior.a]);
+  }));
+  const flip=new Int8Array(faces.length).fill(-1);
+  for(let start=0;start<faces.length;start++) {
+    if(flip[start]!==-1)continue;
+    const component=[start]; flip[start]=0; let flipped=0;
+    for(let k=0;k<component.length;k++) {
+      const i=component[k]; flipped+=flip[i];
+      for(const [other,same] of neighbors[i]) {
+        const expected=flip[i]^Number(same);
+        if(flip[other]===-1) { flip[other]=expected; component.push(other); }
+        else if(flip[other]!==expected)throw Error('Garment component cannot be consistently oriented');
+      }
+    }
+    const inverse=Number(flipped>component.length/2);
+    for(const i of component) if(flip[i]^inverse) { faces[i].reverse(); uvs[i].reverse(); }
+  }
+}
+// A sewn edging can meet both sides of a cup at one donor edge. Separate the
+// panels there for shading/subdivision, and retain permanent seams for the solver.
+function splitSewnPanels(faces, verts, bind) {
+  const links=new Map(), adjacency=faces.map(()=>[]), stride=verts.length;
+  faces.forEach((f,i)=>f.forEach((a,k)=>{
+    const b=f[(k+1)%f.length], id=Math.min(a,b)*stride+Math.max(a,b);
+    if(!links.has(id))links.set(id,[]);
+    links.get(id).push(i);
+  }));
+  if (![...links.values()].some(uses=>uses.length>2)) return [];
+  for(const uses of links.values()) if(uses.length===2) {
+    adjacency[uses[0]].push(uses[1]); adjacency[uses[1]].push(uses[0]);
+  }
+  const visited=new Uint8Array(faces.length), assigned=new Set(), stitches=[];
+  for(let i=0;i<faces.length;i++) if(!visited[i]) {
+    const queue=[i], remapPanel=new Map(); visited[i]=1;
+    for(let s=0;s<queue.length;s++) {
+      const fi=queue[s], f=faces[fi];
+      for(let k=0;k<f.length;k++) {
+        const v=f[k];
+        if(!remapPanel.has(v)) {
+          let copy=v;
+          if(assigned.has(v)) {
+            copy=verts.length; verts.push(verts[v]); bind.push(...bind.slice(9*v,9*v+9)); stitches.push([v,copy]);
+          }
+          assigned.add(v); remapPanel.set(v,copy);
+        }
+        f[k]=remapPanel.get(v);
+      }
+      for(const other of adjacency[fi])if(!visited[other]) { visited[other]=1; queue.push(other); }
+    }
+  }
+  return stitches;
+}
+function garment(id, dir, label, profile, closure, author = 'punkduck') {
+  const D = path.join(MH, 'clothes', dir);
+  const lines = fs.readFileSync(path.join(D, dir + '.mhclo'), 'utf8').split(/\r?\n/).map(l=>l.trim());
+  const field = (ls, k) => (ls.find(l=>l.startsWith(k+' ')) || '').split(/\s+/).slice(1);
+  if (field(lines,'basemesh')[0] !== 'hm08') throw Error(dir + ': expected hm08 body bindings');
+  const scale = ['x_scale','y_scale','z_scale'].map((key,axis)=>{
+    const spec=field(lines,key);
+    if (!spec.length) return 1;
+    const [a,b,ref]=spec.map(Number);
+    if (!V[a] || !V[b] || !(ref>0)) throw Error(dir + ': invalid '+key);
+    return Math.abs(V[a][axis]-V[b][axis])/ref;
+  });
+  const loose = v => {
+    if (!Number.isInteger(v) || !V[v]) throw Error(dir + ': missing body vertex ' + v);
+    if (!remap.has(v)) { remap.set(v,P.length); P.push(V[v].slice()); arm.push(+armW[v].toFixed(3)); }
+    return remap.get(v);
+  };
+  const bind = [];
+  let reading = false;
+  for (const line of lines) {
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+    if (/^[a-z_]/i.test(line)) { reading = /^verts(?:\s|$)/.test(line); continue; }
+    if (!reading) continue;
+    const r = line.split(/\s+/).map(Number);
+    if (r.length===1) {
+      const v=loose(r[0]); bind.push(v,v,v,1,0,0,0,0,0); continue;
+    }
+    if ((r.length!==6 && r.length!==9) || !r.every(Number.isFinite)) throw Error(dir+': invalid binding '+line);
+    bind.push(loose(r[0]),loose(r[1]),loose(r[2]),r[3],r[4],r[5]);
+    for (let k=0;k<3;k++) bind.push(+((r[k+6]??0)*scale[k]*SCALE).toFixed(5));
+  }
+  const verts=[], vt=[], gf=[], guv=[];
+  for (const l of fs.readFileSync(path.join(D,field(lines,'obj_file')[0]),'utf8').split(/\r?\n/)) {
+    const [kind,...values]=l.trim().split(/\s+/);
+    if (kind==='v') verts.push(values.slice(0,3).map(Number));
+    else if (kind==='vt') vt.push(values.slice(0,2).map(x=>+(+x).toFixed(5)));
+    else if (kind==='f') {
+      const corners=values.map(v=>v.split('/').map(Number));
+      if (corners.length<3 || corners.length>4 || corners.some(([i,uv])=>!verts[i-1] || !vt[uv-1]))
+        throw Error(dir+': invalid garment face '+l);
+      gf.push(corners.map(([i])=>i-1)); guv.push(corners.map(([,uv])=>vt[uv-1]));
+    }
+  }
+  if (bind.length!==9*verts.length || !gf.length) throw Error(dir+': garment mesh/binding count mismatch');
+  const seamPairs=[];
+  const seamCount=({classic:11,french:8,transparent:4})[id];
+  if (seamCount) {
+    // This closed back band has a modeled center column shared by its two sides.
+    // Split only the rear midline; when fastened the cloth solver joins each pair.
+    const midline=new Map();
+    for (const f of gf) {
+      if (!f.every(i=>verts[i][2]<0) || !f.some(i=>verts[i][0]<0) || f.some(i=>verts[i][0]>0)) continue;
+      if (id==='transparent' && f.some(i=>verts[i][1]>3.2)) continue; // the upper halter is a continuous loop
+      for (let i=0;i<f.length;i++) {
+        const v=f[i];
+        if (verts[v][0]!==0) continue;
+        if (!midline.has(v)) {
+          const duplicate=bind.length/9;
+          midline.set(v,duplicate); seamPairs.push([v,duplicate]); bind.push(...bind.slice(v*9,v*9+9)); verts.push(verts[v]);
+        }
+        f[i]=midline.get(v);
+      }
+    }
+    if (seamPairs.length!==seamCount) throw Error(dir+': back-band center seam changed; check the donor mesh');
+  }
+  const stitchPairs=splitSewnPanels(gf,verts,bind);
+  orientCloth(gf,guv,verts.length);
+  const material=fs.readFileSync(path.join(D,field(lines,'material')[0]),'utf8').split(/\r?\n/).map(l=>l.trim());
+  const maps={};
+  for (const [channel,key] of [['diffuse','diffuseTexture'],['normal','normalmapTexture'],['roughness','roughnessmapTexture']]) {
+    const filename=field(material,key)[0]; if (!filename) continue;
+    const local=path.posix.join('public/garments',id==='triangle'?'':id,filename);
+    if (!fs.existsSync(path.join(here,'..',local))) throw Error(dir+': missing '+channel+' texture '+local);
+    maps[channel]='./'+local;
+  }
+  const classic=id==='classic', mixed=id==='transparent';
+  const license=classic?'CC BY':mixed?'CC BY 3.0 (MHCLO) / AGPL-3.0 (OBJ)':'CC BY 3.0';
+  const alphaMode=({french:'lace',transparent:'sheer','sheer-stockings':'sheer','french-briefs':'lace','french-thong':'lace','string-2':'sheer','string-4':'lace','suspender-belt':'lace'})[id];
+  const supportsAlpha=field(material,'transparent')[0]==='True' || material.includes('shaderConfig transparency True');
+  if(alphaMode && (!supportsAlpha || !maps.diffuse)) throw Error(dir+': expected donor RGBA material');
+  return { id,label,profile,closure,name:field(lines,'name').join(' '),author,credit:author+' · MakeHuman Community · '+license,
+    sourceUrl:packPage(classic?'03':'02'),license,licenseUrl:classic?'https://static.makehumancommunity.org/assets/assetpacks/faq.html':'https://creativecommons.org/licenses/by/3.0/',
+    ...(mixed ? {meshLicense:'AGPL-3.0',meshLicenseUrl:'https://www.gnu.org/licenses/agpl-3.0.html',
+      meshSourceUrl:'./tools/makehuman/clothes/punkduck_transparent_bra/transparent_bra.obj'} : {}),
+    ...(alphaMode ? { alphaMode, alphaSource:'diffuse' } : {}),
+    maps,bind,faces:gf,uvs:guv,...(seamPairs.length?{seamPairs}:{}),...(stitchPairs.length?{stitchPairs}:{}) };
+}
+while (arm.length < P.length) arm.push(0);
+const nSkin=P.length;
+const bra=garment('triangle','punkduck_bikini02_bra','系带三角','soft','tie');
+const garments={
+  bandeau:garment('bandeau','punkduck_bandeau_bikini_bra','印花抹胸','band','clasp'),
+  sport:garment('sport','punkduck_sport_bra','运动背心','sport','pullover'),
+  classic:garment('classic','joepal_plain_bra','经典模杯','molded','clasp','Joel Palmius'),
+  french:garment('french','punkduck_french_lingerie_bra','法式文胸','lace','clasp'),
+  transparent:garment('transparent','punkduck_transparent_bra','薄纱文胸','sheer','tie'),
+};
+
+const lowerGarments={
+  'sport-briefs':{...garment('sport-briefs','punkduck_sport_briefs','运动内裤','stretch-knit','elastic'),category:'briefs'},
+  'french-briefs':{...garment('french-briefs','punkduck_french_lingerie_mini_briefs','法式迷你内裤','lace','elastic'),category:'briefs'},
+  'french-thong':{...garment('french-thong','punkduck_french_lingerie_thong','法式丁字裤','lace','elastic'),category:'briefs'},
+  'string-2':{...garment('string-2','punkduck_string_2','细带丁字裤','sheer-knit','elastic'),category:'briefs',
+    license:'CC BY 3.0 (MHCLO) / AGPL-3.0 (OBJ)',credit:'punkduck · MakeHuman Community · CC BY (catalog), CC BY 3.0 (MHCLO), AGPL-3.0 (OBJ)',
+    meshLicense:'AGPL-3.0',meshLicenseUrl:'https://www.gnu.org/licenses/agpl-3.0.html',meshSourceUrl:'./tools/makehuman/clothes/punkduck_string_2/string2.obj'},
+  'string-4':{...garment('string-4','punkduck_string_4','宽腰蕾丝丁字裤','lace','elastic'),category:'briefs',
+    license:'CC BY (catalog) / AGPL-3.0 (OBJ, MHCLO)',licenseUrl:'https://www.gnu.org/licenses/agpl-3.0.html',credit:'punkduck · MakeHuman Community · CC BY (catalog), AGPL-3.0 (OBJ, MHCLO)',
+    meshLicense:'AGPL-3.0',meshLicenseUrl:'https://www.gnu.org/licenses/agpl-3.0.html',meshSourceUrl:'./tools/makehuman/clothes/punkduck_string_4/string4.obj'},
+  'suspender-belt':{...garment('suspender-belt','punkduck_french_lingerie_suspender_belt','法式吊袜带','lace','elastic'),category:'belt'},
+  'pantyhose-01':{...garment('pantyhose-01','kwnet_at_pantyhose01','透肤连裤袜','sheer-knit','elastic','kwnet_at'),
+    category:'hosiery',waistband:'pelvis',alphaMode:'sheer',alphaSource:'diffuse',sourceUrl:packPage('01'),
+    license:'CC0 (catalog) / AGPL-3.0 (OBJ, MHCLO)',licenseUrl:'https://www.gnu.org/licenses/agpl-3.0.html',
+    credit:'kwnet_at · MakeHuman Community · CC0 (catalog), AGPL-3.0 (OBJ, MHCLO)',
+    meshLicense:'AGPL-3.0',meshLicenseUrl:'https://www.gnu.org/licenses/agpl-3.0.html',meshSourceUrl:'./tools/makehuman/clothes/kwnet_at_pantyhose01/pantyhose01.obj'},
+  'sheer-stockings':{...garment('sheer-stockings','punkduck_french_lingerie_stockings','长筒丝袜','sheer-knit','elastic'),category:'hosiery'},
+};
+
+const pelvis=graftPelvis(path.join(MH,'adult_female_genitalia_remapped'),V,remap,P,faces,fuv);
+faces=pelvis.faces; fuv=pelvis.uvs;
+while(arm.length<P.length)arm.push(0);
+
+// ---- morph targets ---------------------------------------------------------------
+const TARGETS = ['cup-maxcup-maxfirmness', 'cup-maxcup-averagefirmness', 'cup-maxcup-minfirmness', 'cup-averagecup-maxfirmness', 'cup-averagecup-minfirmness',
+  'cup-mincup-maxfirmness', 'cup-mincup-averagefirmness', 'cup-mincup-minfirmness',
+  'breast-dist-decr', 'breast-dist-incr', 'breast-point-decr', 'breast-point-incr', 'breast-trans-down', 'breast-trans-up', 'breast-volume-vert-down', 'breast-volume-vert-up'];
+const targets = {};
+const ribTargets={};
+for (const name of [...TARGETS,...['underbust','bust','waist'].map(key=>'measure-'+key+'-circ-incr')]) {
+  const idx = [], d = [];
+  for (const [i, x, y, z] of readTarget(name)) if (remap.has(i)) { idx.push(remap.get(i)); d.push(+(x * SCALE).toFixed(5), +(y * SCALE).toFixed(5), +(z * SCALE).toFixed(5)); }
+  if(name.startsWith('measure-')) ribTargets[name.split('-')[1]]={idx,d};
+  else targets[name.replace(/^cup-|^breast-/, '')] = { idx, d };
+}
+
+const meters=v=>+(v*SCALE).toFixed(5);
+function measurements(pos,posed) {
+  const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
+  let leftSole=-1,rightSole=-1;
+  for(let i=0;i<nSkin;i++) {
+    const p=pos[i];
+    for(let a=0;a<3;a++){min[a]=Math.min(min[a],p[a]);max[a]=Math.max(max[a],p[a]);}
+    if(p[0]>=0){if(leftSole<0 || p[1]<pos[leftSole][1])leftSole=i;}
+    else if(rightSole<0 || p[1]<pos[rightSole][1])rightSole=i;
+  }
+  const landmarks={};
+  for(const [name,bone]of Object.entries({pelvis:'root',leftHip:'upperleg01.L',rightHip:'upperleg01.R',leftKnee:'lowerleg01.L',rightKnee:'lowerleg01.R',leftAnkle:'foot.L',rightAnkle:'foot.R'})) {
+    const p=joint(posed,bone+'____head');
+    let vertex=0,distance=Infinity;
+    for(let i=0;i<nSkin;i++) {
+      const q=pos[i], d=(p[0]-q[0])**2+(p[1]-q[1])**2+(p[2]-q[2])**2;
+      if(d<distance){distance=d;vertex=i;}
+    }
+    landmarks[name]={position:p.map(meters),vertex};
+  }
+  for(const [name,source] of [['leftUnderbust',10641],['rightUnderbust',3980]]) {
+    const vertex=remap.get(source);
+    if(vertex===undefined)throw Error('The MakeHuman underbust tape lost its chest-wall landmark '+source);
+    landmarks[name]={vertex,position:pos[vertex].map(meters)};
+  }
+  landmarks.leftSole={position:pos[leftSole].map(meters),vertex:leftSole};
+  landmarks.rightSole={position:pos[rightSole].map(meters),vertex:rightSole};
+  return {bounds:{min:min.map(meters),max:max.map(meters),height:meters(max[1]-min[1])},feetY:meters(min[1]),landmarks};
+}
+const baseline=measurements(P,V);
+const leftLeg=weightOf(chain('upperleg01.L')),rightLeg=weightOf(chain('upperleg01.R'));
+const leg=new Array(P.length).fill(0);
+for(const [source,i] of remap)leg[i]=+Math.max(-1,Math.min(1,leftLeg[source]-rightLeg[source])).toFixed(4);
+const stylesDir=path.join(here,'..','public','bodies');fs.mkdirSync(stylesDir,{recursive:true});
+const bodyStyles={standard:{label:profiles.standard.label,feetY:baseline.feetY,bounds:baseline.bounds}};
+const styleFiles=[];
+for(const [id,profile]of Object.entries(profiles)) {
+  if(id==='standard')continue;
+  const posed=adult(profile), pos=new Array(P.length);
+  for(const [source,i]of remap)pos[i]=posed[source].slice();
+  pelvis.pose(pos,posed);
+  for(const {loop,ring,ci} of capRecipes) {
+    const {c}=flattenCut(pos,loop);pos[ci]=c;
+    loop.forEach((v,k)=>{pos[ring[k]]=pos[v].map((x,a)=>c[a]+.86*(x-c[a]));});
+  }
+  const idx=[],d=[];
+  for(let i=0;i<P.length;i++) {
+    const shift=pos[i].map((v,a)=>+(meters(v)-meters(P[i][a])).toFixed(5));
+    if(shift.some(v=>v!==0)){idx.push(i);d.push(...shift);}
+  }
+  const meta=measurements(pos,posed), data={id,label:profile.label,vertexCount:P.length,idx,d,...meta};
+  styleFiles.push([path.join(stylesDir,id+'.json'),data]);
+  bodyStyles[id]={label:profile.label,url:'./public/bodies/'+id+'.json',feetY:meta.feetY,bounds:meta.bounds};
+}
+const out = {
+  source: 'MakeHuman base and targets (CC0); Adult female genitalia remapped, MTKnife/MHteam (CC0 OBJ, AGPL3 binding). See CREDITS.md.',
+  pelvis: { firstVertex:pelvis.start, skinSeeds:pelvis.seeds, posterior:pelvis.posterior },
+  pos: P.flatMap(p => p.map(x => +(x * SCALE).toFixed(5))),
+  arm, leg, ...baseline, ribTargets, bodyStyles, garment: bra, garments, lowerGarments, faces, uvs: fuv.map(f => f.map(q => [+q[0].toFixed(5), +q[1].toFixed(5)])), targets,
+};
+const file = path.join(here, '..', 'public', 'body.json');
+{ // every directed edge must be used once and have its opposite: closed, consistently wound
+  const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
+  for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
+}
+// Serve the old complete file until its replacement is ready. Publish the index last.
+for (const [dest,data] of [...styleFiles,[file,out]]) {
+  const tmp=dest+'.tmp-'+process.pid;
+  try { fs.writeFileSync(tmp,JSON.stringify(data)); fs.renameSync(tmp,dest); }
+  finally { fs.rmSync(tmp,{force:true}); }
+}
+const bb = [0, 1, 2].map(k => [Math.min(...P.map(p => p[k])) * SCALE, Math.max(...P.map(p => p[k])) * SCALE].map(x => x.toFixed(3)));
+console.log(`pelvic detail vertices ${P.length-pelvis.start}; loose garment anchors ${pelvis.start-nSkin}; verts ${P.length} faces ${faces.length} caps ${JSON.stringify(caps)} bbox ${JSON.stringify(bb)} -> ${(fs.statSync(file).size / 1024).toFixed(0)} KB`);
+for (const [k, t] of Object.entries(targets)) console.log(' ', k.padEnd(24), t.idx.length);

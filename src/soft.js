@@ -1,0 +1,690 @@
+// Surface soft body on the coarse grid: Verlet + shape memory + PBD edges + volume.
+// Simulated in world space so body motion produces inertia; rest shape lives in body space.
+export class Soft {
+  constructor(g, softness) {
+    // g: { n, restN, restS, base, baseN, mob, side, size, edges [a, b, stiffness, ...], tris {1, -1}, origin {1, -1} }
+    this.g = g; const { n, mob } = g;
+    this.restL = new Float32Array(3 * n); this.restW = new Float32Array(3 * n);
+    this.pos = new Float32Array(3 * n); this.prev = new Float32Array(3 * n);
+    this.local = new Float32Array(3 * n); this.disp = new Float32Array(3 * n);
+    this.grad = new Float32Array(3 * n);
+    this.creep = new Float32Array(3 * n); this.restT = new Float32Array(3 * n); // slow viscous set (body space) and the target it shifts
+    // soft neighbour coupling: smooths local dents, leaves the whole-breast swing to shape matching
+    const part = new Uint8Array(n), ne = g.edges.length / 3;
+    this.ea = new Uint32Array(ne); this.eb = new Uint32Array(ne); this.es = new Float32Array(ne); this.ek = new Float32Array(ne);
+    for (let e = 0; e < ne; e++) { const a = g.edges[3 * e], b = g.edges[3 * e + 1]; this.ea[e] = a; this.eb[e] = b; this.es[e] = g.edges[3 * e + 2]; part[a] = part[b] = 1; }
+    this.tris = { 1: Uint32Array.from(g.tris[1]), [-1]: Uint32Array.from(g.tris[-1]) };
+    this.vset = { 1: Uint32Array.from(new Set(g.tris[1])), [-1]: Uint32Array.from(new Set(g.tris[-1])) };
+    for (const s of [1, -1]) for (const v of this.vset[s]) part[v] = 1;
+    const act = [], sta = [];
+    for (let i = 0; i < n; i++) if (part[i]) (mob[i] > 0 ? act : sta).push(i);
+    this.active = Uint32Array.from(act); this.statics = Uint32Array.from(sta);
+    this.k = new Float32Array(n); this.rate = new Float32Array(n); this.give = new Float32Array(n); this.depth = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const o = 3 * i; this.depth[i] = Math.hypot(g.restN[o] - g.base[o], g.restN[o + 1] - g.base[o + 1], g.restN[o + 2] - g.base[o + 2]); } // tissue over the chest wall
+    // A vertex carries its share of surface area times the depth of tissue below it.
+    const area = new Float32Array(n), P = g.restN;
+    for (const faces of Object.values(this.tris)) {
+      for (let q = 0; q < faces.length; q += 3) {
+        const a = faces[q], b = faces[q + 1], c = faces[q + 2];
+        const ux = P[3 * b] - P[3 * a], uy = P[3 * b + 1] - P[3 * a + 1], uz = P[3 * b + 2] - P[3 * a + 2];
+        const vx = P[3 * c] - P[3 * a], vy = P[3 * c + 1] - P[3 * a + 1], vz = P[3 * c + 2] - P[3 * a + 2];
+        const share = Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 6;
+        area[a] += share; area[b] += share; area[c] += share;
+      }
+    }
+    this.mass = this.depth.map((d, i) => mob[i] * (d + .002) * area[i]);
+    // the areola and nipple are denser than the fat around them: they go where the breast goes but keep their shape
+    this.lists = { 1: this.active.filter(i => g.side[i] === 1), [-1]: this.active.filter(i => g.side[i] === -1) }; this.knot = null;
+    if (g.areola) { this.knot = {}; for (const sd of [1, -1]) { const t = 3 * g.tip[sd], R = g.restN;
+      this.knot[sd] = this.lists[sd].filter(i => Math.hypot(R[3 * i] - R[t], R[3 * i + 1] - R[t + 1], R[3 * i + 2] - R[t + 2]) < g.areola); } }
+    this.grip = new Float32Array(n);
+    this.pressureMobility = new Float32Array(n);
+    // skin between each point and where it is fixed to the chest (shortest way over the surface): what there is to stretch
+    this.span = new Float32Array(n).fill(1e9); for (const i of this.statics) this.span[i] = 0;
+    { const R = g.restN, len = Float32Array.from(this.ea, (a, e) => { const b = this.eb[e]; return Math.hypot(R[3 * a] - R[3 * b], R[3 * a + 1] - R[3 * b + 1], R[3 * a + 2] - R[3 * b + 2]); }), S = this.span;
+      for (let pass = 0, moved = true; moved && pass < 200; pass++) { moved = false; for (let e = 0; e < ne; e++) { const a = this.ea[e], b = this.eb[e], l = len[e]; if (S[a] + l < S[b]) { S[b] = S[a] + l; moved = true; } else if (S[b] + l < S[a]) { S[a] = S[b] + l; moved = true; } } } }
+    this.kS = [1, 1];
+    this.origin = g.origin;
+    this.pins = null; this.pusher = null; this.squeeze = null; this.awake = 2; this.speed = 0;
+    this.sup = [-1, -1];
+    this.setSoftness(softness);
+    this.setSupport(1, 1, true);
+  }
+  // Static-deflection law. Tissue that gravity deflects by `give` rings at w^2 = g / give, so one number per
+  // vertex sets how far it travels, how slowly it swings and how far a hand can move it. give grows with the
+  // depth of tissue over the chest wall (thin tissue is held by the ribs), with softness, and with how lax
+  // the envelope is (g.lax: a hanging, empty-topped breast is a loose sack; a full round one is taut).
+  setSoftness(s) {
+    this.softness = s;
+    const { n, mob, side } = this.g, lax = this.g.lax ?? .5, per = GIVE[0] + GIVE[1] * s + GIVE[2] * lax;
+    const zeta = (.34 - .14 * s) * (1 - .5 * lax); // taut and firm: one overshoot; lax and soft: keeps swinging
+    for (let i = 0; i < n; i++) {
+      const m = mob[i], give = Math.max(1e-4, this.depth[i] * per), kA = Math.min(KMAX, 9.8 / give * (side[i] > 0 ? 1.04 : .96)); // no two are quite alike
+      this.give[i] = give; this.k[i] = kA + (KMAX - kA) * (1 - m) ** 2; this.rate[i] = 2 * zeta * Math.sqrt(this.k[i]);
+    }
+    // neighbours shear past each other as easily as the tissue under them moves
+    for (let e = 0; e < this.ea.length; e++) this.ek[e] = Math.max(.3, Math.min(1, (this.k[this.ea[e]] + this.k[this.eb[e]]) / (2 * KSHEAR)));
+    this.lax = lax; this.matchA = .6 - .25 * lax; this.matchB = .15 + .2 * lax; // a lax breast moves less as one piece
+  }
+  // how far skin at vertex i can be drawn from rest before it is taut
+  reach(i) { return Math.min(.09, .012 + .6 * this.give[i]); }
+  // A hand closes on the skin at world point (x, y, z), nearest vertex `at`, taking as much as there is to
+  // take: a pinch of skin on a small breast, a handful of a full one.
+  take(x, y, z, at) {
+    this.endSqueeze();
+    const P = this.pos, side = this.g.side, q = Math.min(1.3, Math.max(.6, (.015 + .6 * this.depth[at]) / .036)), pins = []; let fs = 0, rs = 0;
+    for (const i of this.active) { const o = 3 * i, d2 = (P[o] - x) ** 2 + (P[o + 1] - y) ** 2 + (P[o + 2] - z) ** 2; if (d2 >= .17 ** 2 || side[i] !== side[at]) continue;
+      const f = Math.exp(-d2 / (.032 * q) ** 2); fs += f; rs += f * this.reach(i);
+      pins.push({ i, x0: P[o], y0: P[o + 1], z0: P[o + 2], x: P[o], y: P[o + 1], z: P[o + 2], d2, f, w: 0, out: Math.min(1, this.depth[i] / Math.max(1e-6, this.depth[at])) }); }
+    this.pins = pins; this.hand = { q, reach: fs > 0 ? rs / fs : this.reach(at), far: (.03 * q + 1.5 * this.depth[at]) ** 2 };
+  }
+  // ...and has moved (dx, dy, dz) since. Returns how near to taut the skin is, 0..1.
+  draw(dx, dy, dz, pins=this.pins, alreadyLimited=false) {
+    const { q, reach, far } = this.hand, L = Math.hypot(dx, dy, dz);
+    // skin runs out of slack: a lax breast lifts a long way before it is taut and gives little more when drawn down
+    const lim = reach * (1 + .5 * this.lax * dy / (L || 1)), s = L && !alreadyLimited ? lim * Math.tanh(L / lim) / L : 1, Lc = L * s;
+    // What comes with the hand is set by how far out from the ribs tissue lies (out), not by how near the
+    // fingers it is: everything hanging out as far as the handful follows it, skin lying on the chest stays,
+    // and what is between shears in proportion. Kept wider than the pull, so skin never folds over its neighbour.
+    // No point goes further than the skin between it and the chest can stretch (STRETCH of its span).
+    const sf = far + (.9 * Lc) ** 2, sw = (.022 * q) ** 2 + (.45 * Lc) ** 2, cap = STRETCH / Math.max(1e-6, Lc), span = this.span;
+    for (const p of pins) { const f = Math.min(p.out * Math.exp(-p.d2 / sf), cap * span[p.i]); p.w = .5 * Math.exp(-p.d2 / sw) + .1 * f; p.x = p.x0 + dx * s * f; p.y = p.y0 + dy * s * f; p.z = p.z0 + dz * s * f; }
+    return Math.min(1, L / (.6 * lim));
+  }
+  // Find the hand contacts on the live, same-side surface in world coordinates.
+  beginSqueeze(point, normal, tangent, at, wholeHand = false, tipRadius = 0) {
+    this.endSqueeze();
+    const side = this.g.side[at], P = this.pos, faces = this.tris[side];
+    let n = unit(normal.x, normal.y, normal.z);
+    if (!n || !faces) return false;
+    const hand = wholeHand ? handSurface(this, side, point, n) : null;
+    if (hand) { point = hand.center; n = hand.normal; }
+    const dot = tangent.x*n.x + tangent.y*n.y + tangent.z*n.z;
+    const hint = unit(tangent.x-dot*n.x, tangent.y-dot*n.y, tangent.z-dot*n.z);
+    if (!hint) return false;
+    const span = tipRadius || (hand?.span ?? Math.min(.040, .020 + .30 * this.depth[at]));
+    const fit = t => {
+      if (tipRadius) {
+        const pads=[-1,1].map((sign,j)=>{
+          const r=j?.008:.009, flank=sign*tipRadius;
+          let vertex=at,best=Infinity;
+          for(const v of this.lists[side]) {
+            const o=3*v,d=(P[o]-point.x-flank*t.x)**2+(P[o+1]-point.y-flank*t.y)**2+(P[o+2]-point.z-flank*t.z)**2;
+            if(d<best){vertex=v;best=d;}
+          }
+          const opening=sign*(tipRadius+r+.007);
+          return {role:j?'index':'thumb',vertex,r,sign,back:r,ax:-sign*t.x,ay:-sign*t.y,az:-sign*t.z,
+            x0:point.x+opening*t.x+.004*n.x,y0:point.y+opening*t.y+.004*n.y,z0:point.z+opening*t.z+.004*n.z};
+        });
+        return {pads,gap:2*(tipRadius+.007),t};
+      }
+      if (hand) return fitHand(hand, t);
+      const pads = [null, null], best = [Infinity, Infinity];
+      for (let q = 0; q < faces.length; q += 3) {
+        const a = 3*faces[q], b = 3*faces[q+1], c = 3*faces[q+2];
+        const ux = P[b]-P[a], uy = P[b+1]-P[a+1], uz = P[b+2]-P[a+2];
+        const vx = P[c]-P[a], vy = P[c+1]-P[a+1], vz = P[c+2]-P[a+2];
+        const face = unit(uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx);
+        if (!face) continue;
+        const facing = face.x*n.x + face.y*n.y + face.z*n.z;
+        const lateral = face.x*t.x + face.y*t.y + face.z*t.z;
+        for (let k = q; k < q+3; k++) {
+          const v = faces[k], o = 3*v;
+          if (this.g.side[v] !== side || this.g.mob[v] < .08) continue;
+          const x = P[o]-point.x, y = P[o+1]-point.y, z = P[o+2]-point.z;
+          const along = x*t.x + y*t.y + z*t.z, sign = Math.sign(along), j = sign > 0 ? 1 : 0;
+          // A pad approaches a curved flank from the side. A steep flank can be one
+          // fingertip away along the skin while projecting only a few millimetres on the tangent.
+          if (Math.abs(along) < .2*span || facing < -.25 || .76*facing + sign*.65*lateral < .12) continue;
+          const depth = x*n.x + y*n.y + z*n.z;
+          const across2 = Math.max(0, x*x+y*y+z*z - along*along - depth*depth);
+          const score = (Math.hypot(along,depth)-span)**2 + 2*across2 + .16*depth*depth;
+          if (score >= best[j] || score > (.9*span)**2) continue;
+          const r = j ? .010 : .012;
+          best[j] = score;
+          pads[j] = { role: j ? 'index' : 'thumb', vertex: v, r, x0: P[o]+r*face.x, y0: P[o+1]+r*face.y, z0: P[o+2]+r*face.z,
+            ax: -face.x, ay: -face.y, az: -face.z, back: r, sign };
+        }
+      }
+      if (!pads[0] || !pads[1]) return null;
+      const [left, right] = pads;
+      const gap = (right.x0-left.x0)*t.x + (right.y0-left.y0)*t.y + (right.z0-left.z0)*t.z - left.r - right.r;
+      return gap >= .006 ? {pads, gap, t} : null;
+    };
+    let grasp = fit(hint);
+    if (!grasp) {
+      // Near the rim the original jaw axis may run into the fixed chest. Roll the
+      // hand up to 30 degrees to find two exposed contact patches on the mobile tissue.
+      const bx = n.y*hint.z-n.z*hint.y, by = n.z*hint.x-n.x*hint.z, bz = n.x*hint.y-n.y*hint.x;
+      for (const sine of [.5, -.5]) {
+        const cosine = Math.sqrt(1-sine*sine);
+        grasp = fit({x:cosine*hint.x+sine*bx, y:cosine*hint.y+sine*by, z:cosine*hint.z+sine*bz});
+        if (grasp) break;
+      }
+    }
+    if (!grasp) return false;
+    const {pads, gap, t} = grasp;
+
+    const pins = [], pressure = Float32Array.from(this.g.mob);
+    for (const i of this.lists[side]) {
+      const o = 3*i, x = P[o]-point.x, y = P[o+1]-point.y, z = P[o+2]-point.z;
+      // Tissue displaced here expands most easily in the free space between the pads.
+      pressure[i] *= 1 + (hand ? 2 : 12) * Math.exp(-(x*x + y*y + z*z)/(.8*span)**2);
+      let nearest;
+      for (const pad of pads) {
+        const a = 3*pad.vertex, d2 = (P[o]-P[a])**2 + (P[o+1]-P[a+1])**2 + (P[o+2]-P[a+2])**2;
+        if (d2 > (2.0*pad.r)**2) continue;
+        const f = Math.exp(-d2/(1.1*pad.r)**2);
+        const pin = { i, f, x0: P[o], y0: P[o+1], z0: P[o+2], pad, w: 0 };
+        if (!hand) pins.push(pin);
+        else if (!nearest || f > nearest.f) nearest = pin;
+      }
+      if (nearest) pins.push(nearest);
+    }
+    const support = Math.sqrt(this.kS[side > 0 ? 0 : 1]);
+    const anchor = hand?.anchor ?? at;
+    const reach = (tipRadius ? Math.min(STRETCH*this.span[anchor],.03+this.depth[anchor]*(1+this.lax)) : this.reach(anchor))/support;
+    let carry;
+    if(tipRadius) {
+      this.take(point.x,point.y,point.z,at);
+      carry=this.pins;
+    }
+    this.squeeze = { contacts: pads, normal: n, tangent: t, bitangent: grasp.up ?? {x:n.y*t.z-n.z*t.y, y:n.z*t.x-n.x*t.z, z:n.x*t.y-n.y*t.x}, center: point, wholeHand, pressure, side, pins, carry,
+      travel: tipRadius ? .007 : hand ? Math.min(.018, .24*gap, .55*reach) : Math.min(.40*gap, .50*this.reach(at))/support,
+      indent: tipRadius ? 0 : Math.min(.008, .22*this.depth[anchor])/support, reach };
+    this.pusher = null;
+    this.pins = carry ? [...carry,...pins] : pins;
+    this.squeezeTo(0, 0, 0, 0);
+    return true;
+  }
+  squeezeTo(dx, dy, dz, amount) {
+    const s = this.squeeze;
+    if (!s) return;
+    const strength = Math.max(0, Math.min(1, amount)), d = Math.hypot(dx,dy,dz);
+    const drag = d ? s.reach*Math.tanh(d/s.reach)/d : 1;
+    s.amount = strength;
+    if(s.carry){dx*=strength;dy*=strength;dz*=strength;}
+    for (const p of s.contacts) {
+      const inward = -p.sign*s.travel*strength, depth = s.indent*strength;
+      p.x = p.x0 + dx*drag + inward*s.tangent.x + depth*p.ax;
+      p.y = p.y0 + dy*drag + inward*s.tangent.y + depth*p.ay;
+      p.z = p.z0 + dz*drag + inward*s.tangent.z + depth*p.az;
+      if (p.role === 'palm') {
+        const lift = Math.min(.014, .34*s.reach)*strength;
+        p.x += lift*s.bitangent.x; p.y += lift*s.bitangent.y; p.z += lift*s.bitangent.z;
+      }
+    }
+    if (s.wholeHand) {
+      // As neighboring fingers curl, their soft pads meet rather than passing through each other.
+      for (let j = 1; j < s.contacts.length; j++) for (let k = 0; k < j; k++) {
+        const a = s.contacts[k], b = s.contacts[j], x=b.x-a.x, y=b.y-a.y, z=b.z-a.z;
+        const d = Math.hypot(x,y,z), overlap = a.r+b.r+.0003-d;
+        if (overlap <= 0) continue;
+        const f = overlap/d, wb = b.role === 'palm' ? 0 : .5, wa = 1-wb;
+        a.x -= wa*f*x; a.y -= wa*f*y; a.z -= wa*f*z;
+        b.x += wb*f*x; b.y += wb*f*y; b.z += wb*f*z;
+      }
+    }
+    for (const p of s.contacts) { p.commandX=p.x; p.commandY=p.y; p.commandZ=p.z; }
+    // Static friction in each pad's footprint carries the same piece of skin during a drag.
+    for (const p of s.pins) {
+      p.x = p.x0 + p.pad.x-p.pad.x0; p.y = p.y0 + p.pad.y-p.pad.y0; p.z = p.z0 + p.pad.z-p.pad.z0;
+      p.w = .58 * strength * p.f;
+    }
+    if(s.carry) this.carryFromPads(s);
+    this.wake(.5);
+  }
+  carryFromPads(s) {
+    const [a,b]=s.contacts,strength=s.amount*Math.min(a.friction??1,b.friction??1);
+    this.draw((a.x-a.x0+b.x-b.x0)*.5,(a.y-a.y0+b.y-b.y0)*.5,(a.z-a.z0+b.z-b.z0)*.5,s.carry,true);
+    for(const pin of s.carry) pin.w*=strength;
+  }
+  setHandPose(solvedPads, contact) {
+    const s=this.squeeze;
+    if (!s) return;
+    s.surfaceContact=contact;
+    if (!solvedPads) return;
+    for (let i=0;i<s.contacts.length;i++) {
+      const pad=s.contacts[i], actual=solvedPads[i];
+      // Off-target tangential motion or lifting away loses traction. A pad
+      // pressing farther into deformable tissue still carries the contact patch.
+      const dx=actual.x-pad.commandX,dy=actual.y-pad.commandY,dz=actual.z-pad.commandZ;
+      const inward=Math.max(0,dx*pad.ax+dy*pad.ay+dz*pad.az);
+      const miss2=Math.max(0,dx*dx+dy*dy+dz*dz-inward*inward);
+      pad.friction=Math.max(0,1-miss2/(2*pad.r)**2);
+      pad.x=actual.x; pad.y=actual.y; pad.z=actual.z;
+    }
+    for (const p of s.pins) {
+      p.x=p.x0+(p.pad.x-p.pad.x0); p.y=p.y0+(p.pad.y-p.pad.y0); p.z=p.z0+(p.pad.z-p.pad.z0);
+      p.w=.58*s.amount*p.f*p.pad.friction;
+    }
+    if(s.carry) this.carryFromPads(s);
+  }
+  endSqueeze() {
+    if (!this.squeeze) return;
+    this.pins = null;
+    this.squeeze = null; this.wake();
+  }
+  // support per side: 1 = in the bra, 0 = natural
+  setSupport(sR, sL, init) {
+    if (!init && Math.abs(sR - this.sup[0]) < 1e-4 && Math.abs(sL - this.sup[1]) < 1e-4) return false;
+    this.sup[0] = sR; this.sup[1] = sL; const hold = HOLD[0] + HOLD[1] * (this.g.lax ?? .5); this.kS[0] = 1 + hold * sR; this.kS[1] = 1 + hold * sL; // cups carry part of the load, most of it for a lax breast
+    const { restN, restS, side, n } = this.g, R = this.restL;
+    for (let i = 0; i < n; i++) {
+      const s = side[i] > 0 ? sR : sL, o = 3 * i;
+      R[o] = restS[o] + (restN[o] - restS[o]) * (1 - s);
+      R[o + 1] = restS[o + 1] + (restN[o + 1] - restS[o + 1]) * (1 - s);
+      R[o + 2] = restS[o + 2] + (restN[o + 2] - restS[o + 2]) * (1 - s);
+    }
+    this.restVolume = { 1: this.volume(1, R, this.origin[1]), [-1]: this.volume(-1, R, this.origin[-1]) };
+    // everything that is not simulated simply follows the rest shape
+    const L = this.local, D = this.disp;
+    for (let i = 0; i < n; i++) if (!(this.g.mob[i] > 0)) { const o = 3 * i; L[o] = R[o]; L[o + 1] = R[o + 1]; L[o + 2] = R[o + 2]; D[o] = D[o + 1] = D[o + 2] = 0; }
+    if (init) {
+      this.local.set(R); this.disp.fill(0);
+    }
+    this.awake = Math.max(this.awake, 1.5);
+    return true;
+  }
+  place(M) { // teleport to rest
+    this.endSqueeze();
+    this.toWorld(M); this.pos.set(this.restW); this.prev.set(this.restW);
+    this.local.set(this.restL); this.disp.fill(0); this.creep.fill(0);
+  }
+  toWorld(M) {
+    const e = M.elements, R = this.restL, W = this.restW;
+    const run = list => { for (const i of list) { const o = 3 * i, x = R[o], y = R[o + 1], z = R[o + 2];
+      W[o] = e[0] * x + e[4] * y + e[8] * z + e[12]; W[o + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]; W[o + 2] = e[2] * x + e[6] * y + e[10] * z + e[14]; } };
+    run(this.active); run(this.statics);
+  }
+  wake(t = 2.5) { this.awake = Math.max(this.awake, t); }
+  step(dt, M) {
+    if (this.awake <= 0) return false;
+    this.awake -= dt;
+    this.toWorld(M);
+    this.squeeze?.surfaceContact?.prepareTissue(this,M);
+    // Viscoelastic tissue: a held deformation partly sets in (creep) and recovers slowly after release.
+    // The elastic target is the rest shape shifted by a share of that set.
+    const R0 = this.restW, T = this.restT, C = this.creep, m = M.elements, SET = .35;
+    for (const i of this.statics) { const o = 3 * i; T[o] = R0[o]; T[o + 1] = R0[o + 1]; T[o + 2] = R0[o + 2]; }
+    for (const i of this.active) { const o = 3 * i, x = C[o], y = C[o + 1], z = C[o + 2];
+      // Only tissue acquires a viscous set. The cup spring pulls towards the
+      // original supported pose; its parallel stiffness divides the equilibrium offset.
+      const fraction = SET / this.kS[this.g.side[i] > 0 ? 0 : 1];
+      T[o] = R0[o] + fraction * (m[0] * x + m[4] * y + m[8] * z);
+      T[o + 1] = R0[o + 1] + fraction * (m[1] * x + m[5] * y + m[9] * z);
+      T[o + 2] = R0[o + 2] + fraction * (m[2] * x + m[6] * y + m[10] * z);
+    }
+    const P = this.pos, Q = this.prev, W = T, k = this.k, mob = this.g.mob;
+    for (const i of this.statics) { const o = 3 * i; P[o] = Q[o] = W[o]; P[o + 1] = Q[o + 1] = W[o + 1]; P[o + 2] = Q[o + 2] = W[o + 2]; }
+    const dt2 = dt * dt, rate = this.rate, give = this.give, side = this.g.side, kS = this.kS;
+    const handPinch=this.squeeze?.surfaceContact && !this.squeeze.wholeHand;
+    const heldDamping=handPinch?Math.exp(-52*dt):1;
+    let vmax = 0;
+    for (const i of this.active) {
+      const o = 3 * i, hold = kS[side[i] > 0 ? 0 : 1], damp = Math.exp(-dt * rate[i] * Math.sqrt(hold)) * (handPinch && side[i]===this.squeeze.side ? heldDamping : 1);
+      // skin is a J-curve: slack at first, then taut. Past its reach the pull back climbs steeply.
+      const ex = P[o] - W[o], ey = P[o + 1] - W[o + 1], ez = P[o + 2] - W[o + 2], lim = .012 + .6 * give[i];
+      const kk = Math.min(.5, k[i] * hold * dt2 * (1 + (ex * ex + ey * ey + ez * ez) / (lim * lim)));
+      for (let c = 0; c < 3; c++) {
+        const x = P[o + c], v = (x - Q[o + c]) * damp;
+        Q[o + c] = x; P[o + c] = x + v + (W[o + c] - x) * kk;
+        const av = Math.abs(v); if (av > vmax) vmax = av;
+      }
+    }
+    this.speed = vmax / dt;
+    const origins = {}; const e = M.elements;
+    for (const s of [1, -1]) { const [x, y, z] = this.origin[s]; origins[s] = [e[0] * x + e[4] * y + e[8] * z + e[12], e[1] * x + e[5] * y + e[9] * z + e[13], e[2] * x + e[6] * y + e[10] * z + e[14]]; }
+    const grip = this.grip; if (this.gripped) { grip.fill(0); this.gripped = false; }
+    let tilted = 0, drop = null;
+    if (this.pins?.length && (!this.squeeze || this.squeeze.carry)) { // how far the hand has carried its handful off the line it hangs on (drawing it straight down only tightens it)
+      let ws = 0, ux = 0, uy = 0, uz = 0, gx = 0, gy = 0, gz = 0;
+      for (const p of this.pins) { grip[p.i] = Math.min(1, 2 * p.w); ws += p.w; ux += p.w * (p.x - p.x0); uy += p.w * (p.y - p.y0); uz += p.w * (p.z - p.z0); gx += p.w * p.x0; gy += p.w * p.y0; gz += p.w * p.z0; }
+      this.gripped = true; tilted = this.g.side[this.pins[0].i];
+      if (ws > 0) { const O = origins[tilted], off = Math.hypot(ux, Math.max(0, uy), uz) / ws, arm = Math.hypot(gx / ws - O[0], gy / ws - O[1], gz / ws - O[2]);
+        const ax = (gx + ux) / ws - O[0], ay = (gy + uy) / ws - O[1], az = (gz + uz) / ws - O[2]; // the line of pull: chest to fingers
+        drop = { k: SAG * off / Math.hypot(arm, off), O, ax, ay, az, inv: 1 / (ax * ax + ay * ay + az * az + 1e-9) }; }
+    }
+    const { ea, eb, es, ek } = this;
+    for (let it = 0; it < 4; it++) {
+      for (let q = 0; q < ea.length; q++) {
+        const e2 = it & 1 ? ea.length - 1 - q : q, a = ea[e2], b = eb[e2], wa = mob[a], wb = mob[b], w = wa + wb;
+        if (w === 0) continue;
+        // match the displacement of neighbours (linear, so compression never buckles)
+        const i = 3 * a, j = 3 * b, c = es[e2] * ek[e2] / w;
+        const dx = (P[j] - W[j]) - (P[i] - W[i]), dy = (P[j + 1] - W[j + 1]) - (P[i + 1] - W[i + 1]), dz = (P[j + 2] - W[j + 2]) - (P[i + 2] - W[i + 2]);
+        P[i] += c * wa * dx; P[i + 1] += c * wa * dy; P[i + 2] += c * wa * dz;
+        P[j] -= c * wb * dx; P[j + 1] -= c * wb * dy; P[j + 2] -= c * wb * dz;
+      }
+      if (it === 3) {
+        for (const sd of [1, -1]) {
+          this.shapeMatch(this.lists[sd], sd, this.matchA, this.matchB, sd === tilted ? drop : null);
+          if (this.knot) this.shapeMatch(this.knot[sd], 2 * sd, .7, 0, null);
+        }
+      }
+      const free = this.pusher || this.squeeze ? this.pressureMobility : mob;
+      if (free !== mob) free.set(this.squeeze?.pressure ?? mob);
+      if (this.pins) for (const p of this.pins) {
+        const o = 3 * p.i, w = p.w * mob[p.i];
+        P[o] += (p.x - P[o]) * w; P[o + 1] += (p.y - P[o + 1]) * w; P[o + 2] += (p.z - P[o + 2]) * w;
+      }
+      this.contacts(e, free);
+      for (const sd of [1, -1]) this.solveVolume(sd, origins[sd], this.restVolume[sd], it === 3 ? 1 : .6, free);
+      if (it === 3) {
+        this.contacts(e, free);
+        // Under two closed pads a large pressure step can cross a finger and
+        // reverse on the next frame. Recover the volume in bounded increments;
+        // recalculate free tissue after every contact, including at the rim.
+        if(handPinch){
+          const side=this.squeeze.side;
+          for(let pass=0;pass<12;pass++){
+            free.set(this.squeeze.pressure);this.contacts(e,free);
+            const remaining=this.solveVolume(side,origins[side],this.restVolume[side],1,free);
+            this.contacts(e,free);if(remaining<.0000004)break;
+          }
+        }
+        // Six simultaneous contacts leave less free surface, especially on thin supported tissue.
+        if (this.squeeze?.wholeHand) {
+          const side = this.squeeze.side;
+          this.solveVolume(side, origins[side], this.restVolume[side], 1, free);
+          this.contacts(e, free);
+        }
+      }
+    }
+    // back to body space for rendering
+    const inv = this.inv || (this.inv = new Float64Array(16));
+    invertRigid(e, inv);
+    const L = this.local, D = this.disp, R = this.restL;
+    for (const i of this.active) {
+      const o = 3 * i, x = P[o], y = P[o + 1], z = P[o + 2];
+      L[o] = inv[0] * x + inv[4] * y + inv[8] * z + inv[12]; L[o + 1] = inv[1] * x + inv[5] * y + inv[9] * z + inv[13]; L[o + 2] = inv[2] * x + inv[6] * y + inv[10] * z + inv[14];
+      D[o] = L[o] - R[o]; D[o + 1] = L[o + 1] - R[o + 1]; D[o + 2] = L[o + 2] - R[o + 2];
+    }
+    const set = 1 - Math.exp(-dt / 1.2); let cmax = 0;
+    for (const i of this.active) { const o = 3 * i; for (let c = 0; c < 3; c++) { C[o + c] += (D[o + c] - C[o + c]) * set; const a = Math.abs(C[o + c]); if (a > cmax) cmax = a; } }
+    if (cmax > .0003) this.awake = Math.max(this.awake, .3); // keep running while the set is still relaxing
+    if (this.pins || this.pusher || this.speed > .004) this.awake = Math.max(this.awake, .6);
+    return true;
+  }
+  // Müller-style shape matching over a set of particles (a whole breast, or its areola): the best rotation
+  // (+ beta of affine stretch) of the rest shape pulls every particle, so a local pull moves the whole
+  // set instead of folding the surface over itself. key: which remembered rotation to refine.
+  // drop: tissue hangs. At rest its weight is already in the shape; once a hand has carried the breast off the
+  // line it hangs on, the skin above the line of pull is taut and whatever lies under it, held neither by
+  // the ribs nor by the fingers, pools downward by a share (drop.k) of its give.
+  shapeMatch(L, key, alpha, beta, drop) {
+    const P = this.pos, W = this.restT, mob = this.g.mob, mass = this.mass;
+    if (L.length < 4) return;
+    let m = 0, cx = 0, cy = 0, cz = 0, rx = 0, ry = 0, rz = 0;
+    for (const i of L) { const w = mass[i], o = 3 * i; m += w; cx += w * P[o]; cy += w * P[o + 1]; cz += w * P[o + 2]; rx += w * W[o]; ry += w * W[o + 1]; rz += w * W[o + 2]; }
+    if (m === 0) return;
+    cx /= m; cy /= m; cz /= m; rx /= m; ry /= m; rz /= m;
+    const A = [0, 0, 0, 0, 0, 0, 0, 0, 0], Q = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (const i of L) {
+      const w = mass[i], o = 3 * i, p = [P[o] - cx, P[o + 1] - cy, P[o + 2] - cz], q = [W[o] - rx, W[o + 1] - ry, W[o + 2] - rz];
+      for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) { A[3 * a + b] += w * p[a] * q[b]; Q[3 * a + b] += w * q[a] * q[b]; }
+    }
+    const R = extractRotation(A, (this.smQ ??= {})[key] ??= [0, 0, 0, 1]);
+    const Lin = beta > 0 ? mat3mul(A, mat3inv(Q)) : R; // affine share keeps some squash and stretch
+    const G = R.map((v, k) => v * (1 - beta) + Lin[k] * beta);
+    const give = this.give, grip = this.grip;
+    for (const i of L) {
+      const o = 3 * i, q0 = W[o] - rx, q1 = W[o + 1] - ry, q2 = W[o + 2] - rz, k = alpha * mob[i];
+      P[o] += (cx + G[0] * q0 + G[1] * q1 + G[2] * q2 - P[o]) * k;
+      let gy = cy + G[3] * q0 + G[4] * q1 + G[5] * q2;
+      if (drop) { const O = drop.O, t = Math.min(1, Math.max(0, ((P[o] - O[0]) * drop.ax + (P[o + 1] - O[1]) * drop.ay + (P[o + 2] - O[2]) * drop.az) * drop.inv));
+        const under = Math.min(1, Math.max(0, .5 + (O[1] + t * drop.ay - P[o + 1]) / .04)); gy -= drop.k * under * give[i] * mob[i] * (1 - grip[i]); }
+      P[o + 1] += (gy - P[o + 1]) * k;
+      P[o + 2] += (cz + G[6] * q0 + G[7] * q1 + G[8] * q2 - P[o + 2]) * k;
+    }
+  }
+  // the chest wall and the midline: tissue may be pressed flat but never through the
+  // ribcage or into the other breast
+  contacts(e, free) {
+    const P = this.pos, B = this.g.base, N = this.g.baseN, side = this.g.side;
+    const surfaceContact=this.squeeze?.surfaceContact;
+    if (surfaceContact) surfaceContact.project(P,this.active,null,0,free);
+    const pads = this.squeeze?.contacts, count = this.pusher ? 1 : pads?.length ?? 0;
+    const xX = e[0], xY = e[1], xZ = e[2], ox = e[12], oy = e[13], oz = e[14];
+    for (const i of this.active) {
+      const o = 3 * i, bx = B[o], by = B[o + 1], bz = B[o + 2], nx = N[o], ny = N[o + 1], nz = N[o + 2];
+      const wx = e[0] * bx + e[4] * by + e[8] * bz + ox, wy = e[1] * bx + e[5] * by + e[9] * bz + oy, wz = e[2] * bx + e[6] * by + e[10] * bz + oz;
+      const mx = e[0] * nx + e[4] * ny + e[8] * nz, my = e[1] * nx + e[5] * ny + e[9] * nz, mz = e[2] * nx + e[6] * ny + e[10] * nz;
+      const W = this.restW, rest = (W[o] - wx) * mx + (W[o + 1] - wy) * my + (W[o + 2] - wz) * mz;
+      // squashes to 15% of its depth at most; tissue that already lies on the ribs stays where it rests
+      const d = (P[o] - wx) * mx + (P[o + 1] - wy) * my + (P[o + 2] - wz) * mz - (rest > 0 ? .15 * rest : rest); // lazy: own-base plane only; a hanging breast swung hard sideways can still pass into the flank -> collide with the whole torso
+      if (d < 0) { P[o] -= d * mx; P[o + 1] -= d * my; P[o + 2] -= d * mz; }
+      for (let j = 0; j < count; j++) {
+        if (pads && side[i] !== this.squeeze.side) break;
+        const { x, y, z, r, ax, ay, az, back } = this.pusher ?? pads[j];
+        const dx = P[o] - x, dy = P[o + 1] - y, dz = P[o + 2] - z;
+        const t = dx * ax + dy * ay + dz * az, dist2 = dx * dx + dy * dy + dz * dz;
+        if (pads && dist2 > r*r) {
+          // A vertex just outside the pad cannot accept an entire pressure
+          // correction. Fade its compliance across the edge of the pad.
+          const band=.16*r;
+          if (dist2 < (r+band)**2) free[i]*=(Math.sqrt(dist2)-r)/band;
+          continue;
+        }
+        const radial2 = dist2 - t * t;
+        if (radial2 < r * r && t > -back) {
+          const along = Math.sqrt(r * r - radial2) - t;
+          if (along >= -.00001) free[i] = 0; // pressure must expand the free surface
+          if (along > 0) {
+            // Slide around the rounded tip. Recover the approach side for a fast pointer.
+            const radial = t > 0 || (pads && dist2 > 1e-14);
+            const scale = radial ? r / Math.sqrt(dist2) - 1 : 0;
+            let sx = radial ? dx * scale : along * ax;
+            let sy = radial ? dy * scale : along * ay;
+            let sz = radial ? dz * scale : along * az;
+            const clearance = Math.max(0, d);
+            if (clearance + sx * mx + sy * my + sz * mz < 0) {
+              // At both contacts the point slides to the circle where fingertip meets chest wall.
+              const dot = dx * mx + dy * my + dz * mz, plane = dot - clearance;
+              const tx = dx - dot * mx, ty = dy - dot * my, tz = dz - dot * mz;
+              const tangent2 = tx * tx + ty * ty + tz * tz;
+              const slide = Math.sqrt(Math.max(0, r * r - plane * plane) / Math.max(1e-16, tangent2)) - 1;
+              sx = slide * tx - clearance * mx; sy = slide * ty - clearance * my; sz = slide * tz - clearance * mz;
+            }
+            P[o] += sx; P[o + 1] += sy; P[o + 2] += sz;
+          }
+        }
+      }
+      const m = side[i] * ((P[o] - ox) * xX + (P[o + 1] - oy) * xY + (P[o + 2] - oz) * xZ) - .003;
+      if (m < 0 && side[i] * this.restL[o] > .008) { const f = -m * side[i]; P[o] += f * xX; P[o + 1] += f * xY; P[o + 2] += f * xZ; }
+    }
+  }
+  volume(s, X, O) {
+    const t = this.tris[s]; let V = 0;
+    for (let q = 0; q < t.length; q += 3) {
+      const a = 3 * t[q], b = 3 * t[q + 1], c = 3 * t[q + 2];
+      const ax = X[a] - O[0], ay = X[a + 1] - O[1], az = X[a + 2] - O[2];
+      const bx = X[b] - O[0], by = X[b + 1] - O[1], bz = X[b + 2] - O[2];
+      const cx = X[c] - O[0], cy = X[c + 1] - O[1], cz = X[c + 2] - O[2];
+      V += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+    }
+    return V / 6;
+  }
+  solveVolume(s, O, V0, stiff, mob = this.g.mob) {
+    const t = this.tris[s], P = this.pos, G = this.grad, vs = this.vset[s];
+    for (const i of vs) { const o = 3 * i; G[o] = G[o + 1] = G[o + 2] = 0; }
+    let V = 0;
+    for (let q = 0; q < t.length; q += 3) {
+      const a = 3 * t[q], b = 3 * t[q + 1], c = 3 * t[q + 2];
+      const ax = P[a] - O[0], ay = P[a + 1] - O[1], az = P[a + 2] - O[2];
+      const bx = P[b] - O[0], by = P[b + 1] - O[1], bz = P[b + 2] - O[2];
+      const cx = P[c] - O[0], cy = P[c + 1] - O[1], cz = P[c + 2] - O[2];
+      const bcx = by * cz - bz * cy, bcy = bz * cx - bx * cz, bcz = bx * cy - by * cx;
+      V += ax * bcx + ay * bcy + az * bcz;
+      G[a] += bcx; G[a + 1] += bcy; G[a + 2] += bcz;
+      G[b] += cy * az - cz * ay; G[b + 1] += cz * ax - cx * az; G[b + 2] += cx * ay - cy * ax;
+      G[c] += ay * bz - az * by; G[c + 1] += az * bx - ax * bz; G[c + 2] += ax * by - ay * bx;
+    }
+    V /= 6;
+    let den = 0;
+    // Uniform internal pressure gives equal normal motion per unit of mobile surface.
+    // The dual area from the volume gradient keeps densely tessellated regions in balance.
+    for (const i of vs) {
+      const o = 3 * i, gx = G[o], gy = G[o + 1], gz = G[o + 2];
+      const area6 = Math.sqrt(gx * gx + gy * gy + gz * gz);
+      const scale = area6 > 1e-12 ? mob[i] / area6 : 0;
+      den += mob[i] * area6 / 6;
+      G[o] = gx * scale; G[o + 1] = gy * scale; G[o + 2] = gz * scale;
+    }
+    const residual=Math.abs(V0-V);if (den < 1e-12) return residual;
+    const length = (V0 - V) * stiff / den;
+    const grip=this.squeeze;
+    const cap=grip?.surfaceContact && !grip.wholeHand && grip.side===s ? .30*Math.min(grip.contacts[0].r,grip.contacts[1].r) : Infinity;
+    for (const i of vs) {
+      const o = 3 * i;
+      const limit=cap/Math.max(1e-6,mob[i]),step=Math.max(-limit,Math.min(limit,length));
+      P[o]+=step*G[o];P[o+1]+=step*G[o+1];P[o+2]+=step*G[o+2];
+    }
+    return residual;
+  }
+}
+
+// Build smooth contact normals over the live surface. The grip follows the selected breast as a
+// whole; a click near its rim still cups the lobe rather than gathering a small patch on the ribs.
+function handSurface(soft, side, hit, approach) {
+  const P = soft.pos, faces = soft.tris[side], tip = 3*soft.g.tip[side];
+  const cx = .75*P[tip] + .25*hit.x, cy = .75*P[tip+1] + .25*hit.y, cz = .75*P[tip+2] + .25*hit.z;
+  const volume = Math.abs(soft.restVolume[side] - soft.volume(side, soft.g.base, soft.origin[side]));
+  const span = Math.min(.067, Math.max(.038, Math.cbrt(1.5*volume/Math.PI)));
+  const N = soft.grad; // shared solver scratch, consumed before the next physics step
+  for (const i of soft.vset[side]) { const o = 3*i; N[o] = N[o+1] = N[o+2] = 0; }
+  for (let q = 0; q < faces.length; q += 3) {
+    const a = 3*faces[q], b = 3*faces[q+1], c = 3*faces[q+2];
+    const ux=P[b]-P[a], uy=P[b+1]-P[a+1], uz=P[b+2]-P[a+2];
+    const vx=P[c]-P[a], vy=P[c+1]-P[a+1], vz=P[c+2]-P[a+2];
+    const nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
+    for (let k=q; k<q+3; k++) { const o=3*faces[k]; N[o]+=nx; N[o+1]+=ny; N[o+2]+=nz; }
+  }
+  let anchor = soft.g.tip[side], nearest = Infinity, nx = 0, ny = 0, nz = 0;
+  const surface = [];
+  for (const i of soft.lists[side]) {
+    if (soft.g.mob[i] < .05) continue;
+    const o = 3*i, x=P[o], y=P[o+1], z=P[o+2], dx=x-cx, dy=y-cy, dz=z-cz;
+    const d2=dx*dx+dy*dy+dz*dz;
+    if (d2 > (.14)**2) continue;
+    if (d2 < nearest) { nearest=d2; anchor=i; }
+    const normal=unit(N[o],N[o+1],N[o+2]);
+    if (!normal) continue;
+    surface.push({ vertex:i, x,y,z, normal });
+    const w = Math.exp(-d2/(.72*span)**2);
+    nx += w*N[o]; ny += w*N[o+1]; nz += w*N[o+2];
+  }
+  const smooth = unit(nx,ny,nz) ?? approach, o=3*anchor;
+  return { surface, span, anchor, center:{x:P[o],y:P[o+1],z:P[o+2]},
+    normal: unit(.73*smooth.x+.27*approach.x,.73*smooth.y+.27*approach.y,.73*smooth.z+.27*approach.z) ?? approach };
+}
+
+// Four fingertip lanes follow the outside flank, the thumb opposes them on the other side,
+// and the heel of the palm bears against the lower surface. Finger pitch and reach stay hand-sized.
+function fitHand({surface, span, center, normal:n}, t) {
+  const up = {x:n.y*t.z-n.z*t.y, y:n.z*t.x-n.x*t.z, z:n.x*t.y-n.y*t.x};
+  if (up.y < 0) { up.x *= -1; up.y *= -1; up.z *= -1; }
+  const pitch = Math.min(.020, Math.max(.015,.38*span));
+  const pads = [];
+  for (const [role,r,alongGoal,lane,reachFromPalm] of HAND_PADS) {
+    let best = Infinity, pad;
+    for (const v of surface) {
+      const x=v.x-center.x, y=v.y-center.y, z=v.z-center.z, m=v.normal;
+      const along=x*t.x+y*t.y+z*t.z, height=x*up.x+y*up.y+z*up.z, depth=x*n.x+y*n.y+z*n.z;
+      const facing=m.x*n.x+m.y*n.y+m.z*n.z, flank=m.x*t.x+m.y*t.y+m.z*t.z;
+      const palm=role==='palm', sign=palm ? 0 : Math.sign(alongGoal);
+      if (palm && height > -.2*pitch) continue;
+      if (!palm && pads.length >= 2 && height > pads[pads.length-1].height - .35*pitch) continue;
+      if (facing < -.3 || (!palm && (along*sign < .15*span || .64*facing+.77*sign*flank < -.05))) continue;
+      const arc = palm ? along : Math.sign(along)*Math.hypot(along, depth);
+      const score = (arc - alongGoal*span)**2 + 2.5*(height-lane*pitch)**2 + (palm ? .55 : .10)*depth*depth;
+      if (score >= best || score > (.78*span)**2) continue;
+      const x0=v.x+r*m.x, y0=v.y+r*m.y, z0=v.z+r*m.z;
+      if (pads.some(p => {
+        const distance = Math.hypot(x0-p.x0, y0-p.y0, z0-p.z0);
+        return p.vertex === v.vertex || distance < r+p.r+.0005 || (palm && distance > p.reachFromPalm);
+      })) continue;
+      best=score;
+      pad={role, r, vertex:v.vertex, x0,y0,z0, height, reachFromPalm, ax:-m.x, ay:-m.y, az:-m.z, back:r, sign};
+    }
+    if (!pad) return null;
+    pads.push(pad);
+  }
+  const [thumb,,middle] = pads;
+  const gap = (middle.x0-thumb.x0)*t.x + (middle.y0-thumb.y0)*t.y + (middle.z0-thumb.z0)*t.z - thumb.r-middle.r;
+  return gap > .015 ? {pads, gap, t, up} : null;
+}
+const HAND_PADS = [
+  ['thumb',.0115,-.94,.65,.093], ['index',.009,.84,1.5,.120], ['middle',.009,1.0,.5,.125],
+  ['ring',.0085,.94,-.5,.117], ['pinky',.0075,.73,-1.5,.100], ['palm',.022,-.24,-.95]
+];
+
+function unit(x, y, z) {
+  const length = Math.hypot(x, y, z);
+  return length > 1e-10 ? { x: x/length, y: y/length, z: z/length } : null;
+}
+
+const KMAX = 2600; // stiffness of skin that lies on the ribs
+const GIVE = [.2, .7, .5]; // give per metre of tissue depth: base, + softness, + laxity
+const STRETCH = .7; // how far skin stretches before it is taut, as a share of its length
+const SAG = .5; // share of its give that tissue carried off its hang line drops by
+const KSHEAR = 700; // tissue at least this stiff shears as one sheet with its neighbours
+const HOLD = [.5, 1]; // extra stiffness a bikini cup lends: base, + laxity
+
+export function invertRigid(e, o) { // rotation + translation (no scale)
+  o[0] = e[0]; o[1] = e[4]; o[2] = e[8]; o[3] = 0;
+  o[4] = e[1]; o[5] = e[5]; o[6] = e[9]; o[7] = 0;
+  o[8] = e[2]; o[9] = e[6]; o[10] = e[10]; o[11] = 0;
+  o[12] = -(o[0] * e[12] + o[4] * e[13] + o[8] * e[14]);
+  o[13] = -(o[1] * e[12] + o[5] * e[13] + o[9] * e[14]);
+  o[14] = -(o[2] * e[12] + o[6] * e[13] + o[10] * e[14]); o[15] = 1;
+  return o;
+}
+
+// rotation part of a 3x3 (row-major) by iterative quaternion refinement (Müller et al. 2016)
+export function extractRotation(A, q) {
+  for (let it = 0; it < 12; it++) {
+    const [x, y, z, w] = q;
+    const R = [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)];
+    // omega = sum_i r_i x a_i (columns) / (|sum r_i . a_i| + eps)
+    let ox = 0, oy = 0, oz = 0, d = 0;
+    for (let c = 0; c < 3; c++) {
+      const r = [R[c], R[3 + c], R[6 + c]], a = [A[c], A[3 + c], A[6 + c]];
+      ox += r[1] * a[2] - r[2] * a[1]; oy += r[2] * a[0] - r[0] * a[2]; oz += r[0] * a[1] - r[1] * a[0]; d += r[0] * a[0] + r[1] * a[1] + r[2] * a[2];
+    }
+    const inv = 1 / Math.max(Math.abs(d), Number.EPSILON); ox *= inv; oy *= inv; oz *= inv;
+    const ang = Math.hypot(ox, oy, oz); if (ang < 1e-9) break;
+    const h = ang / 2, s = Math.sin(h) / ang, dq = [ox * s, oy * s, oz * s, Math.cos(h)];
+    const n = [dq[3] * x + dq[0] * w + dq[1] * z - dq[2] * y, dq[3] * y - dq[0] * z + dq[1] * w + dq[2] * x, dq[3] * z + dq[0] * y - dq[1] * x + dq[2] * w, dq[3] * w - dq[0] * x - dq[1] * y - dq[2] * z];
+    const l = Math.hypot(...n); q[0] = n[0] / l; q[1] = n[1] / l; q[2] = n[2] / l; q[3] = n[3] / l;
+  }
+  const [x, y, z, w] = q;
+  return [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w), 2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w), 2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)];
+}
+function mat3mul(a, b) { const o = []; for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o.push(a[3 * r] * b[c] + a[3 * r + 1] * b[3 + c] + a[3 * r + 2] * b[6 + c]); return o; }
+function mat3inv(m) {
+  const [a, b, c, d, e, f, g, h, i] = m, A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C || 1e-12;
+  return [A / det, -(b * i - c * h) / det, (b * f - c * e) / det, B / det, (a * i - c * g) / det, -(a * f - c * d) / det, C / det, -(a * h - b * g) / det, (a * e - b * d) / det];
+}
+
+// Subdivision chords can pass inside a pad even when its simulated vertices are outside.
+export function projectFingerPads(P, fingers, vertices) {
+  const count = vertices ? vertices.length : P.length / 3;
+  for (const pad of fingers) {
+    const r = pad.r, r2 = r * r;
+    for (let i = 0; i < count; i++) {
+      const o = vertices ? 3 * vertices[i] : 3 * i;
+      const dx = P[o] - pad.x, dy = P[o+1] - pad.y, dz = P[o+2] - pad.z;
+      const d2 = dx*dx + dy*dy + dz*dz;
+      if (d2 >= r2) continue;
+      const axial = dx*pad.ax + dy*pad.ay + dz*pad.az;
+      if (axial > 0) {
+        const move = r / Math.sqrt(d2) - 1;
+        P[o] += dx*move; P[o+1] += dy*move; P[o+2] += dz*move;
+      } else {
+        const move = Math.sqrt(r2 - d2 + axial*axial) - axial;
+        P[o] += pad.ax*move; P[o+1] += pad.ay*move; P[o+2] += pad.az*move;
+      }
+    }
+  }
+}

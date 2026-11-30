@@ -1,0 +1,663 @@
+import {StockingRuns} from './stocking-runs.js';
+import * as THREE from 'three';
+import {catmullClark,applyRows} from './subdiv.js';
+import {accumulateNormals,closestSkinVertex,fitWornGarment,reach} from './human.js';
+import {applyStrainShader,measureStrain} from './strain.js';
+import {getLegCollider} from './bra.js';
+import {splitBriefSeams,refinedSeams} from './legwear-tear.js';
+import {HosieryPressure} from './hosiery-pressure.js';
+
+const loader=new THREE.TextureLoader(), maps=new Map();
+function texture(path,color=false) {
+  if(!maps.has(path)){
+    const tex=loader.load(path);if(color)tex.colorSpace=THREE.SRGBColorSpace;tex.anisotropy=8;maps.set(path,tex);
+  }
+  return maps.get(path);
+}
+function strongestParents(S,parent) {
+  return Uint32Array.from({length:S.n},(_,i)=>{
+    let best=S.rowStart[i];
+    for(let j=best+1;j<S.rowStart[i+1];j++)if(S.w[j]>S.w[best])best=j;
+    return parent[S.col[best]];
+  });
+}
+
+// Cross sections of the actual leg/hips. A sliding cuff follows these measured
+// circumferences; a free pull never changes the wearer's fitted coordinates.
+class BodySections {
+  constructor(layer,side,top) {
+    this.side=side;this.top=top;this.leg=Boolean(side);
+    const mark=layer.H.landmarks, limb=side>0?'left':'right';
+    this.hip=mark[limb+'Hip'].position;this.knee=mark[limb+'Knee'].position;this.ankle=mark[limb+'Ankle'].position;
+    // The named pelvis marker is on the sacrum. The two hip joint centres
+    // bracket an interior origin for waist contours, including the back.
+    this.pelvis=mark.leftHip.position.map((v,i)=>(v+mark.rightHip.position[i])*.5);
+    this.maxDrop=this.leg?Math.min(.30,(top-this.knee[1])+.067):layer.pantyhose?.095:.055;
+    this.low=top-(this.leg?.13+2*this.maxDrop:.065+1.9*this.maxDrop);
+    this.rows=Math.ceil((top+.015-this.low)/.004)+1;this.step=(top+.015-this.low)/(this.rows-1);
+    this.bins=96;this.radius=new Float32Array(this.bins*this.rows).fill(Infinity);
+    this.slip=new Float32Array(this.bins);
+    const P=layer.skin,center=new THREE.Vector2(),tau=2*Math.PI;
+    const cos=Array.from({length:this.bins},(_,i)=>Math.cos(tau*i/this.bins)),sin=cos.map((_,i)=>Math.sin(tau*i/this.bins));
+    const add=(row,ax,az,bx,bz)=>{
+      let a=Math.atan2(az,ax),span=Math.atan2(bz,bx)-a;
+      if(span>Math.PI)span-=tau;if(span< -Math.PI)span+=tau;
+      const first=Math.floor(Math.min(a,a+span)*this.bins/tau)-1,last=Math.ceil(Math.max(a,a+span)*this.bins/tau)+1;
+      const sx=bx-ax,sz=bz-az;
+      for(let i=first;i<=last;i++){
+        const k=(i%this.bins+this.bins)%this.bins,den=cos[k]*sz-sin[k]*sx;
+        if(Math.abs(den)<1e-10)continue;
+        const t=(ax*sz-az*sx)/den,u=(ax*sin[k]-az*cos[k])/den;
+        if(t>.014 && u>=-1e-7 && u<=1+1e-7)this.radius[row*this.bins+k]=Math.min(this.radius[row*this.bins+k],t);
+      }
+    };
+    for(const face of layer.H.faces3){
+      const a=3*face[0];
+      for(let k=1;k<face.length-1;k++){
+        const b=3*face[k],c=3*face[k+1];
+        if(side && side*(P[a]+P[b]+P[c])<0)continue;
+        const lo=Math.max(0,Math.ceil((Math.min(P[a+1],P[b+1],P[c+1])-this.low)/this.step));
+        const hi=Math.min(this.rows-1,Math.floor((Math.max(P[a+1],P[b+1],P[c+1])-this.low)/this.step));
+        for(let row=lo;row<=hi;row++){
+          const y=this.low+this.step*row;this.center(y,center);let xx,zz;
+          for(const [i,j] of [[a,b],[b,c],[c,a]]) {
+            if((P[i+1]<=y)===(P[j+1]<=y))continue;
+            const t=(y-P[i+1])/(P[j+1]-P[i+1]),x=P[i]+t*(P[j]-P[i])-center.x,z=P[i+2]+t*(P[j+2]-P[i+2])-center.y;
+            if(xx===undefined){xx=x;zz=z;}else {add(row,xx,zz,x,z);break;}
+          }
+        }
+      }
+    }
+    // Exact slices through coincident vertices can omit a ray at the seam.
+    const copy=this.radius.slice();
+    for(let k=0;k<this.radius.length;k++)if(!Number.isFinite(copy[k])){
+      const row=Math.floor(k/this.bins),col=k%this.bins;
+      for(let d=1;d<=this.bins;d++){
+        const near=[copy[row*this.bins+(col+d)%this.bins],copy[row*this.bins+(col-d+this.bins)%this.bins],
+          copy[Math.min(this.rows-1,row+d)*this.bins+col],copy[Math.max(0,row-d)*this.bins+col]].find(Number.isFinite);
+        if(near!==undefined){this.radius[k]=near;break;}
+      }
+    }
+    this.coarse=this.coordinates(layer.worn);this.fine=this.coordinates(layer.fineWorn);
+  }
+  center(y,out) {
+    if(!this.side)return out.set(this.pelvis[0],this.pelvis[2]);
+    const a=y>=this.knee[1]?this.knee:this.ankle,b=y>=this.knee[1]?this.hip:this.knee;
+    const t=(y-a[1])/(b[1]-a[1]);return out.set(a[0]+t*(b[0]-a[0]),a[2]+t*(b[2]-a[2]));
+  }
+  sample(y,k,frac) {
+    const row=THREE.MathUtils.clamp((y-this.low)/this.step,0,this.rows-1.0001),i=Math.floor(row)*this.bins+k,n=(k+1)%this.bins-k,t=row-Math.floor(row);
+    return (1-t)*(this.radius[i]*(1-frac)+this.radius[i+n]*frac)+t*(this.radius[i+this.bins]*(1-frac)+this.radius[i+this.bins+n]*frac);
+  }
+  coordinates(P) {
+    const info=[],center=new THREE.Vector2(),tau=2*Math.PI;
+    for(let i=0;i<P.length;i+=3){
+      const y=P[i+1];if(y<this.low || this.side*P[i]<0)continue;
+      this.center(y,center);const x=P[i]-center.x,z=P[i+2]-center.y,r=Math.hypot(x,z);if(r<.005)continue;
+      const u=((Math.atan2(z,x)/tau+1)%1)*this.bins,k=Math.floor(u),f=u-k;
+      const surface=this.sample(y,k,f);if(!Number.isFinite(surface))continue;
+      info.push({o:i,y,r,x:x/r,z:z/r,k,f,surface});
+    }
+    return info;
+  }
+  move(data,canonical,out,pos,prev,grabStart) {
+    const center=this.tmp ??= new THREE.Vector2();
+    for(const q of data){
+      const o=q.o, drop=this.slip[q.k]*(1-q.f)+this.slip[(q.k+1)%this.bins]*q.f;
+      const dist=this.top-q.y,zone=(this.leg?.095:.045)+1.9*drop;
+      const t=THREE.MathUtils.clamp(1-dist/zone,0,1),y=q.y-drop*t*t*(3-2*t);
+      if(t===0 && out[o]===canonical[o] && out[o+1]===q.y && out[o+2]===canonical[o+2])continue;
+      this.center(y,center);
+      const wavelength=this.leg?.018:.012,fold=Math.min(1,drop/.06)*Math.exp(-(((dist-.022)/(.042+.12*drop))**2));
+      const ridge=(this.leg?.006:.0038)*fold*(.6+.4*Math.cos(2*Math.PI*dist/wavelength+q.z));
+      const dy=Math.abs(q.y-y);
+      // The lower pelvis opens into two legs; a ray through the crotch can
+      // meet the opposite thigh. Limit changes to the local surface slope,
+      // then let the connected body-patch projection supply the exact fit.
+      const limit=(this.leg?1.05:.65)*dy;
+      const taper=THREE.MathUtils.clamp(this.sample(y,q.k,q.f)-q.surface,-limit,limit);
+      const r=q.r+taper+ridge;
+      const x=center.x+r*q.x,z=center.y+r*q.z;
+      if(pos){const dx=x-out[o],dy=y-out[o+1],dz=z-out[o+2];for(const p of [pos,prev,grabStart])if(p){p[o]+=dx;p[o+1]+=dy;p[o+2]+=dz;}}
+      out[o]=x;out[o+1]=y;out[o+2]=z;
+    }
+  }
+}
+
+// Transfer the thickness of still-worn fabric along the connected skin surface.
+// The rear cleft and the two inner thighs can share a viewing ray, but are
+// distinct surface patches. A depth buffer or a single pelvic radius loses this distinction.
+function layOver(outer,inner,innerPos) {
+  const H=outer.H,skin=outer.skin,N=outer.skinNormals,out=outer.overPos??=outer.finePos.slice();
+  out.set(outer.finePos);
+  const support=outer.layerDepth??=new Float32Array(H.n3);support.fill(0);
+  const queue=[],bottom=Math.min(...outer.tops)-.49;
+  for(let i=0;i<inner.fineSeed.length;i++){
+    const k=3*i;if(innerPos[k+1]<bottom)continue;
+    const v=inner.fineSeed[i],j=3*v,x=innerPos[k]-skin[j],y=innerPos[k+1]-skin[j+1],z=innerPos[k+2]-skin[j+2];
+    const d=x*N[j]+y*N[j+1]+z*N[j+2];
+    if(d<-.001 || d>.032 || x*x+y*y+z*z>.037**2)continue;
+    const height=d+.0021;
+    if(height>support[v]){if(support[v]===0)queue.push(v);support[v]=height;}
+  }
+  const {start,list}=H.vf3;
+  for(let i=0;i<queue.length;i++){
+    const v=queue[i],j=3*v,height=support[v];
+    for(let q=start[v];q<start[v+1];q++)for(const u of H.faces3[list[q]]){
+      if(u===v||support[u]>=height)continue;
+      const k=3*u,adjacent=height-.31*Math.hypot(skin[j]-skin[k],skin[j+1]-skin[k+1],skin[j+2]-skin[k+2]);
+      if(adjacent>support[u]+.00004){support[u]=adjacent;queue.push(u);}
+    }
+  }
+  for(let i=0;i<outer.fineSeed.length;i++){
+    const v=outer.fineSeed[i],depth=support[v];if(!depth)continue;
+    const k=3*i,j=3*v,x=out[k]-skin[j],y=out[k+1]-skin[j+1],z=out[k+2]-skin[j+2];
+    const lift=depth-(x*N[j]+y*N[j+1]+z*N[j+2]);if(lift<=0)continue;
+    out[k]+=lift*N[j];out[k+1]+=lift*N[j+1];out[k+2]+=lift*N[j+2];
+  }
+  outer.drawSurface(out);return out;
+}
+
+export class Legwear {
+  constructor(asset,shape,H,skin,normals) {
+    this.H=H;this.skin=skin;this.skinNormals=normals;this.hose=asset.category==='hosiery';this.briefs=asset.category==='briefs';this.lace=asset.alphaMode==='lace';
+    this.pantyhose=asset.waistband==='pelvis';this.legCuffs=this.hose&&!this.pantyhose;
+    const fitted=fitWornGarment(H,asset,shape);
+    const pattern=this.briefs?splitBriefSeams(asset,fitted):{asset,rest:fitted,seams:[]};
+    asset=this.asset=pattern.asset;this.seams=pattern.seams;this.rest=pattern.rest;
+    this.state='worn';this.tears=0;this.openSeams=new Set();this.damageFaces=new Set();this.grabVertex=-1;
+    this.mid=catmullClark(asset.n,asset.faces,asset.uvs);
+    this.fine=catmullClark(this.mid.n,this.mid.faces,this.mid.uvs);
+    const F=this.fine,n=asset.n;
+    this.fineSeams=!this.briefs?[]:refinedSeams(refinedSeams(this.seams,asset.faces,this.mid,n),this.mid.faces,F,this.mid.n);
+    this.seed=Uint32Array.from({length:n},(_,i)=>{
+      const j=9*i, b=asset.bind;let best=0;
+      for(let k=1;k<3;k++)if(b[j+3+k]>b[j+3+best])best=k;
+      return b[j+best];
+    });
+    this.correctSkin(this.rest,this.seed,Uint32Array.from({length:n},(_,i)=>i));
+    this.fineSeed=strongestParents(F,strongestParents(this.mid,this.seed));
+    this.pos=this.rest.slice();this.prev=this.rest.slice();this.offset=new Float32Array(3*n);
+    this.disp1=new Float32Array(3*this.mid.n);this.disp2=new Float32Array(3*F.n);
+    this.fineRest=applyRows(F,applyRows(this.mid,this.rest,new Float32Array(3*this.mid.n)),new Float32Array(3*F.n));
+    this.all=Uint32Array.from({length:F.n},(_,i)=>i);
+    this.fineNormals=new Float32Array(3*F.n);this.finePos=this.fineRest.slice();
+    this.strain=new Float32Array(n);this.strain1=new Float32Array(this.mid.n);this.strain2=new Float32Array(F.n);
+    this.accumulator=0;this.strainPeak=0;this.strainUniform={value:0};this.density={value:1};this.elapsed=0;
+    // Structural edges, shear diagonals and donor panel stitches share a rest-length solve.
+    const pairs=new Map();this.adj=Array.from({length:n},()=>[]);this.aliveVertex=new Uint8Array(n).fill(1);
+    const link=(a,b,stiff,face=-1,seam=0)=>{
+      if(a===b)return;
+      const key=Math.min(a,b)*n+Math.max(a,b);
+      if(pairs.has(key)){if(face>=0)pairs.get(key).faces.push(face);return;}
+      const i=3*a,j=3*b,length=Math.hypot(this.rest[i]-this.rest[j],this.rest[i+1]-this.rest[j+1],this.rest[i+2]-this.rest[j+2]);
+      const edge={a,b,length,stiff,faces:face<0?[]:[face],seam};pairs.set(key,edge);
+    };
+    asset.faces.forEach((f,fi)=>{for(let k=0;k<f.length;k++)link(f[k],f[(k+1)%f.length],.70,fi);if(f.length===4){link(f[0],f[2],.32,fi);link(f[1],f[3],.32,fi);}});
+    for(const [a,b] of asset.stitchPairs??[])link(a,b,.95);
+    for(const seam of this.seams)for(const [a,b] of seam.pairs)link(a,b,1,-1,seam.side);
+    this.edges=Array.from(pairs.values());
+    this.ea=Uint32Array.from(this.edges,e=>e.a);this.eb=Uint32Array.from(this.edges,e=>e.b);this.lengths=Float32Array.from(this.edges,e=>e.length);
+    this.broken=new Uint8Array(this.edges.length);this.rim=new Uint8Array(n);
+    this.relink();
+    this.mob=new Float32Array(n);this.falloff=new Float32Array(n);this.active=new Uint32Array(0);
+    const src=[],uv=[],index=[],key=new Map();
+    for(let fi=0;fi<F.faces.length;fi++){
+      const c=F.faces[fi].map((v,k)=>{
+        const t=F.uvs[fi][k],id=v+'|'+t[0]+'|'+t[1];let r=key.get(id);
+        if(r===undefined){r=src.length;key.set(id,r);src.push(v);uv.push(t[0],t[1]);}return r;
+      });
+      for(let j=1;j+1<c.length;j++)index.push(c[0],c[j],c[j+1]);
+    }
+    this.src=Uint32Array.from(src);const g=new THREE.BufferGeometry();
+    g.setAttribute('position',new THREE.BufferAttribute(new Float32Array(src.length*3),3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('normal',new THREE.BufferAttribute(new Float32Array(src.length*3),3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('uv',new THREE.BufferAttribute(Float32Array.from(uv),2));
+    g.setAttribute('aStrain',new THREE.BufferAttribute(new Float32Array(src.length),1).setUsage(THREE.DynamicDrawUsage));
+    g.setIndex(index);
+    if(this.hose) {
+      this.wholeIndex=g.index.array.slice();
+      g.setAttribute('aRun',new THREE.BufferAttribute(new Float32Array(src.length),1).setUsage(THREE.DynamicDrawUsage));
+    }
+    const blended=this.hose || asset.alphaMode==='sheer';
+    const m=new THREE.MeshPhysicalMaterial({ map:texture(asset.maps.diffuse,true),normalMap:asset.maps.normal?texture(asset.maps.normal):null,
+      normalScale:new THREE.Vector2(.68,.68), color:this.hose?'#22252a':'#ffffff',roughness:this.hose?.53:.79,sheen:this.hose?.42:.20,
+      sheenColor:this.hose?'#6e7584':'#d2d0ce',sheenRoughness:.65,side:THREE.FrontSide,transparent:blended,depthWrite:!blended,alphaTest:blended?.015:this.lace?.34:.11,alphaToCoverage:this.lace });
+    const hose=this.hose;
+    m.onBeforeCompile=shader=>{
+      applyStrainShader(shader,this.strainUniform);
+      shader.uniforms.uDensity=this.density;
+      shader.fragmentShader=shader.fragmentShader.replace('#include <common>','#include <common>\nuniform float uDensity;')
+        .replace('#include <map_fragment>',`#include <map_fragment>
+          vec2 yarn=vMapUv*vec2(340.0,570.0);
+          vec2 aa=1.0-smoothstep(vec2(.16),vec2(.57),fwidth(yarn));
+          vec2 thread=cos(6.2831853*yarn)*aa;
+          diffuseColor.rgb*=1.0+.055*thread.x+.035*thread.y;
+          ${hose?`diffuseColor.a=1.0-pow(max(0.0,1.0-diffuseColor.a),uDensity);
+            diffuseColor.a*=1.0-.28*clamp(vStrain,0.0,1.0);
+            if(uShowStrain>.5)diffuseColor.a=.96;`:''}`);
+    };
+    const surfaceShader=m.onBeforeCompile;
+    if(hose)m.onBeforeCompile=shader=>{surfaceShader(shader);this.runs.shader(shader);};
+    m.customProgramCacheKey=()=>hose?'hosiery-weave':'briefs-weave';
+    this.mesh=new THREE.Mesh(g,m);this.mesh.name=this.pantyhose?'Pantyhose':this.hose?'Hosiery':asset.label;
+    if(this.pantyhose)this.mesh.renderOrder=1;
+    this.mesh.castShadow=!this.hose;this.mesh.receiveShadow=true;this.mesh.frustumCulled=false;
+    this.dir=new THREE.Vector3();this.hand=new THREE.Vector3();this.localStart=new THREE.Vector3();this.worldStart=new THREE.Vector3();this.tmp=new THREE.Vector3();
+    this.setOpacity(.45);this.correctSkin(this.fineRest,this.fineSeed,this.all);this.finePos.set(this.fineRest);
+    this.joinSeams(this.fineRest);this.finePos.set(this.fineRest);
+    this.worn=this.rest.slice();this.fineWorn=this.fineRest.slice();
+    if(this.hose)this.runs=new StockingRuns(this);
+    this.restSeed=this.seed.slice();this.wornSeed=this.seed.slice();this.fineWornSeed=this.fineSeed.slice();this.sections=new Map();
+    this.tops=this.legCuffs?[-Infinity,-Infinity]:[-Infinity];
+    for(let i=0;i<n;i++){const side=this.legCuffs&&this.worn[3*i]<0?1:0;this.tops[side]=Math.max(this.tops[side],this.worn[3*i+1]);}
+    this.rawDrag=new THREE.Vector3();this.surfaceRevision=0;this.dirty=true;this.update();
+  }
+  joinSeams(P) {
+    for(const seam of this.fineSeams)if(!this.openSeams.has(seam.side))for(const [a,b] of seam.pairs)for(let k=0;k<3;k++){
+      const i=3*a+k,j=3*b+k;P[i]=P[j]=(P[i]+P[j])*.5;
+    }
+  }
+  relink() {
+    for(const list of this.adj)list.length=0;
+    this.aliveVertex.fill(0);this.rim.fill(0);
+    this.edges.forEach((e,i)=>{
+      const alive=e.faces.filter(f=>!this.damageFaces.has(f)).length;
+      this.broken[i]=Number(Boolean(e.seam && this.openSeams.has(e.seam) || e.faces.length && !alive));
+      if(this.broken[i])return;
+      this.adj[e.a].push([e.b,e.length]);this.adj[e.b].push([e.a,e.length]);this.aliveVertex[e.a]=this.aliveVertex[e.b]=1;
+      if(alive<e.faces.length)this.rim[e.a]=this.rim[e.b]=1;
+    });
+  }
+  drawRemainingFaces() {
+    if(this.hose)this.cuffRevision=(this.cuffRevision??0)+1;
+    if(this.runs)this.runs.reindex(this);
+  }
+  correctSkin(P,seeds,vertices,followers) {
+    const reference=this.cuffPressure&&(P===this.rest||P===this.fineRest);
+    const skin=reference?this.cuffPressure.base:this.skin,N=reference?this.cuffPressure.healthyNormals:this.skinNormals,H=this.H,clear=this.hose?.0015:this.briefs?.0021:.004;
+    for(const i of vertices){
+      const o=3*i,x=P[o],y=P[o+1],z=P[o+2],v=seeds[i]=closestSkinVertex(H,skin,x,y,z,seeds[i]),j=3*v;
+      const nx=N[j],ny=N[j+1],nz=N[j+2],gap=(x-skin[j])*nx+(y-skin[j+1])*ny+(z-skin[j+2])*nz;
+      if(gap<clear){
+        const d=clear-gap,dx=nx*d,dy=ny*d,dz=nz*d;P[o]+=dx;P[o+1]+=dy;P[o+2]+=dz;
+        if(followers)for(const a of followers){a[o]+=dx;a[o+1]+=dy;a[o+2]+=dz;}
+      }
+    }
+  }
+  setColor(color) {this.mesh.material.color.set(color==='print'?'#ffffff':color);}
+  setOpacity(value) {this.opacity=THREE.MathUtils.clamp(value,0,1);this.density.value=.30+2.75*this.opacity*this.opacity;}
+  setStrainVisible(on) {this.strainUniform.value=on?1:0;}
+  setVisible(on) {if(!on)this.redress();this.mesh.visible=on;}
+  applyCuffPressure(skin,healthy) {
+    if(!this.hose || !this.cuffPressure && !this.mesh.visible)return null;
+    if(!this.cuffPressure) {
+      const charts=this.tops.map((top,part)=>{
+        if(!this.sections.has(part))this.sections.set(part,new BodySections(this,this.legCuffs?(part?-1:1):0,top));
+        return this.sections.get(part);
+      });
+      this.cuffPressure=new HosieryPressure(this,healthy,charts);
+    }
+    this.updateSection();
+    return this.cuffPressure.apply(skin,healthy);
+  }
+  fitOver(briefs,belt) {
+    const under=briefs?.mesh.visible && briefs.state!=='detached' ? briefs:null;
+    const over=belt?.mesh.visible ? belt:null;
+    const last=this.layering;
+    if(last && last.under===under && last.over===over && last.a===under?.surfaceRevision &&
+       last.b===over?.surfaceRevision && last.c===this.surfaceRevision)return false;
+    if(last?.over && last.over!==over)last.over.drawSurface(last.over.finePos);
+    const sheet=under?layOver(this,under,under.finePos):this.finePos;
+    if(!under && last?.under)this.drawSurface(sheet);
+    if(over)layOver(over,this,sheet);
+    this.layering={under,over,a:under?.surfaceRevision,b:over?.surfaceRevision,c:this.surfaceRevision};return true;
+  }
+  redress() {
+    if(this.layering?.over)this.layering.over.drawSurface(this.layering.over.finePos);
+    this.layering=null;
+    this.state='worn';this.grabVertex=-1;this.tears=0;
+    this.damageFaces.clear();this.openSeams.clear();this.runs?.reset();this.drawRemainingFaces();
+    if(this.mesh.material.side!==THREE.FrontSide){this.mesh.material.side=THREE.FrontSide;this.mesh.material.needsUpdate=true;}
+    for(const s of this.sections.values())s.slip.fill(0);
+    this.rest.set(this.worn);this.fineRest.set(this.fineWorn);this.seed.set(this.wornSeed);this.restSeed.set(this.wornSeed);this.fineSeed.set(this.fineWornSeed);this.lengthsAtRest();this.relink();
+    this.cuffPressure?.clearGarment();
+    this.cuff=null;this.changedSection=null;this.reset();
+  }
+  lengthsAtRest() {
+    const p=this.rest;
+    for(let k=0;k<this.edges.length;k++){const e=this.edges[k],a=3*e.a,b=3*e.b;e.length=this.lengths[k]=Math.hypot(p[a]-p[b],p[a+1]-p[b+1],p[a+2]-p[b+2]);}
+  }
+  reset() {
+    this.gripped=false;this.active=new Uint32Array(0);
+    const pressure=this.cuffPressure?.applied?this.cuffPressure:null;
+    this.pos.set(pressure?.coarseRest??this.rest);this.prev.set(this.pos);
+    this.mob.fill(0);this.accumulator=0;this.offset.fill(0);this.disp1.fill(0);this.disp2.fill(0);this.strain1.fill(0);
+    this.finePos.set(pressure?.fineRest??this.fineRest);this.strain2.fill(0);this.strainPeak=0;this.elapsed=0;this.dirty=true;this.update();
+  }
+  grab(worldPoint, hit) {
+    if(!this.mesh.visible)return false;
+    this.mesh.updateWorldMatrix(true,false);
+    const at=this.mesh.worldToLocal(this.localStart.copy(worldPoint));this.worldStart.copy(worldPoint);
+    let center=0, best=Infinity;
+    for(let i=0;i<this.asset.n;i++){if(!this.aliveVertex[i])continue;const o=3*i,d=(this.pos[o]-at.x)**2+(this.pos[o+1]-at.y)**2+(this.pos[o+2]-at.z)**2;if(d<best){best=d;center=i;}}
+    if(best>.06**2)return false;
+    this.pickPatch(center);
+    this.grabState=this.state;this.startedAtRim=this.runs?this.runs.grab(this,center,hit):Boolean(this.rim[center]);this.lastTear=0;
+    if(this.state==='detached')this.wakeFreeGrip();
+    const part=this.legCuffs&&this.worn[3*center]<0?1:0;
+    const high=this.tops[part]-this.worn[3*center+1] < (this.legCuffs?.078:.034);
+    this.cuff=high && (this.hose||this.briefs) && this.state!=='detached'?{part,center,top:this.tops[part],side:this.legCuffs?(part?-1:1):0}:null;
+    this.rawDrag.set(0,0,0);this.holdAge=0;this.gripped=true;this.elapsed=0;return true;
+  }
+  pickPatch(center) {
+    this.grabVertex=center;this.grabStart=this.pos.slice();
+    const radius=this.hose?.115:.135, pinWidth=this.hose?.019:.026;
+    const dist=new Float32Array(this.asset.n).fill(Infinity),queue=[[center,0]];dist[center]=0;
+    // lazy: a 13.5 cm neighbourhood, replace the sorted frontier with a heap for substantially denser control meshes.
+    while(queue.length){
+      queue.sort((a,b)=>b[1]-a[1]);const [v,d]=queue.pop();if(d>dist[v]+1e-7)continue;
+      for(const [other,length] of this.adj[v]){const next=d+length;if(next<=radius && next<dist[other]-1e-7){dist[other]=next;queue.push([other,next]);}}
+    }
+    const old=this.active;this.falloff.fill(0);const selected=[];
+    for(let i=0;i<dist.length;i++)if(dist[i]<radius){const f=1-dist[i]/radius;this.mob[i]=f*f*(3-2*f);this.falloff[i]=Math.exp(-((dist[i]/pinWidth)**2));selected.push(i);}
+    for(const i of old)if(dist[i]>=radius)selected.push(i);
+    this.active=Uint32Array.from(selected);this.localEdges=this.edges.filter((e,i)=>!this.broken[i]&&(this.mob[e.a]||this.mob[e.b]));
+    this.hemEdges=this.localEdges.filter(e=>e.length<.006 && e.stiff>=.7);
+    this.dyn1=reach(this.mid,this.mob);this.dyn2=reach(this.fine,this.dyn1.mask);
+    this.dir.fromArray(this.skinNormals,3*this.seed[center]).normalize();this.hand.set(0,0,0);
+  }
+  drag(worldOffset) {
+    if(!this.gripped)return;
+    const d=this.tmp.copy(this.worldStart).add(worldOffset);
+    this.rawDrag.copy(this.mesh.worldToLocal(d)).sub(this.localStart);
+    this.updateHand();
+  }
+  updateHand() {
+    this.hand.copy(this.rawDrag);
+    if(this.cuff?.section){
+      const c=this.cuff;this.hand.y+=c.section.slip[c.bin]-c.start[c.bin];
+      this.hand.y=Math.max(-.048,this.hand.y);
+    }
+    const len=this.hand.length(),limit=this.hose?.095:.125;
+    if(len>0)this.hand.multiplyScalar(limit*Math.tanh(len/limit)/len);
+    this.hand.addScaledVector(this.dir,.32*this.hand.length());
+  }
+  release() {this.gripped=false;this.cuff=null;this.elapsed=0;this.seed.set(this.restSeed);}
+  slideCuff(dt) {
+    this.holdAge+=dt;
+    const c=this.cuff,down=-this.rawDrag.y;
+    if(!c || this.holdAge<.18 || down<(this.legCuffs?.052:.041) || down<1.30*Math.abs(this.rawDrag.x))return;
+    if(!c.section) {
+      const chart=this.sections.get(c.part)??new BodySections(this,c.side,c.top);
+      this.sections.set(c.part,chart);c.section=chart;c.start=chart.slip.slice();
+      const v=chart.center(this.worn[3*c.center+1],new THREE.Vector2());
+      c.bin=Math.round(((Math.atan2(this.worn[3*c.center+2]-v.y,this.worn[3*c.center]-v.x)/(Math.PI*2)+1)%1)*chart.bins)%chart.bins;
+    }
+    const s=c.section, pull=down-(this.legCuffs?.029:.022),relax=1-Math.exp(-17*dt);let moved=false;
+    for(let i=0;i<s.bins;i++){
+      const around=.5+.5*Math.cos(2*Math.PI*(i-c.bin)/s.bins),spread=this.legCuffs?.72+.28*around:around**3;
+      const target=Math.min(s.maxDrop,c.start[i]+pull*spread);
+      const d=(target-s.slip[i])*relax;if(Math.abs(d)>.000014){s.slip[i]+=THREE.MathUtils.clamp(d,-.75*dt,.75*dt);moved=true;}
+    }
+    if(!moved)return;
+    s.move(s.coarse,this.worn,this.rest,this.pos,this.prev,this.grabStart);
+    const indices=s.coarseIndices??=Uint32Array.from(s.coarse,q=>q.o/3);
+    this.correctSkin(this.rest,this.restSeed,indices,[this.pos,this.prev,this.grabStart]);this.lengthsAtRest();
+    if(this.cuffPressure?.applied)for(const i of indices)for(let c=0;c<3;c++){
+      const k=3*i+c;this.cuffPressure.coarseRest[k]=this.rest[k]+this.cuffPressure.coarseOffset[k];
+    }
+    this.changedSection=s;this.cuffRevision=(this.cuffRevision??0)+1;this.updateHand();
+  }
+  shiftPattern(delta) {
+    const r=this.rest,p=this.pos,q=this.prev;
+    for(let i=0;i<r.length;i++){r[i]+=delta[i];p[i]+=delta[i];q[i]+=delta[i];if(this.grabStart)this.grabStart[i]+=delta[i];}
+    applyRows(this.mid,delta,this.disp1);applyRows(this.fine,this.disp1,this.disp2);
+    for(let i=0;i<this.fineRest.length;i++){this.fineRest[i]+=this.disp2[i];this.finePos[i]+=this.disp2[i];}
+    this.correctSkin(this.fineRest,this.fineSeed,this.all);this.lengthsAtRest();this.dirty=true;
+  }
+  openSide(side) {
+    if(this.openSeams.has(side))return;
+    this.openSeams.add(side);this.tears++;this.relink();
+    const seam=this.seams.find(s=>s.side===side),n=this.asset.n;
+    const distance=new Float32Array(n).fill(Infinity),sign=new Int8Array(n),queue=[];
+    for(const [front,back] of seam.pairs)for(const [v,d] of [[front,1],[back,-1]]){distance[v]=0;sign[v]=d;queue.push(v);}
+    // Relax the now independent seam allowances along their own panels.
+    for(let j=0;j<queue.length;j++){
+      const v=queue[j];for(const [k,w] of this.adj[v])if(distance[v]+w<.045 && distance[v]+w<distance[k]-1e-7){
+        distance[k]=distance[v]+w;sign[k]=sign[v];queue.push(k);
+      }
+    }
+    const shift=new Float32Array(3*n);
+    for(let i=0;i<n;i++)if(sign[i]){
+      const j=3*this.seed[i],o=3*i,nx=this.skinNormals[j],ny=this.skinNormals[j+1],nz=this.skinNormals[j+2];
+      const t=sign[i]*.012*(1-distance[i]/.045)**2;
+      shift[o]=-nx*nz*t;shift[o+1]=-ny*nz*t;shift[o+2]=(1-nz*nz)*t;
+    }
+    this.shiftPattern(shift);this.state='torn';this.cuff=null;
+    this.localEdges=this.edges.filter((e,i)=>!this.broken[i]&&(this.mob[e.a]||this.mob[e.b]));
+    this.hemEdges=this.localEdges.filter(e=>e.length<.006 && e.stiff>=.70);
+  }
+  tearHose() {
+    const G=this.asset,center=this.grabVertex,p=this.worn,o=3*center,side=Math.sign(p[o]);
+    const extending=this.startedAtRim || this.lastTear>0;
+    let first=-1,nearest=Infinity;
+    for(let fi=0;fi<G.faces.length;fi++){
+      if(this.damageFaces.has(fi))continue;
+      const f=G.faces[fi];if(extending&&!f.some(v=>this.rim[v]))continue;
+      let x=0,y=0,z=0;for(const v of f){x+=p[3*v];y+=p[3*v+1];z+=p[3*v+2];}
+      x/=f.length;y/=f.length;z/=f.length;if(x*side<=0)continue;
+      const d=(x-p[o])**2+(y-p[o+1])**2+(z-p[o+2])**2;
+      if(d<nearest){nearest=d;first=fi;}
+    }
+    if(first<0 || nearest>.068**2)return false;
+    const opened=G.faces[first];this.damageFaces.add(first);
+    // A run follows the wale into its neighbouring cell. It never jumps to a
+    // neighbouring leg or across an unconnected region of the stocking.
+    let second=-1,best=-Infinity;
+    const y0=opened.reduce((a,v)=>a+p[3*v+1],0)/opened.length;
+    for(let fi=0;fi<G.faces.length;fi++){
+      if(this.damageFaces.has(fi))continue;
+      const f=G.faces[fi];if(f.filter(v=>opened.includes(v)).length!==2)continue;
+      const advance=y0-f.reduce((a,v)=>a+p[3*v+1],0)/f.length;
+      if(advance>best){best=advance;second=fi;}
+    }
+    if(second>=0)this.damageFaces.add(second);
+    this.runs.open(this);
+    this.tears++;this.state='torn';this.relink();this.drawRemainingFaces();
+    let next=-1,score=Infinity;const shift=new Float32Array(p.length),hand=this.hand.clone();
+    const centerOfRun=new THREE.Vector3();for(const v of opened)centerOfRun.add(this.tmp.fromArray(this.rest,3*v));centerOfRun.multiplyScalar(1/opened.length);
+    for(let i=0;i<G.n;i++)if(this.rim[i]){
+      const j=3*i,dx=this.rest[j]-centerOfRun.x,dy=this.rest[j+1]-centerOfRun.y,dz=this.rest[j+2]-centerOfRun.z;
+      const radius=Math.hypot(dx,dy,dz);if(radius>.065)continue;
+      const d=(p[j]-p[o])**2+(p[j+1]-p[o+1])**2+(p[j+2]-p[o+2])**2-.14*(dx*hand.x+dy*hand.y+dz*hand.z);
+      if(d<score){score=d;next=i;}
+      if(radius>.0001){const gain=.0023/radius;shift[j]=dx*gain;shift[j+1]=dy*gain;shift[j+2]=dz*gain;}
+    }
+    this.shiftPattern(shift);
+    if(next>=0){
+      this.pickPatch(next);this.hand.copy(hand);
+      for(const i of this.active)if(this.falloff[i]>.17){const k=3*i;this.grabStart[k]-=hand.x;this.grabStart[k+1]-=hand.y;this.grabStart[k+2]-=hand.z;}
+    }
+    this.cuff=null;return true;
+  }
+  checkTension() {
+    const d=this.rawDrag,len=d.length();
+    // Lowering a band along the body relieves tension. A sideways/outward
+    // pull must exceed the stretch zone to break it.
+    if(this.cuff && -d.y>.046 && -d.y>1.30*Math.abs(d.x))return;
+    if(len<.103 || !this.localEdges.some(e=>{
+      if(e.stiff<.70 || e.length<.004)return false;
+      const a=3*e.a,b=3*e.b,p=this.pos;
+      return (p[a]-p[b])**2+(p[a+1]-p[b+1])**2+(p[a+2]-p[b+2])**2>(1.12*e.length)**2;
+    }))return;
+    if(this.hose){
+      const limit=this.startedAtRim?.105:.155;
+      if(len>limit && (!this.lastTear || len>this.lastTear+.065) && this.tearHose())this.lastTear=len;
+    }else if(this.briefs && this.state!=='detached'){
+      if(this.state==='worn' && len>.184)this.openSide(Math.sign(this.worn[3*this.grabVertex])||1);
+      if(this.state==='torn' && len>(this.grabState==='torn'?.19:.288))this.detach();
+    }
+  }
+  wakeFreeGrip() {
+    this.freeHand??=new THREE.Vector3();const o=3*this.grabVertex;
+    this.freeHand.set(this.pos[o]-this.grabStart[o],this.pos[o+1]-this.grabStart[o+1],this.pos[o+2]-this.grabStart[o+2]);
+    this.freeAwake=true;this.quiet=0;
+  }
+  detach() {
+    for(const seam of this.seams)this.openSide(seam.side);
+    this.state='detached';this.cuff=null;this.wearer=this.mesh.parent;this.mesh.material.side=THREE.DoubleSide;this.mesh.material.needsUpdate=true;
+    this.mesh.updateWorldMatrix(true,false);this.toWearer=new THREE.Matrix4();this.fromWearer=new THREE.Matrix4();
+    this.lastWearerMatrix=this.wearer.matrixWorld.clone();
+    this.legSurface=getLegCollider(this.H);this.wakeFreeGrip();
+    this.active=Uint32Array.from({length:this.asset.n},(_,i)=>i);this.freeEdges=this.edges.filter((e,i)=>!this.broken[i]);
+    // Chords across two nearly aligned structural links give a free panel
+    // light bending memory without tying its newly separated sides together.
+    this.freeBends=[];const n=this.asset.n,seen=new Set(),r=this.rest;
+    for(let v=0;v<n;v++)for(let i=0;i<this.adj[v].length;i++)for(let j=i+1;j<this.adj[v].length;j++){
+      const [a,la]=this.adj[v][i],[b,lb]=this.adj[v][j];if(la<.004||lb<.004)continue;
+      const x=r[3*a]-r[3*b],y=r[3*a+1]-r[3*b+1],z=r[3*a+2]-r[3*b+2],length=Math.hypot(x,y,z);
+      const key=Math.min(a,b)*n+Math.max(a,b);
+      if(length>.955*(la+lb) && !seen.has(key)){seen.add(key);this.freeBends.push({a,b,length,stiff:.12});}
+    }
+  }
+  collideFree(o,floor,to,from) {
+    const P=this.pos,Q=this.prev,x=P[o],y=P[o+1],z=P[o+2];
+    const lx=to[0]*x+to[4]*y+to[8]*z+to[12],ly=to[1]*x+to[5]*y+to[9]*z+to[13],lz=to[2]*x+to[6]*y+to[10]*z+to[14];
+    if(Math.abs(lx)<.32 && Math.abs(lz)<.28 && ly>this.H.floorY-.009){
+      if(ly<this.H.pelvisY+.005)this.legSurface.collide(P,Q,o,lx,ly,lz,from,.002);
+      else if(ly<this.tops[0]+.25){
+        const v=this.seed[o/3]=closestSkinVertex(this.H,this.skin,lx,ly,lz,this.seed[o/3]),k=3*v;
+        const dx=lx-this.skin[k],dy=ly-this.skin[k+1],dz=lz-this.skin[k+2],nx=this.skinNormals[k],ny=this.skinNormals[k+1],nz=this.skinNormals[k+2];
+        const gap=dx*nx+dy*ny+dz*nz;
+        if(gap<.0016 && dx*dx+dy*dy+dz*dz<.06**2){
+          const f=.0016-gap;P[o]+=f*(from[0]*nx+from[4]*ny+from[8]*nz);P[o+1]+=f*(from[1]*nx+from[5]*ny+from[9]*nz);P[o+2]+=f*(from[2]*nx+from[6]*ny+from[10]*nz);
+        }
+      }
+    }
+    if(P[o+1]<floor){P[o+1]=floor;Q[o+1]=floor;Q[o]+=.65*(P[o]-Q[o]);Q[o+2]+=.65*(P[o+2]-Q[o+2]);}
+  }
+  advanceFree(dt) {
+    const P=this.pos,Q=this.prev,loss=Math.exp(-2.6*dt);
+    for(let o=0;o<P.length;o++){const x=P[o],velocity=(x-Q[o])*loss;Q[o]=x;P[o]=x+velocity-(o%3===1?9.81*dt*dt:0);}
+    this.lastWearerMatrix.copy(this.wearer.matrixWorld);
+    this.toWearer.copy(this.wearer.matrixWorld).invert().multiply(this.mesh.matrixWorld);this.fromWearer.copy(this.toWearer).invert();
+    const floor=this.H.floorY-this.mesh.matrixWorld.elements[13]+.0014;
+    if(this.gripped)this.freeHand.lerp(this.rawDrag,1-Math.exp(-19*dt));
+    const solve=edges=>{for(const e of edges){
+      const i=3*e.a,j=3*e.b,dx=P[j]-P[i],dy=P[j+1]-P[i+1],dz=P[j+2]-P[i+2],length=Math.sqrt(dx*dx+dy*dy+dz*dz);
+      if(length<1e-9)continue;const f=.5*e.stiff*(length-e.length)/length;
+      P[i]+=dx*f;P[i+1]+=dy*f;P[i+2]+=dz*f;P[j]-=dx*f;P[j+1]-=dy*f;P[j+2]-=dz*f;
+    }};
+    for(let i=0;i<7;i++){
+      solve(this.freeEdges);if(i===1||i===4)solve(this.freeBends);
+      if(this.gripped)for(let k=0;k<this.asset.n;k++)if(this.falloff[k]>.17){const o=3*k,w=.85*this.falloff[k];
+        P[o]+=(this.grabStart[o]+this.freeHand.x-P[o])*w;P[o+1]+=(this.grabStart[o+1]+this.freeHand.y-P[o+1])*w;P[o+2]+=(this.grabStart[o+2]+this.freeHand.z-P[o+2])*w;}
+      if(i>=5)for(let o=0;o<P.length;o+=3)this.collideFree(o,floor,this.toWearer.elements,this.fromWearer.elements);
+    }
+    let motion=0;for(let o=0;o<P.length;o++)motion=Math.max(motion,Math.abs(P[o]-Q[o]));
+    if(!this.gripped && motion<.00014)this.quiet+=dt;else this.quiet=0;
+    if(this.quiet>.35)this.freeAwake=false;
+  }
+  step(dt) {
+    if(!this.active.length || !this.mesh.visible || dt<=0)return false;
+    if(this.state==='detached' && !this.freeAwake){
+      if(!this.gripped && this.lastWearerMatrix.equals(this.wearer.matrixWorld))return false;
+      this.freeAwake=true;this.quiet=0;
+    }
+    this.accumulator+=Math.min(dt,1/15);
+    let changed=false;
+    while(this.active.length && this.accumulator+1e-10>=1/120){this.accumulator-=1/120;this.advance(1/120);changed=true;}
+    if(changed)this.dirty=true;return changed;
+  }
+  advance(dt) {
+    if(this.gripped && this.state!=='detached'){this.slideCuff(dt);this.checkTension();}
+    if(this.state==='detached'){this.advanceFree(dt);return;}
+    const p=this.pos,q=this.prev,r=this.cuffPressure?.applied?this.cuffPressure.coarseRest:this.rest, damping=Math.exp(-(this.gripped?9:13)*dt);
+    if(!this.gripped && this.elapsed>.28) {
+      // With the hand gone and the elastic rebound spent, neighbouring panels
+      // settle onto their fitted coordinates instead of balancing seam forces.
+      const decay=Math.exp(-21*dt);let error=0;
+      for(const i of this.active)for(let c=0;c<3;c++){const k=3*i+c;q[k]=p[k];p[k]=r[k]+(p[k]-r[k])*decay;}
+      this.correctSkin(p,this.seed,this.active);
+      for(const i of this.active){const o=3*i;error=Math.max(error,(p[o]-r[o])**2+(p[o+1]-r[o+1])**2+(p[o+2]-r[o+2])**2);}
+      if(error<.00030**2)this.reset();
+      return;
+    }
+    const rate=this.hose?135:175;
+    for(const i of this.active){
+      const o=3*i,free=Math.min(1,Math.hypot(p[o]-r[o],p[o+1]-r[o+1],p[o+2]-r[o+2])/.035);
+      for(let c=0;c<3;c++){const k=o+c,x=p[k],vel=(x-q[k])*damping;q[k]=x;p[k]=x+vel+(r[k]-x)*rate*dt*dt;}
+      p[o+1]-=3.6*free*this.mob[i]*dt*dt;
+    }
+    for(let k=0;k<4;k++){
+      for(const edge of this.localEdges){
+        const {a,b,length,stiff}=edge,ia=3*a,ib=3*b,wa=this.mob[a],wb=this.mob[b];
+        const x=p[ib]-p[ia],y=p[ib+1]-p[ia+1],z=p[ib+2]-p[ia+2],s=Math.sqrt(x*x+y*y+z*z);
+        if(s<1e-8)continue;
+        const f=(s>length*1.60?.95:stiff)*(s-length)/(s*(wa+wb)),pa=f*wa,pb=f*wb;
+        p[ia]+=x*pa;p[ia+1]+=y*pa;p[ia+2]+=z*pa;p[ib]-=x*pb;p[ib+1]-=y*pb;p[ib+2]-=z*pb;
+      }
+      if(this.gripped)for(const i of this.active){
+        const f=this.falloff[i];if(f<.17)continue;
+        const o=3*i,w=.45*f;
+        p[o]+=(this.grabStart[o]+this.hand.x-p[o])*w;p[o+1]+=(this.grabStart[o+1]+this.hand.y-p[o+1])*w;p[o+2]+=(this.grabStart[o+2]+this.hand.z-p[o+2])*w;
+      }
+      this.correctSkin(p,this.seed,this.active);
+    }
+    // The narrow folded edges of the source waistband should travel together.
+    // Broad panels can extend much further than the sewn edge is wide.
+    for(let pass=0;pass<3 && this.hemEdges.length;pass++) {
+      for(const e of this.hemEdges) {
+        const i=3*e.a,j=3*e.b,x=p[j]-p[i],y=p[j+1]-p[i+1],z=p[j+2]-p[i+2],len=Math.hypot(x,y,z);
+        if(len<=1.35*e.length+.0001)continue;
+        const a=this.mob[e.a],b=this.mob[e.b],f=(len-1.28*e.length)/(len*(a+b));
+        p[i]+=a*f*x;p[i+1]+=a*f*y;p[i+2]+=a*f*z;p[j]-=b*f*x;p[j+1]-=b*f*y;p[j+2]-=b*f*z;
+      }
+      this.correctSkin(p,this.seed,this.active);
+    }
+    if(!this.gripped){
+      this.elapsed+=dt;
+      let largest=0;
+      for(const i of this.active){const o=3*i;largest=Math.max(largest,(p[o]-r[o])**2+(p[o+1]-r[o+1])**2+(p[o+2]-r[o+2])**2);}
+      if(this.elapsed>.18 && largest<.00030**2){this.reset();}
+    }
+  }
+  updateSection() {
+    if(this.changedSection) {
+      const s=this.changedSection;s.move(s.fine,this.fineWorn,this.fineRest);
+      this.correctSkin(this.fineRest,this.fineSeed,s.fineIndices??=Uint32Array.from(s.fine,q=>q.o/3));
+      this.finePos.set(this.fineRest);this.changedSection=null;
+    }
+  }
+  update() {
+    if(!this.dirty)return;this.dirty=false;
+    this.updateSection();
+    if(this.state==='detached'){
+      applyRows(this.mid,this.pos,this.disp1);applyRows(this.fine,this.disp1,this.finePos);
+      this.strainPeak=measureStrain(this.strain,this.pos,this.ea,this.eb,this.lengths,this.broken);
+      applyRows(this.mid,this.strain,this.strain1,1);applyRows(this.fine,this.strain1,this.strain2,1);
+    }else if(this.active.length){
+      const pressure=this.cuffPressure?.applied?this.cuffPressure:null,rest=pressure?.coarseRest??this.rest,fine=pressure?.fineRest??this.fineRest;
+      for(const i of this.active){const o=3*i;for(let k=0;k<3;k++)this.offset[o+k]=this.pos[o+k]-rest[o+k];}
+      applyRows(this.mid,this.offset,this.disp1,3,this.dyn1.list);applyRows(this.fine,this.disp1,this.disp2,3,this.dyn2.list);
+      for(const i of this.dyn2.list){const o=3*i;for(let k=0;k<3;k++)this.finePos[o+k]=fine[o+k]+this.disp2[o+k];}
+      this.correctSkin(this.finePos,this.fineSeed,this.dyn2.list);
+      this.strainPeak=measureStrain(this.strain,this.pos,this.ea,this.eb,this.lengths,this.broken);
+      applyRows(this.mid,this.strain,this.strain1,1,this.dyn1.list);applyRows(this.fine,this.strain1,this.strain2,1,this.dyn2.list);
+    }
+    this.joinSeams(this.finePos);this.surfaceRevision++;
+    this.drawSurface(this.finePos);
+  }
+  drawSurface(P){
+    accumulateNormals(this.fine.faces,null,P,this.fineNormals,this.all);
+    const a=this.mesh.geometry.attributes;
+    for(let i=0;i<this.src.length;i++){const v=this.src[i],s=3*v,o=3*i;
+      for(let k=0;k<3;k++){a.position.array[o+k]=P[s+k];a.normal.array[o+k]=this.fineNormals[s+k];}
+      a.aStrain.array[i]=this.strain2[v];
+    }
+    a.position.needsUpdate=a.normal.needsUpdate=a.aStrain.needsUpdate=true;
+    this.mesh.geometry.computeBoundingSphere();
+  }
+  dispose() {this.runs?.dispose();this.mesh.geometry.dispose();this.mesh.material.dispose();}
+}

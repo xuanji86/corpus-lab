@@ -1,0 +1,4 @@
+.DS_Store
+# serve.mjs 的 /__shot 每次覆盖写入的无头截图
+.shots/
+node_modules/

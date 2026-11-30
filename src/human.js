@@ -1,0 +1,618 @@
+// The body: MakeHuman base mesh (CC0), cropped and packed by tools/build-body.mjs.
+// Level 0 carries the morph targets; level 1 is simulated; level 3 is drawn.
+import { catmullClark, applyRows } from './subdiv.js';
+import { CUPS,bandCenterCm,bandInches,cupReference,solveCup,applyCupScale,cupMeasurements,targetBustCm,section } from './cup-size.js';
+import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
+
+export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const SHIFT_Y = -.09; // Preserve the original torso's world-space composition.
+export const FLOOR_Y = -.125;
+
+export const SHAPES = {
+  round:    { spacing: .5, turn: 0, sag: .1, upper: .85, point: .35 },
+  teardrop: { spacing: .5, turn: 0, sag: .45, upper: .35, point: .5 },
+  bell:     { spacing: .45, turn: 0, sag: .7, upper: .05, point: .45 },
+  conical:  { spacing: .55, turn: 0, sag: .25, upper: .4, point: 1 },
+  eastwest: { spacing: .55, turn: .55, sag: .4, upper: .45, point: .6 }, // set a little apart and turned out: the base stays on the ribs
+  relaxed:  { spacing: .6, turn: 0, sag: 1, upper: 0, point: .4 },
+};
+const TURN = .7; // radians the breasts face outward at turn = 1
+export const areolaRadius = p => .013 + .019 * p.areola; // metres
+export { CUPS };
+
+// slider values -> MakeHuman target weights. mode: 'natural' | 'supported' (in a bra) | 'flat' (chest wall)
+export function weights(p, mode) {
+  const w = {};
+  if (mode === 'flat') { w['mincup-averagefirmness'] = 1; return w; }
+  const sup = mode === 'supported';
+  // Beyond the authored max-cup shape, increase girth with the chest-wall
+  // envelope. Extrapolating the droop morph would pull the nipple onto the abdomen.
+  const c = Math.min(1,(p.size - .32) * 1.5), sag = sup ? p.sag * .15 : p.sag, f = 1 - 2 * sag;
+  const cup = { maxcup: Math.max(0, c), mincup: Math.max(0, -c), averagecup: 1 - Math.min(1, Math.abs(c)) };
+  const firm = { maxfirmness: Math.max(0, f), minfirmness: Math.max(0, -f), averagefirmness: 1 - Math.abs(f) };
+  for (const [ck, cw] of Object.entries(cup)) for (const [fk, fw] of Object.entries(firm)) if (cw * fw > 0 && !(ck === 'averagecup' && fk === 'averagefirmness')) w[ck + '-' + fk] = cw * fw;
+  const big = clamp(c * .5 + .5, .15, 1.1); // the fine controls scale with the amount of tissue there is to move
+  const pair = (name, v, up, down) => { if (v > 0) w[name + '-' + up] = v * big; else if (v < 0) w[name + '-' + down] = -v * big; };
+  pair('dist', (p.spacing * 2 - 1) - (sup ? .45 : 0), 'incr', 'decr');
+  pair('point', p.point * 2 - 1, 'incr', 'decr');
+  pair('volume-vert', (sup ? Math.min(1, p.upper + .35) : p.upper * (1 - .4 * sag)) * 2 - 1, 'up', 'down');
+  pair('trans', sup ? .55 : -.5 * sag, 'up', 'down');
+  return w;
+}
+
+function faceCSR(n, faces) { // vertex -> incident faces
+  const start = new Uint32Array(n + 1); for (const f of faces) for (const v of f) start[v + 1]++;
+  for (let i = 0; i < n; i++) start[i + 1] += start[i];
+  const fill = start.slice(0, n), list = new Uint32Array(start[n]);
+  faces.forEach((f, fi) => { for (const v of f) list[fill[v]++] = fi; });
+  return { start, list };
+}
+
+// Incident faces extend outside a partial update. Cache which corners it owns so
+// repeated updates never add to the already-normalised normals of the neighbours.
+const normalCorners = new WeakMap();
+export function accumulateNormals(faces, faceList, P, N, verts) {
+  let corners;
+  if (faceList || verts.length !== N.length / 3) {
+    const key = faceList || verts, cached = normalCorners.get(key);
+    if (cached?.verts === verts && cached.faces === faces) corners = cached.corners;
+    else {
+      const selected = new Set(verts);
+      corners = new Uint8Array(faceList ? faceList.length : faces.length);
+      for (let i = 0; i < corners.length; i++) {
+        const face = faces[faceList ? faceList[i] : i];
+        for (let k = 0; k < face.length; k++) if (selected.has(face[k])) corners[i] |= 1 << k;
+      }
+      normalCorners.set(key, { verts, faces, corners });
+    }
+  }
+  for (const v of verts) { const o = 3 * v; N[o] = N[o + 1] = N[o + 2] = 0; }
+  const count = faceList ? faceList.length : faces.length;
+  for (let i = 0; i < count; i++) {
+    const f = faces[faceList ? faceList[i] : i], a = 3 * f[0], b = 3 * f[1], c = 3 * f[2];
+    const u = f.length === 4 ? c : b, v = f.length === 4 ? 3 * f[3] : c, originV = f.length === 4 ? b : a;
+    const ux = P[u] - P[a], uy = P[u + 1] - P[a + 1], uz = P[u + 2] - P[a + 2];
+    const vx = P[v] - P[originV], vy = P[v + 1] - P[originV + 1], vz = P[v + 2] - P[originV + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, bits = corners ? corners[i] : 15;
+    for (let k = 0; k < f.length; k++) if (bits & (1 << k)) { const o = 3 * f[k]; N[o] += nx; N[o + 1] += ny; N[o + 2] += nz; }
+  }
+  for (const v of verts) {
+    const o = 3 * v, x = N[o], y = N[o + 1], z = N[o + 2], length = Math.sqrt(x * x + y * y + z * z) || 1;
+    N[o] = x / length; N[o + 1] = y / length; N[o + 2] = z / length;
+  }
+}
+
+// rows of S whose inputs include a marked vertex
+export function reach(S, srcMask) { const mask = new Uint8Array(S.n), l = []; for (let i = 0; i < S.n; i++) for (let k = S.rowStart[i]; k < S.rowStart[i + 1]; k++) if (srcMask[S.col[k]]) { mask[i] = 1; l.push(i); break; } return { mask, list: Uint32Array.from(l) }; }
+
+export async function loadHuman(url = './public/body.json') {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('Could not load the body mesh (' + response.status + ')');
+  const H = prepareHuman(await response.json());
+  H.assetRoot = new URL('../', response.url);
+  return H;
+}
+export function prepareHuman(j) {
+  const n0 = j.pos.length / 3, base0 = Float32Array.from(j.pos);
+  for (let i = 0; i < n0; i++) base0[3 * i + 1] += SHIFT_Y;
+  const S1 = catmullClark(n0, j.faces, j.uvs), S2 = catmullClark(S1.n, S1.faces, S1.uvs);
+  const targets = {}, touched = new Uint8Array(n0);
+  for (const [k, t] of Object.entries(j.targets)) {
+    targets[k] = { idx: Uint32Array.from(t.idx), d: Float32Array.from(t.d) };
+    for (const i of t.idx) touched[i] = 1;
+  }
+  // Keep every fine sample that a morph can reach. Other regions retain the same
+  // smoothed corner positions, using one quad per level-2 face away from the seam.
+  const wide1 = reach(S1, touched), wide2 = reach(S2, wide1.mask);
+  // The model's neck and hip closures use long triangle fans. Keep their rings fine
+  // too: otherwise the change in resolution can flatten the bevel at the cut.
+  const detail0 = touched.slice();
+  for (const f of j.faces) if (f.length === 3) for (const v of f) detail0[v] = 1;
+  const detail2 = reach(S2, reach(S1, detail0).mask);
+  const S3 = catmullClark(S2.n, S2.faces, S2.uvs, detail2.mask);
+  const H = { n0, n1: S1.n, n2: S2.n, n3: S3.n, base0, targets, S1, S2, S3, faces1: S1.faces, faces3: S3.faces, vf1: faceCSR(S1.n, S1.faces), vf3: faceCSR(S3.n, S3.faces), wide1, wide2, wide3: reach(S3, wide2.mask) };
+
+  // Subdivision preserves the original cage indices at the start of each level.
+  H.cupVertices0=H.wide1.list.filter(v=>v<n0);
+  refineBase(H);
+  H.skinSeeds = new Map(j.pelvis?.skinSeeds);
+  H.styleId = 'standard';
+  H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
+  H.fullBody = Number.isFinite(j.feetY);
+  H.floorY = H.fullBody ? j.feetY + SHIFT_Y : -.5;
+  H.standard = H;
+  H.styleCache = new Map();
+  setBodyMeasurements(H, j, SHIFT_Y);
+  H.ribTargets=j.ribTargets;
+  H.arm0 = Float32Array.from(j.arm);
+  H.arm1 = applyRows(S1,H.arm0,new Float32Array(S1.n),1);
+  if (j.leg) {
+    H.leg0 = Float32Array.from(j.leg);
+    H.leg1 = applyRows(S1,H.leg0,new Float32Array(S1.n),1);
+  }
+  const defaultGarment = j.garment.id || 'triangle';
+  H.garments = {};
+  for (const [id, asset] of Object.entries({ [defaultGarment]: j.garment, ...j.garments })) {
+    H.garments[id] = { ...asset, id, n: asset.bind.length / 9, bind: Float32Array.from(asset.bind) };
+  }
+  H.garment = H.garments[defaultGarment];
+  H.lowerGarments = {};
+  for (const [id,asset] of Object.entries(j.lowerGarments ?? {})) H.lowerGarments[id]={...asset,id,n:asset.bind.length/9,bind:Float32Array.from(asset.bind)};
+
+  // UV islands share positions and normals, but need separate render vertices. Search
+  // only the UVs at this source vertex; most have one, even on a high-detail mesh.
+  const first = new Int32Array(S3.n).fill(-1), next = [], src = [], uv = [], corners = [];
+  S3.faces.forEach((face, fi) => {
+    const c = face.map((v, k) => {
+      const [u, t] = S3.uvs[fi][k];
+      let r = first[v];
+      while (r >= 0 && (Math.abs(uv[2 * r] - u) > 1e-7 || Math.abs(uv[2 * r + 1] - t) > 1e-7)) r = next[r];
+      if (r < 0) { r = src.length; next.push(first[v]); first[v] = r; src.push(v); uv.push(u, t); }
+      return r;
+    });
+    corners.push(c[0], c[1], c[2]); if (c.length === 4) corners.push(c[0], c[2], c[3]);
+  });
+  const wide = src.reduce((sum, v) => sum + H.wide3.mask[v], 0), rank = new Uint32Array(src.length);
+  const renderSrc = new Uint32Array(src.length), renderUV = new Float32Array(2 * src.length);
+  let mobile = 0, fixed = wide;
+  for (let old = 0; old < src.length; old++) {
+    const v = src[old], r = H.wide3.mask[v] ? mobile++ : fixed++;
+    rank[old] = r; renderSrc[r] = v; renderUV[2 * r] = uv[2 * old]; renderUV[2 * r + 1] = uv[2 * old + 1];
+  }
+  H.render = { src: renderSrc, uv: renderUV, index: Uint32Array.from(corners, r => rank[r]), wide };
+  // level-3 vertex -> render vertices
+  { const rs = H.render.src, start = new Uint32Array(S3.n + 1); for (const v of rs) start[v + 1]++; for (let i = 0; i < S3.n; i++) start[i + 1] += start[i];
+    const fill = start.slice(0, S3.n), list = new Uint32Array(rs.length); rs.forEach((v, r) => { list[fill[v]++] = r; }); H.v3r = { start, list }; }
+
+  // nipple tips: the most forward vertex of each breast (level-0 index = index at every level)
+  H.tip = {};
+  { let zR = -9, zL = -9; for (const i of targets['point-incr'].idx) { const x = base0[3 * i], z = base0[3 * i + 2]; if (x > 0 && z > zR) { zR = z; H.tip[1] = i; } if (x < 0 && z > zL) { zL = z; H.tip[-1] = i; } } }
+
+  // mobility: where the cup modifiers move tissue, smoothed by subdivision (level 1)
+  { const f0 = new Float32Array(n0), a = shape0(H, { 'maxcup-minfirmness': 1 }), b = shape0(H, { 'mincup-averagefirmness': 1 }); let mx = 0;
+    for (let i = 0; i < n0; i++) { f0[i] = Math.hypot(a[3 * i] - b[3 * i], a[3 * i + 1] - b[3 * i + 1], a[3 * i + 2] - b[3 * i + 2]); mx = Math.max(mx, f0[i]); }
+    const f1 = applyRows(S1, f0, new Float32Array(S1.n), 1);
+    H.mob1 = f1.map(v => smooth(.06, .34, v / mx)); }
+  return H;
+}
+
+function refineBase(H) {
+  H.base1 = applyRows(H.S1,H.base0,new Float32Array(3*H.n1));
+  H.base2 = applyRows(H.S2,H.base1,new Float32Array(3*H.n2));
+  H.base3 = applyRows(H.S3,H.base2,new Float32Array(3*H.n3));
+}
+
+function setBodyMeasurements(H, asset, dy) {
+  const move = ([x,y,z]) => [x,y+dy,z];
+  if (asset.bounds) H.bounds = { min:move(asset.bounds.min), max:move(asset.bounds.max), height:asset.bounds.height };
+  else {
+    const min=[Infinity,Infinity,Infinity], max=[-Infinity,-Infinity,-Infinity];
+    for (let i=0;i<H.base0.length;i++) { const k=i%3; min[k]=Math.min(min[k],H.base0[i]); max[k]=Math.max(max[k],H.base0[i]); }
+    H.bounds={min,max,height:max[1]-min[1]};
+  }
+  H.landmarks = Object.fromEntries(Object.entries(asset.landmarks ?? {}).map(([name,marker]) =>
+    [name,{vertex:marker.vertex,position:move(marker.position)}]));
+  H.pelvisY=H.landmarks.pelvis?.position[1] ?? FLOOR_Y;
+}
+
+// All presets are offsets from the same neutral skin, before any cup or contour targets.
+// Shared UVs, subdivision stencils, garment bindings and breast mobility keep their indices.
+export function applyBodyStyle(H, id, asset) {
+  const standard=H.standard;
+  if (id==='standard') return standard;
+  if (!Object.hasOwn(standard.bodyStyles,id) || asset?.id!==id || asset.vertexCount!==standard.n0 ||
+      !Array.isArray(asset.idx) || !Array.isArray(asset.d) || asset.d.length!==3*asset.idx.length ||
+      !Number.isFinite(asset.feetY) || !asset.bounds || !asset.landmarks) {
+    throw new Error('Body style is incompatible with this mesh: '+id);
+  }
+  const base0=standard.base0.slice(), vertical=standard.floorY-(asset.feetY+SHIFT_Y);
+  for (let i=1;i<base0.length;i+=3) base0[i]+=vertical;
+  for (let k=0;k<asset.idx.length;k++) {
+    const v=asset.idx[k], o=3*k;
+    if (!Number.isInteger(v) || v<0 || v>=standard.n0 ||
+        !Number.isFinite(asset.d[o]) || !Number.isFinite(asset.d[o+1]) || !Number.isFinite(asset.d[o+2])) {
+      throw new Error('Invalid vertex offset in body style '+id+' at entry '+k);
+    }
+    for (let c=0;c<3;c++) base0[3*v+c]+=asset.d[o+c];
+  }
+  const view={...standard,base0,styleId:id};
+  refineBase(view);
+  setBodyMeasurements(view,asset,SHIFT_Y+vertical);
+  return view;
+}
+
+export async function loadBodyStyle(H, id) {
+  const standard=H.standard;
+  if (id==='standard') return standard;
+  const info=standard.bodyStyles[id];
+  if (!Object.hasOwn(standard.bodyStyles,id) || !info.url) throw new Error('Unknown body style: '+id);
+  const cache=standard.styleCache;
+  if (!cache.has(id)) {
+    const url=standard.assetRoot ? new URL(info.url,standard.assetRoot) : info.url;
+    cache.set(id,fetch(url).then(response=>{
+      if (!response.ok) throw new Error('Could not load body style '+id+' ('+response.status+')');
+      return response.json();
+    }).then(data=>applyBodyStyle(standard,id,data)).catch(error=>{ cache.delete(id); throw error; }));
+  }
+  return cache.get(id);
+}
+
+const bandViews=new WeakMap();
+const ribReference=H=>cupReference(H,()=>shape0(H,{'mincup-averagefirmness':1}),refine);
+
+// Grade the costal arch beneath the gland, between the original waist and
+// shoulder girdle. The authored gland morphs and limb lengths stay in metres.
+const wearableBands=Object.freeze([32,34,36]);
+export function bodyBands() { return wearableBands; }
+
+export function withBand(H,band,{pattern=false}={}) {
+  H=H.bandSource??H;
+  if (band==='auto' || band==null) return H;
+  band=Number(band);
+  if (band===0) return H;
+  const centre=bandCenterCm(band);
+  if (centre===null || band<32) throw new RangeError('Unsupported US band: '+band);
+  const source=H,allowed=bodyBands(),patternOnly=!allowed.includes(band);
+  if(patternOnly&&!pattern)throw new RangeError(source.styleId+' torso supports US body bands '+allowed.join(', ')+'.');
+  let cache=bandViews.get(H);
+  if (!cache) bandViews.set(H,cache=new Map());
+  const saved=cache.get(band)?.deref();
+  if (saved) return saved;
+
+  const nativeReference=ribReference(source);
+  // Larger garment patterns retain their original grading reference even
+  // when that band is unavailable as a selectable torso.
+  const patternBase=source.styleId==='mature'?36:38, extendPattern=band>patternBase;
+  if(extendPattern)H=withBand(source,patternBase,{pattern:true});
+  const ref=ribReference(H),yBand=ref.underbustY;
+  let offset=.70*(nativeReference.underbustCm-ribReference(H.standard).underbustCm);
+  while (bandInches(centre+1.08*offset)!==band) offset*=.9;
+  let goal=centre+offset;
+  const ribs=shape0(H,{'mincup-averagefirmness':1}), base0=H.base0.slice();
+  const y0=H.pelvisY+.055,grade0=new Float32Array(base0.length);
+  if(extendPattern){
+    // A drafting form can span a different shoulder width from this wearer.
+    // Grade its transverse sections for the paper pattern only.
+    const expansion=goal/ref.underbustCm-1;
+    for(let i=0;i<H.n0;i++){
+      const o=3*i,scale=expansion*(1-.50*smooth(yBand+.003,yBand+.080,ribs[o+1]));
+      grade0[o]=scale*ribs[o];grade0[o+2]=scale*(ribs[o+2]-.045);
+    }
+  }else{
+    let armX=Infinity,armBack=Infinity,armFront=-Infinity;
+    for(let i=0;i<H.n0;i++){
+      const o=3*i;
+      if(H.arm0[i]<.96 || Math.abs(ribs[o+1]-yBand)>.015)continue;
+      armX=Math.min(armX,Math.abs(ribs[o]));armBack=Math.min(armBack,ribs[o+2]);armFront=Math.max(armFront,ribs[o+2]);
+    }
+    for(const [name,weight] of [['underbust',1],['bust',band>=38?.78:.44],['waist',band>=38?1:.62]]){
+      const shape=H.ribTargets[name];
+      for(let k=0;k<shape.idx.length;k++){
+        const i=shape.idx[k],o=3*i, x=ribs[o],y=ribs[o+1],z=ribs[o+2];
+        const girdle=Math.max(smooth(.055,.110,Math.abs(x)),smooth(.054,.120,z));
+        const lock=(1-smooth(.018,.30,H.arm0[i]))*smooth(y0,y0+.072,y)*(1-girdle*smooth(yBand+.063,yBand+.154,y));
+        const atArm=smooth(armX-.062,armX-.026,Math.abs(x))*(1-smooth(.5*(armFront-armBack)+.003,.5*(armFront-armBack)+.042,Math.abs(z-.5*(armBack+armFront))));
+        grade0[o]+=weight*lock*(1-atArm)*shape.d[3*k];
+        grade0[o+2]+=weight*lock*shape.d[3*k+2];
+      }
+    }
+    // A larger rib cage can carry the front wall forward, but the interval
+    // below the costal arch must keep the waist/upper-abdomen profile of the
+    // same body. Use the authored displacement at its upper waist as the anchor.
+    let waistOffset=0, weight=0;
+    for(let i=0;i<H.n0;i++){
+      const o=3*i,x=ribs[o],y=ribs[o+1],z=ribs[o+2];
+      if(y<yBand-.148 || y>yBand-.093 || z<.090 || Math.abs(x)>.085 || H.arm0[i]>.02)continue;
+      const w=Math.exp(-(((y-yBand+.12)/.027)**2))*Math.max(0,1-Math.abs(x)/.11);
+      weight+=w; waistOffset+=w*grade0[o+2];
+    }
+    const waistTravel=weight?waistOffset/weight:0;
+    for(let i=0;i<H.n0;i++){
+      const o=3*i,x=ribs[o],y=ribs[o+1],z=ribs[o+2]-.045;
+      const face=smooth(.20,.65,z/(Math.hypot(x,z)||1));
+      const zone=smooth(y0,yBand-.150,y)*(1-smooth(yBand+.003,yBand+.093,y));
+      const w=zone*face*(1-smooth(.015,.20,H.arm0[i]))*(1-smooth(.05,.4,Math.abs(H.leg0?.[i]??0)));
+      // The broad width change also shifts adjacent skin into the sagittal
+      // section. Restore the small native hollow just above the navel.
+      const waistBias=Math.exp(-(((y-yBand+.108)/.041)**2));
+      grade0[o+2]+=w*(waistTravel*(1-.17*waistBias)-grade0[o+2]);
+    }
+  }
+  for(let o=0;o<base0.length;o++)base0[o]+=grade0[o];
+  const view={...H,base0,band,bandSource:source,patternOnly};
+  refineBase(view);
+  const native=refine(H,ribs).p3, graded=native.slice(),delta=graded.map((v,k)=>view.base3[k]-H.base3[k]);
+  let scale=1,previousScale=0,previousCm=ref.underbustCm;
+  for(let pass=0;pass<6;pass++){
+    for(let o=0;o<graded.length;o++)graded[o]=native[o]+scale*delta[o];
+    const measured=section(ref.high,graded,yBand);
+    // The narrow fixed shoulder cannot support arbitrary increases in girth.
+    // Keep adult body grades inside the authored blend, even near a chart edge.
+    if(pass===0 && !extendPattern && band>=38) goal=Math.min(goal,measured);
+    if(Math.abs(goal-measured)<.01 || pass===5)break;
+    const next=scale+(goal-measured)*(scale-previousScale)/(measured-previousCm);
+    previousScale=scale;previousCm=measured;scale=next;
+  }
+  for(let o=0;o<base0.length;o++)base0[o]=H.base0[o]+scale*grade0[o];
+  refineBase(view);
+
+  const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
+  for(let i=0;i<view.base0.length;i++){const k=i%3,v=view.base0[i];min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);}
+  const landmarks={...H.landmarks};
+  for(const key of ['leftUnderbust','rightUnderbust']) {
+    const {vertex}=landmarks[key];landmarks[key]={vertex,position:Array.from(view.base0.subarray(3*vertex,3*vertex+3))};
+  }
+  view.landmarks=landmarks;view.bounds={min,max,height:max[1]-min[1]};
+  cache.set(band,new WeakRef(view));
+  return view;
+}
+
+export function shape0(H, w) {
+  const P = H.base0.slice();
+  for (const [name, x] of Object.entries(w)) { const t = H.targets[name]; if (!t) throw new Error('unknown target ' + name); for (let k = 0; k < t.idx.length; k++) { const o = 3 * t.idx[k]; P[o] += x * t.d[3 * k]; P[o + 1] += x * t.d[3 * k + 1]; P[o + 2] += x * t.d[3 * k + 2]; } }
+  return P;
+}
+// Turn the breasts outward: each swings about a vertical axis standing on the chest wall under its middle.
+// How far a point swings grows with how far out from the wall (F) it stands, so the base keeps its footprint
+// on the ribs while the mound leans aside: nipples face outward, the inner slope lengthens, the outer side
+// tucks back toward the arm. MakeHuman's own spacing target only slides the whole breast sideways.
+function turnOut(P, F, turn) {
+  if (!turn) return;
+  const n = P.length / 3, d = new Float32Array(n), ax = { 1: [0, 0, 0, 0], [-1]: [0, 0, 0, 0] }; // per side: sum d, sum d*x, sum d*z, max d
+  for (let i = 0, o = 0; i < n; i++, o += 3) { const w = d[i] = Math.hypot(P[o] - F[o], P[o + 1] - F[o + 1], P[o + 2] - F[o + 2]); if (w < 1e-6) continue;
+    const a = ax[F[o] >= 0 ? 1 : -1]; a[0] += w; a[1] += w * F[o]; a[2] += w * F[o + 2]; if (w > a[3]) a[3] = w; }
+  for (let i = 0, o = 0; i < n; i++, o += 3) {
+    if (d[i] < 1e-6) continue;
+    const sd = F[o] >= 0 ? 1 : -1, a = ax[sd], cx = a[1] / a[0], cz = a[2] / a[0];
+    const ang = turn * TURN * smooth(.05, .7, d[i] / a[3]) * smooth(.004, .035, Math.abs(F[o])), c = Math.cos(ang), sn = Math.sin(ang); // nothing turns on the breastbone
+    const rx = P[o] - cx, rz = P[o + 2] - cz; P[o] = cx + rx * c + sd * rz * sn; P[o + 2] = cz - sd * rx * sn + rz * c;
+  }
+}
+// level 0 -> { p1, p3 }: start from the refined base, redo only what the modifiers reach
+export function refine(H, p0, deep = true) {
+  const p1 = applyRows(H.S1, p0, H.base1.slice(), 3, H.wide1.list); if (!deep) return { p1 };
+  const p2 = applyRows(H.S2, p1, H.base2.slice(), 3, H.wide2.list), p3 = applyRows(H.S3, p2, H.base3.slice(), 3, H.wide3.list);
+  return { p1, p3 };
+}
+
+// Keep a full upper pole tied to the donor's rib attachments as the band is
+// graded. A tape measurement alone can also be satisfied by a broad flat cap.
+const rootFrames=new WeakMap();
+function glandRoots(H) {
+  const source=H.bandSource;
+  if(!source || H.patternOnly)return null;
+  if(rootFrames.has(H))return rootFrames.get(H);
+  const original=ribReference(source).wall0,frames={};
+  for(const side of [1,-1]){
+    const t=3*H.tip[side],shift=[0,0,0];let weight=0, medial=0, medialX=0;
+    for(const i of H.wide1.list){
+      const k=3*i,m=H.mob1[i],x=source.base1[k],y=source.base1[k+1],z=source.base1[k+2];
+      if(side*x<=0 || z<.055 || H.arm1[i]>.04 || m<.03 || m>.62)continue;
+      const w=m*(.65-m)*Math.exp(-(((y-source.base1[t+1])/.068)**2+((x-source.base1[t])/.10)**2));
+      weight+=w;
+      const inner=w*(1-smooth(.44,.84,x/source.base1[t]));
+      medial+=inner;medialX+=inner*(H.base1[k]-source.base1[k]);
+      for(let c=0;c<3;c++)shift[c]+=w*(H.base1[k+c]-source.base1[k+c]);
+    }
+    for(let c=0;c<3;c++)shift[c]/=weight||1;
+    if(medial)shift[0]=medialX/medial; // the medial attachment sets separation
+    frames[side]={origin:original.subarray(t,t+3),shift};
+  }
+  rootFrames.set(H,frames);return frames;
+}
+
+// Everything the simulation and the renderer need for one set of slider values.
+export function buildBody(H, p) {
+  const ref=cupReference(H,()=>shape0(H,weights(p,'flat')),refine);
+  const rawN=shape0(H,weights(p,'natural')),rawS=shape0(H,weights(p,'supported'));
+  const active0=H.cupVertices0;
+  const roundness=smooth(.40,.80,p.upper)*(1-smooth(.15,.50,p.sag));
+  const frames=roundness?glandRoots(H):null;
+  const bake=(raw,scale,turn)=>{
+    const P=raw.slice();applyCupScale(P,ref.wall0,scale,active0);
+    if(frames){
+      const strength=roundness*smooth(.22,.55,scale)*(1-smooth(1.65,2.4,scale));
+      for(const i of active0){
+        const k=3*i,side=Math.sign(ref.wall0[k]),m=H.mob1[i];
+        if(!side || !m)continue;
+        const frame=frames[side],w=strength*m*smooth(.001,.023,Math.abs(ref.wall0[k]));
+        for(let c=0;c<3;c++){
+          const authored=raw[k+c]-(H.base0[k+c]-H.bandSource.base0[k+c]);
+          const target=frame.origin[c]+frame.shift[c]+scale*(authored-frame.origin[c]);
+          P[k+c]+=w*(target-P[k+c]);
+        }
+      }
+    }
+    // Orient the resulting gland, so choosing a smaller cup does not erase
+    // its selected outward direction.
+    turnOut(P,ref.wall0,turn);
+    for(const v of active0){
+      const o=3*v,baseX=ref.wall0[o],side=Math.sign(baseX);
+      // Opposing surfaces may meet in the cleavage. Compress the last few
+      // millimetres smoothly so the inner slopes keep their curvature.
+      const gap=Math.min(.006,.35*Math.abs(baseX)),distance=side*P[o];
+      if(gap && distance<gap)P[o]=side*gap*Math.exp(distance/gap-1);
+    }
+    return P;
+  };
+  const key=[p.size,p.spacing,p.turn,p.sag,p.upper,p.point].join('/');
+  let fit=ref.known.get(key),nat;
+  if(!fit){
+    const solve=solveCup(H,ref,p.size,scale=>refine(H,bake(rawN,scale,p.turn),false).p1);
+    let scale=solve.scale,slope=solve.slope,lastScale,lastDiff,measurements;
+    // Solve cheaply on the simulation surface, then measure the drawn mesh
+    // itself. A secant correction removes any remaining subdivision bias.
+    for(let pass=0;pass<4;pass++){
+      const n0=bake(rawN,scale,p.turn);nat=refine(H,n0);nat.p0=n0;
+      measurements=cupMeasurements(H,nat,ref,solve.ids);
+      const current=measurements.bustCm,error=targetBustCm(p.size,ref.underbustCm)-current;
+      if(Math.abs(error)<.02 || pass===3)break;
+      if(lastScale!==undefined && Math.abs(scale-lastScale)>.000001){
+        const secant=(current-lastDiff)/(scale-lastScale);if(secant>.3)slope=secant;
+      }
+      lastScale=scale;lastDiff=current;scale=Math.max(.0001,scale+clamp(error/slope,-.18,.18));
+    }
+    fit={scale,measurements};if(ref.known.size>=96)ref.known.delete(ref.known.keys().next().value);ref.known.set(key,fit);
+  }else{const n0=bake(rawN,fit.scale,p.turn);nat=refine(H,n0);nat.p0=n0;}
+  const s0=bake(rawS,fit.scale,.4*p.turn),sup=refine(H,s0);sup.p0=s0;
+  const measurements={...fit.measurements};
+  const flat=ref.wall;
+  const n1 = H.n1, all1 = Uint32Array.from({ length: n1 }, (_, i) => i);
+  const baseN = new Float32Array(3 * n1); accumulateNormals(H.faces1, null, flat.p1, baseN, all1);
+  const side = new Int8Array(n1); for (let i = 0; i < n1; i++) side[i] = flat.p1[3 * i] >= 0 ? 1 : -1;
+  // edges of the level-1 quads (+ diagonals) around mobile vertices, triangles per side for the volume constraint
+  const mob = H.mob1, edges = [], seen = new Set(), tris = { 1: [], [-1]: [] };
+  const add = (a, b, s) => { if (!(mob[a] > 0 || mob[b] > 0)) return; const k = a < b ? a * n1 + b : b * n1 + a; if (seen.has(k)) return; seen.add(k); edges.push(a, b, s); };
+  for (const f of H.faces1) {
+    for (let k = 0; k < 4; k++) add(f[k], f[(k + 1) % 4], .25);
+    add(f[0], f[2], .12); add(f[1], f[3], .12);
+    if (mob[f[0]] + mob[f[1]] + mob[f[2]] + mob[f[3]] > 0) { const cx = flat.p1[3 * f[0]] + flat.p1[3 * f[1]] + flat.p1[3 * f[2]] + flat.p1[3 * f[3]]; tris[cx >= 0 ? 1 : -1].push(f[0], f[1], f[2], f[0], f[2], f[3]); }
+  }
+  const origin = {};
+  for (const s of [1, -1]) { const o = 3 * H.tip[s]; origin[s] = [flat.p1[o] - baseN[o] * .03, flat.p1[o + 1] - baseN[o + 1] * .03, flat.p1[o + 2] - baseN[o + 2] * .03]; }
+  // lax: how loose the envelope is. Tissue that has dropped and emptied its upper pole hangs from stretched skin.
+  const lax = clamp(.75 * p.sag + .25 * (1 - p.upper), 0, 1);
+  const sim = { n: n1, restN: nat.p1, restS: sup.p1, base: flat.p1, baseN, mob, side, lax, edges, tris, origin, tip: H.tip, areola: p.areola === undefined ? 0 : areolaRadius(p) };
+  return { sim, nat, sup, flat, measurements };
+}
+
+// A MakeHuman garment follows the body: every vertex is a weighted point of three level-0 body vertices plus an offset.
+export function fitGarment(G, p0, out = new Float32Array(3 * G.n)) {
+  const B = G.bind;
+  for (let k = 0; k < G.n; k++) {
+    const q = 9 * k, a = 3 * B[q], b = 3 * B[q + 1], c = 3 * B[q + 2], wa = B[q + 3], wb = B[q + 4], wc = B[q + 5];
+    for (let i = 0; i < 3; i++) out[3 * k + i] = wa * p0[a + i] + wb * p0[b + i] + wc * p0[c + i] + B[q + 6 + i];
+  }
+  return out;
+}
+
+const garmentCages = new WeakMap();
+const innerCharts = new WeakMap();
+// Extrapolated cup shapes can fold past the sternum. In that small overlap the
+// nearest donor patch may be buried under the opposite breast. Index the true
+// front intersections there so a bridge can clear both lobes without sliding sideways.
+function innerChart(H,shape) {
+  if (innerCharts.has(shape)) return innerCharts.get(shape);
+  let past=0, bottom=Infinity, top=-Infinity;
+  for(const v of H.wide1.list) {
+    const o=3*v, rest=H.base1[o], x=shape.p1[o];
+    if(Math.abs(rest)<.001 || x*rest>=0)continue;
+    past=Math.max(past,Math.abs(x)); bottom=Math.min(bottom,shape.p1[o+1]); top=Math.max(top,shape.p1[o+1]);
+  }
+  if (!past) { innerCharts.set(shape,null); return null; }
+  const radius=.08+2*past, cell=.005, y0=bottom-.09, y1=top+.09;
+  const width=Math.ceil(2*radius/cell), height=Math.ceil((y1-y0)/cell);
+  const bins=Array.from({length:width*height},()=>[]), P=shape.p3;
+  for(const f of H.faces3) {
+    const a=3*f[0], ax=P[a], ay=P[a+1], az=P[a+2];
+    for(let i=1;i+1<f.length;i++) {
+      const b=3*f[i], c=3*f[i+1], bx=P[b], by=P[b+1], cx=P[c], cy=P[c+1];
+      const left=Math.min(ax,bx,cx), right=Math.max(ax,bx,cx), low=Math.min(ay,by,cy), high=Math.max(ay,by,cy);
+      if (right< -radius || left>radius || high<y0 || low>y1 || Math.max(az,P[b+2],P[c+2])<=0) continue;
+      const ux=bx-ax,uy=by-ay,vx=cx-ax,vy=cy-ay,det=ux*vy-uy*vx;
+      if(Math.abs(det)<1e-12)continue;
+      const tri=[ax,ay,az,ux,uy,P[b+2]-az,vx,vy,P[c+2]-az,1/det];
+      const x0=Math.max(0,Math.floor((left+radius)/cell)), x1=Math.min(width-1,Math.floor((right+radius)/cell));
+      for(let y=Math.max(0,Math.floor((low-y0)/cell));y<=Math.min(height-1,Math.floor((high-y0)/cell));y++)
+        for(let x=x0;x<=x1;x++)bins[y*width+x].push(tri);
+    }
+  }
+  const chart=p=>{
+    if(Math.abs(p.x)>=radius || p.y<y0 || p.y>=y1 || p.z<=0)return 0;
+    const bin=bins[Math.floor((p.y-y0)/cell)*width+Math.floor((p.x+radius)/cell)];
+    let winding=0, front=-Infinity;
+    for(const t of bin) {
+      const dx=p.x-t[0],dy=p.y-t[1],u=(dx*t[7]-dy*t[6])*t[9],v=(t[3]*dy-t[4]*dx)*t[9];
+      if(u<0 || v<0 || u+v>1) continue;
+      const z=t[2]+u*t[5]+v*t[8];
+      if(z>p.z){ winding+=Math.sign(t[9]); front=Math.max(front,z); }
+    }
+    return winding>0 ? front+.0013-p.z : 0;
+  };
+  innerCharts.set(shape,chart); return chart;
+}
+// Follow a connected patch rather than jumping to an adjacent finger, leg or
+// breast across a narrow gap. Coarse donor indices persist in the fine mesh.
+export function closestSkinVertex(H, P, x, y, z, seed) {
+  const {faces3,vf3}=H;
+  let v=H.skinSeeds.get(seed)??seed,o=3*v,best=(x-P[o])**2+(y-P[o+1])**2+(z-P[o+2])**2;
+  for(;;){
+    const previous=v;
+    for(let j=vf3.start[previous];j<vf3.start[previous+1];j++)for(const k of faces3[vf3.list[j]]){
+      o=3*k;const d=(x-P[o])**2+(y-P[o+1])**2+(z-P[o+2])**2;
+      if(d<best){best=d;v=k;}
+    }
+    if(previous===v)return v;
+  }
+}
+
+// The cloth solver carries the control cage, while the visible fabric is subdivided.
+// Correct the cage only where samples of that smoothed cloth cut into this body shape.
+export function fitWornGarment(H, G, shape, out = new Float32Array(3 * G.n), {strapsOnly=false}={}) {
+  if(!strapsOnly)fitGarment(G,shape.p0,out);
+  let cage=garmentCages.get(G);
+  if (!cage) {
+    const stencil=catmullClark(G.n,G.faces), seeds=new Uint32Array(stencil.n);
+    const invNorm=new Float32Array(stencil.n);
+    for(let i=0;i<stencil.n;i++) {
+      let strongest=-Infinity, norm=0;
+      for(let j=stencil.rowStart[i];j<stencil.rowStart[i+1];j++) {
+        const w=stencil.w[j], offset=9*stencil.col[j]; norm+=w*w;
+        for(let k=0;k<3;k++) {
+          const weight=w*G.bind[offset+3+k];
+          if (weight>strongest) { strongest=weight; seeds[i]=G.bind[offset+k]; }
+        }
+      }
+      invNorm[i]=1/norm;
+    }
+    cage={stencil,seeds,invNorm}; garmentCages.set(G,cage);
+  }
+  const {stencil:S,seeds,invNorm}=cage, hint=seeds.slice();
+  const P=shape.p3, {faces3,vf3}=H;
+  const bridge=strapsOnly?null:innerChart(H,shape);
+  const p=new Vector3(), tri=new Triangle(), closest=new Vector3(), normal=new Vector3(), hit=new Vector3();
+  for(let pass=0;pass<3;pass++) {
+    let largest=0;
+    for(let i=0;i<S.n;i++) {
+      const start=S.rowStart[i], end=S.rowStart[i+1];
+      p.set(0,0,0);
+      for(let j=start;j<end;j++) {
+        const o=3*S.col[j], w=S.w[j]; p.x+=w*out[o]; p.y+=w*out[o+1]; p.z+=w*out[o+2];
+      }
+      const top=shape.p1[3*H.tip[p.x>=0?1:-1]+1];
+      const strap=G.profile==='band'?0:smooth(top+.025,top+.065,p.y)*(1-smooth(.12,.5,H.mob1[seeds[i]]));
+      if(strapsOnly && strap<=0)continue;
+      // Walk only the connected donor patch. This keeps an underarm seam on the torso
+      // and keeps a cup on its own breast when opposite surfaces come close.
+      const v=hint[i]=closestSkinVertex(H,P,p.x,p.y,p.z,hint[i]);
+      let best=Infinity;
+      for(let j=vf3.start[v];j<vf3.start[v+1];j++) {
+        const face=faces3[vf3.list[j]]; tri.a.fromArray(P,3*face[0]);
+        for(let k=1;k+1<face.length;k++) {
+          tri.b.fromArray(P,3*face[k]); tri.c.fromArray(P,3*face[k+1]);
+          tri.closestPointToPoint(p,closest);
+          const distance=p.distanceToSquared(closest);
+          if (distance<best) { best=distance; hit.copy(closest); tri.getNormal(normal); }
+        }
+      }
+      const gap=(p.x-hit.x)*normal.x+(p.y-hit.y)*normal.y+(p.z-hit.z)*normal.z;
+      let lift=Math.max(0,.0013-gap);
+      if(!lift && gap>.0025 && gap<.025 && G.profile!=='band'){
+        // A narrow shoulder strap settles onto the upper ribs. It can
+        // bridge small hollows between its chest and shoulder contacts.
+        lift=-.65*strap*(gap-.0025);
+      }
+      const forward=bridge && pass>0 ? bridge(p) : 0;
+      if(forward>0) { lift=forward; normal.set(0,0,1); }
+      if(Math.abs(lift)<=.000015 || !Number.isFinite(best))continue;
+      largest=Math.max(largest,Math.abs(lift));
+      for(let j=start;j<end;j++) {
+        const o=3*S.col[j], delta=.9*lift*S.w[j]*invNorm[i];
+        out[o]+=normal.x*delta; out[o+1]+=normal.y*delta; out[o+2]+=normal.z*delta;
+      }
+    }
+    if(largest<.00007)break;
+  }
+  return out;
+}
