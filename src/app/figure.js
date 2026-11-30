@@ -70,7 +70,15 @@ let live, relief, fullUpload = false; // live: { verts, faces } that change afte
 const supDisplay = [1, 1]; // the support actually drawn, easing toward bra.support
 export let showStrain = false;
 
-function facesOf(verts) { const mark = new Uint8Array(H.faces3.length), l = []; for (const v of verts) for (let q = H.vf3.start[v]; q < H.vf3.start[v + 1]; q++) { const f = H.vf3.list[q]; if (!mark[f]) { mark[f] = 1; l.push(f); } } return Uint32Array.from(l); }
+// Called per frame for the skin under a moving cuff: one shared mark array, cleared by the faces it marked.
+let faceMark = new Uint8Array(0);
+function facesOf(verts) {
+  if (faceMark.length !== H.faces3.length) faceMark = new Uint8Array(H.faces3.length);
+  const mark = faceMark, l = [];
+  for (const v of verts) for (let q = H.vf3.start[v]; q < H.vf3.start[v + 1]; q++) { const f = H.vf3.list[q]; if (!mark[f]) { mark[f] = 1; l.push(f); } }
+  for (const f of l) mark[f] = 0;
+  return Uint32Array.from(l);
+}
 
 export function regenerate(newBody = false, preserveLower=false) {
   const first = newBody || !human;
