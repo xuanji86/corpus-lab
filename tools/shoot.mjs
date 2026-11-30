@@ -1,5 +1,5 @@
 // Fixed-view screenshots for before/after comparison. With the preview running:
-//   node tools/shoot.mjs [http://localhost:5178/] [outDir=.shots/views]
+//   node tools/shoot.mjs [http://localhost:5178/] [outDir=.shots/views] [pose]
 // Requires Node 22+ and a local Chrome (CHROME_PATH overrides the binary).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -40,6 +40,35 @@ const VIEWS = [
   ['ui-phone-bare', phone, 'click("[data-frame=full]"); click("[data-view=front]")'],
 ];
 
+// The standing pose of every body style: full figure, joints, hands and feet up close,
+// both hosiery types and bare skin. Cameras aim at the body's landmarks, so a new
+// stance keeps them on target.   node tools/shoot.mjs <url> <outDir> pose
+const aim = (target, yaw, pitch, dist) => `(()=>{const L=__lab.humanData.landmarks,c=__lab.camera,t=${target},y=${yaw}*Math.PI/180,p=${pitch}*Math.PI/180;
+  c.position.set(t[0]+${dist}*Math.sin(y)*Math.cos(p),t[1]+${dist}*Math.sin(p),t[2]+${dist}*Math.cos(y)*Math.cos(p));c.lookAt(...t);c.updateMatrixWorld();})()`;
+const middle = (a, b) => `L.${a}.position.map((v,i)=>(v+L.${b}.position[i])/2)`;
+const knees = middle('leftKnee', 'rightKnee'), ankles = middle('leftAnkle', 'rightAnkle'), thighs = '[0,(L.leftHip.position[1]+L.leftKnee.position[1])/2,.03]';
+const hand = 'L.leftWrist.position.map((v,i)=>v+(i===1?-.07:0))', pick = (group, id) => `click('#${group} [data-v="${id}"]')`;
+const POSE = [];
+for (const s of ['standard', 'full', 'mature']) POSE.push(
+  [s + '-full-front', desktop, `${pick('bodyStyles', s)}; closePanel.click(); click("[data-frame=full]"); click("[data-view=front]")`, 2500],
+  [s + '-full-side', desktop, 'click("[data-view=side]")'], [s + '-full-back', desktop, 'click("[data-view=back]")'],
+  [s + '-legs-front', desktop, aim(knees, 0, 3, 1.25)], [s + '-legs-back', desktop, aim(knees, 180, 3, 1.25)],
+  [s + '-crotch', desktop, aim(thighs, 0, -12, .75)], [s + '-knees-side', desktop, aim(knees, 90, 0, .8)],
+  [s + '-feet', desktop, aim(ankles, 20, 25, .7)], [s + '-feet-top', desktop, aim(ankles, 0, 80, .8)],
+  [s + '-hand-side', desktop, aim(hand, 90, 0, .45)], [s + '-hand-front', desktop, aim(hand, 0, 0, .5)], [s + '-hand-back', desktop, aim(hand, 180, 0, .5)],
+  [s + '-armpit', desktop, aim('[.12,.28,0]', 60, -5, .7)]);
+POSE.push(
+  ['pantyhose-front', desktop, `${pick('bodyStyles', 'standard')}; ${pick('hoseChoices', 'pantyhose-01')}; click("[data-view=front]")`, 2500],
+  ['pantyhose-crotch', desktop, aim(thighs, 0, -12, .75)], ['pantyhose-back', desktop, aim(knees, 180, 3, 1.25)],
+  ['stockings-belt', desktop, `${pick('hoseChoices', 'sheer-stockings')}; ${pick('beltChoices', 'suspender-belt')}; ` + aim(thighs, 35, 0, 1.1)],
+  ['stockings-belt-back', desktop, aim(thighs, 180, 0, 1.1)],
+  ['full-pantyhose', desktop, `${pick('bodyStyles', 'full')}; ${pick('beltChoices', 'none')}; ${pick('hoseChoices', 'pantyhose-01')}`, 2500],
+  ['full-pantyhose-crotch', desktop, aim(thighs, 0, -12, .75)],
+  ['bare-front', desktop, `${pick('bodyStyles', 'standard')}`, 2500],
+  ['bare-front', desktop, '__lab.bra.release(); __lab.tick(600, 1/120); click("[data-view=front]")'],
+  ['bare-armpit', desktop, aim('[.13,.26,0]', 55, -5, .7)]);
+const shots = process.argv[4] === 'pose' ? POSE : VIEWS;
+
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-shoot-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const browser = spawn(exe, ['--headless', '--no-first-run', '--hide-scrollbars', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
@@ -73,9 +102,9 @@ try {
   }
   await evaluate('window.click = selector => document.querySelector(selector).click(); 0');
   await mkdir(out, { recursive: true });
-  for (const [name, viewport, script] of VIEWS) {
+  for (const [name, viewport, script, settle = 400] of shots) {
     await call('Emulation.setDeviceMetricsOverride', viewport); await pause(250); // the breakpoint listener reopens or closes the panel
-    await evaluate(script + '; 0'); await pause(400); // layout, ResizeObserver and texture decodes
+    await evaluate(script + '; 0'); await pause(settle); // layout, ResizeObserver, texture decodes and body-style loads
     await evaluate('__lab.tick(240, 1/120); 0'); await pause(150); await evaluate('__lab.tick(2, 1/120); 0');
     const { data } = await call('Page.captureScreenshot', { format: 'png' });
     await writeFile(path.join(out, name + '.png'), Buffer.from(data, 'base64'));

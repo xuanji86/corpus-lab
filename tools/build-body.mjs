@@ -4,6 +4,7 @@
 // arms and hands kept and lowered to the sides. Breast modifiers are kept as sparse morph targets.
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { graftPelvis } from './build-pelvis.mjs';
+import { loadRig, poseVertices, restPose, pressOut } from './body-pose.mjs';
 const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
 const SCALE = .1; // decimetres -> metres
 
@@ -38,33 +39,21 @@ function applyTarget(points,name,weight) {
 // Standard is the adult donor used by the original project. The alternatives
 // interpolate official body macros before posing; breast controls stay independent.
 const profiles={
-  standard:{label:'标准'},
-  full:{label:'丰满',macro:'young-averagemuscle-maxweight',blend:.80},
-  mature:{label:'成熟',age:.60,macro:'old-minmuscle-averageweight',blend:.34}
+  standard:{label:'标准',pose:{forearmOut:2.5}},
+  full:{label:'丰满',macro:'young-averagemuscle-maxweight',blend:.80,pose:{forearmOut:4}},
+  mature:{label:'成熟',age:.60,macro:'old-minmuscle-averageweight',blend:.34,pose:{forearmOut:1,toeOut:8}}
 };
 
-// ---- arms: full arms and hands, lowered from MakeHuman's A-pose with its own rig (CC0) ----------
-const skel = JSON.parse(fs.readFileSync(path.join(MH, 'rigs', 'default.mhskel'), 'utf8'));
-const W = JSON.parse(fs.readFileSync(path.join(MH, 'rigs', 'default_weights.mhw'), 'utf8')).weights;
-const chain = root => { const out = [root]; for (let i = 0; i < out.length; i++) for (const [k, b] of Object.entries(skel.bones)) if (b.parent === out[i]) out.push(k); return out; };
-const joint = (points,name) => { const ids = skel.joints[name], c = [0, 0, 0]; for (const i of ids) for (let k = 0; k < 3; k++) c[k] += points[i][k] / ids.length; return c; };
-const weightOf = (bones, scale = 1, into = new Float32Array(donor.length)) => { for (const b of bones) for (const [i, w] of W[b] || []) into[i] += w * scale; return into; };
+// ---- pose: MakeHuman's A-pose -> a relaxed symmetric stance, with its own rig (CC0) ----------
+const rig=loadRig(MH,donor.length);
+const weightOf = (bones, scale = 1, into = new Float32Array(donor.length)) => { for (const b of bones) for (const [i, w] of rig.W[b] || []) into[i] += w * scale; return into; };
 const armW = new Float32Array(donor.length); // how much of each vertex belongs to an arm (either side)
-const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], unit = a => { const l = Math.hypot(...a) || 1; return a.map(x => x / l); };
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-const rotate = (p, pivot, k, ang) => { // Rodrigues, in place
-  const v = sub(p, pivot), c = Math.cos(ang), s = Math.sin(ang), kv = cross(k, v), kd = dot(k, v) * (1 - c);
-  for (let i = 0; i < 3; i++) p[i] = pivot[i] + v[i] * c + kv[i] * s + k[i] * kd;
-};
-const turn = (from, to) => { const k = cross(from, to), l = Math.hypot(...k); return { axis: l > 1e-9 ? k.map(x => x / l) : [0, 0, 1], ang: Math.atan2(l, dot(from, to)) }; };
-const HANG = 11 * Math.PI / 180, FLEX = 16 * Math.PI / 180; // upper arm off vertical; forearm flexed forward of it
-const arms=[['L',1],['R',-1]].map(([sd,sign])=>{
-  const arm = chain('upperarm01.' + sd), fore = chain('lowerarm01.' + sd);
-  const wa = weightOf(arm); weightOf(['shoulder01.' + sd], .3, wa); const wf = weightOf(fore);
+for(const sd of ['L','R']) {
+  const wa = weightOf(rig.chain('upperarm01.' + sd)); weightOf(['shoulder01.' + sd], .3, wa);
   for(let i=0;i<wa.length;i++) armW[i]=Math.max(armW[i],Math.min(1,wa[i]));
-  return {sd,sign,wa,wf};
-});
-function adult(profile) {
+}
+const joint=rig.joint;
+export function morph(profile) {
   const points=donor.map(p=>p.slice()), blend=profile.blend??0, age=profile.age??0;
   applyTarget(points,'universal-female-young-averagemuscle-averageweight',1-blend);
   if(blend)applyTarget(points,'universal-female-'+profile.macro,blend);
@@ -72,22 +61,30 @@ function adult(profile) {
     applyTarget(points,ethnicity+'-female-young',(1-age)/3);
     applyTarget(points,ethnicity+'-female-old',age/3);
   }
-  for(const {sd,sign,wa,wf} of arms) {
-    const shoulder = joint(points,'upperarm01.' + sd + '____head'), elbow = joint(points,'lowerarm01.' + sd + '____head'), wrist = joint(points,'wrist.' + sd + '____head');
-    // 1. swing the whole arm about the shoulder until the upper arm hangs just off vertical
-    const upper = [sign * Math.sin(HANG), -Math.cos(HANG), 0], r1 = turn(unit(sub(elbow, shoulder)), upper);
-    rotate(elbow, shoulder, r1.axis, r1.ang); rotate(wrist, shoulder, r1.axis, r1.ang);
-    // 2. open the elbow: forearm nearly in line with the upper arm, a little forward
-    const lower = unit([upper[0] * Math.cos(FLEX), upper[1] * Math.cos(FLEX), Math.sin(FLEX)]), r2 = turn(unit(sub(wrist, elbow)), lower);
-    // the angle, not the position, is blended by weight: joints bend instead of collapsing
-    for (let i = 0; i < points.length; i++) {
-      if (wa[i] > 0) rotate(points[i], shoulder, r1.axis, r1.ang * Math.min(1, wa[i]));
-      if (wf[i] > 0) rotate(points[i], elbow, r2.axis, r2.ang * Math.min(1, wf[i]));
-    }
-  }
+  return points;
+}
+const adjacency=donor.map(()=>[]);
+for(const f of F)f.forEach((a,k)=>{const b=f[(k+1)%f.length];if(!adjacency[a].includes(b)){adjacency[a].push(b);adjacency[b].push(a);}});
+const upperArm=rig.carry('upperarm01.L').map((w,i)=>w+rig.carry('upperarm01.R')[i]);
+const thighs=rig.carry('upperleg01.L').map((w,i)=>w+rig.carry('upperleg01.R')[i]);
+const ramp=(a,b,x)=>{const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t);};
+// The style's static stance, then any further joint rotations (see tools/body-pose.mjs).
+// `extra` is a second pass: its axes and aims are in the stance's frame, and the
+// stance's own aims cannot undo a rotation it adds to a parent bone.
+export function adult(profile,extra=[]) {
+  const points=morph(profile);
+  poseVertices(points,rig,restPose(profile.pose));
+  // A fuller chest meets the hanging upper arm below the armpit: flatten the arm's inner
+  // skin against it. The armpit crease itself (within 10 cm of the shoulder) is left alone.
+  const crease=joint(points,'upperarm01.L____head')[1]-1;
+  pressOut(points,F,i=>points[i][1]<crease?ramp(.5,.9,upperArm[i]):0,
+    i=>upperArm[i]<.05&&thighs[i]<.3&&points[i][1]<crease+.3,{clear:.025,reach:.2,adjacency});
+  if(extra.length)poseVertices(points,rig,extra);
   return points;
 }
 const V=adult(profiles.standard);
+// MakeHuman measures proxy offset scales on the unposed mesh; posed limbs would rescale them.
+const V0=morph(profiles.standard);
 
 // ---- crop --------------------------------------------------------------------
 const NECK = 5.62; // dm
@@ -215,7 +212,7 @@ function garment(id, dir, label, profile, closure, author = 'punkduck') {
     if (!spec.length) return 1;
     const [a,b,ref]=spec.map(Number);
     if (!V[a] || !V[b] || !(ref>0)) throw Error(dir + ': invalid '+key);
-    return Math.abs(V[a][axis]-V[b][axis])/ref;
+    return Math.abs(V0[a][axis]-V0[b][axis])/ref;
   });
   const loose = v => {
     if (!Number.isInteger(v) || !V[v]) throw Error(dir + ': missing body vertex ' + v);
@@ -322,7 +319,7 @@ const lowerGarments={
   'sheer-stockings':{...garment('sheer-stockings','punkduck_french_lingerie_stockings','长筒丝袜','sheer-knit','elastic'),category:'hosiery'},
 };
 
-const pelvis=graftPelvis(path.join(MH,'adult_female_genitalia_remapped'),V,remap,P,faces,fuv);
+const pelvis=graftPelvis(path.join(MH,'adult_female_genitalia_remapped'),V,remap,P,faces,fuv,V0);
 faces=pelvis.faces; fuv=pelvis.uvs;
 while(arm.length<P.length)arm.push(0);
 
@@ -350,7 +347,8 @@ function measurements(pos,posed) {
     else if(rightSole<0 || p[1]<pos[rightSole][1])rightSole=i;
   }
   const landmarks={};
-  for(const [name,bone]of Object.entries({pelvis:'root',leftHip:'upperleg01.L',rightHip:'upperleg01.R',leftKnee:'lowerleg01.L',rightKnee:'lowerleg01.R',leftAnkle:'foot.L',rightAnkle:'foot.R'})) {
+  for(const [name,bone]of Object.entries({pelvis:'root',leftHip:'upperleg01.L',rightHip:'upperleg01.R',leftKnee:'lowerleg01.L',rightKnee:'lowerleg01.R',leftAnkle:'foot.L',rightAnkle:'foot.R',
+    leftShoulder:'upperarm01.L',rightShoulder:'upperarm01.R',leftElbow:'lowerarm01.L',rightElbow:'lowerarm01.R',leftWrist:'wrist.L',rightWrist:'wrist.R'})) {
     const p=joint(posed,bone+'____head');
     let vertex=0,distance=Infinity;
     for(let i=0;i<nSkin;i++) {
@@ -369,21 +367,38 @@ function measurements(pos,posed) {
   return {bounds:{min:min.map(meters),max:max.map(meters),height:meters(max[1]-min[1])},feetY:meters(min[1]),landmarks};
 }
 const baseline=measurements(P,V);
-const leftLeg=weightOf(chain('upperleg01.L')),rightLeg=weightOf(chain('upperleg01.R'));
+const leftLeg=weightOf(rig.chain('upperleg01.L')),rightLeg=weightOf(rig.chain('upperleg01.R'));
 const leg=new Array(P.length).fill(0);
 for(const [source,i] of remap)leg[i]=+Math.max(-1,Math.min(1,leftLeg[source]-rightLeg[source])).toFixed(4);
 const stylesDir=path.join(here,'..','public','bodies');fs.mkdirSync(stylesDir,{recursive:true});
 const bodyStyles={standard:{label:profiles.standard.label,feetY:baseline.feetY,bounds:baseline.bounds}};
 const styleFiles=[];
-for(const [id,profile]of Object.entries(profiles)) {
-  if(id==='standard')continue;
-  const posed=adult(profile), pos=new Array(P.length);
+// Donor-space posed points -> the packed vertex layout of body.json (decimetres).
+function pack(posed,rest) {
+  const pos=new Array(P.length);
   for(const [source,i]of remap)pos[i]=posed[source].slice();
-  pelvis.pose(pos,posed);
+  pelvis.pose(pos,posed,rest);
   for(const {loop,ring,ci} of capRecipes) {
     const {c}=flattenCut(pos,loop);pos[ci]=c;
     loop.forEach((v,k)=>{pos[ring[k]]=pos[v].map((x,a)=>c[a]+.86*(x-c[a]));});
   }
+  return pos;
+}
+// Positions of every body.json vertex (metres, the file's frame: before the
+// runtime's vertical shift) for one body style, in its static stance plus `extra`
+// joint rotations applied on top of it:
+//   bodyPositions('full',[{bone:'lowerleg01.L',bend:25}])
+// Subtract bodyPositions(id) for per-vertex offsets from the static stance.
+export function bodyPositions(id='standard',extra=[]) {
+  if(!Object.hasOwn(profiles,id))throw Error('Unknown body style: '+id);
+  const pos=pack(adult(profiles[id],extra),morph(profiles[id])), out=new Float64Array(3*pos.length);
+  pos.forEach((p,i)=>{for(let k=0;k<3;k++)out[3*i+k]=p[k]*SCALE;});
+  return out;
+}
+export const bodyStyleIds=Object.keys(profiles);
+for(const [id,profile]of Object.entries(profiles)) {
+  if(id==='standard')continue;
+  const posed=adult(profile), pos=pack(posed,morph(profile));
   const idx=[],d=[];
   for(let i=0;i<P.length;i++) {
     const shift=pos[i].map((v,a)=>+(meters(v)-meters(P[i][a])).toFixed(5));
@@ -404,12 +419,16 @@ const file = path.join(here, '..', 'public', 'body.json');
   const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
-// Serve the old complete file until its replacement is ready. Publish the index last.
-for (const [dest,data] of [...styleFiles,[file,out]]) {
-  const tmp=dest+'.tmp-'+process.pid;
-  try { fs.writeFileSync(tmp,JSON.stringify(data)); fs.renameSync(tmp,dest); }
-  finally { fs.rmSync(tmp,{force:true}); }
+export { rig, profiles, out as bodyAsset, styleFiles, pack };
+// Importing this module (for bodyPositions) builds everything in memory but writes nothing.
+if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
+  // Serve the old complete file until its replacement is ready. Publish the index last.
+  for (const [dest,data] of [...styleFiles,[file,out]]) {
+    const tmp=dest+'.tmp-'+process.pid;
+    try { fs.writeFileSync(tmp,JSON.stringify(data)); fs.renameSync(tmp,dest); }
+    finally { fs.rmSync(tmp,{force:true}); }
+  }
+  const bb = [0, 1, 2].map(k => [Math.min(...P.map(p => p[k])) * SCALE, Math.max(...P.map(p => p[k])) * SCALE].map(x => x.toFixed(3)));
+  console.log(`pelvic detail vertices ${P.length-pelvis.start}; loose garment anchors ${pelvis.start-nSkin}; verts ${P.length} faces ${faces.length} caps ${JSON.stringify(caps)} bbox ${JSON.stringify(bb)} -> ${(fs.statSync(file).size / 1024).toFixed(0)} KB`);
+  for (const [k, t] of Object.entries(targets)) console.log(' ', k.padEnd(24), t.idx.length);
 }
-const bb = [0, 1, 2].map(k => [Math.min(...P.map(p => p[k])) * SCALE, Math.max(...P.map(p => p[k])) * SCALE].map(x => x.toFixed(3)));
-console.log(`pelvic detail vertices ${P.length-pelvis.start}; loose garment anchors ${pelvis.start-nSkin}; verts ${P.length} faces ${faces.length} caps ${JSON.stringify(caps)} bbox ${JSON.stringify(bb)} -> ${(fs.statSync(file).size / 1024).toFixed(0)} KB`);
-for (const [k, t] of Object.entries(targets)) console.log(' ', k.padEnd(24), t.idx.length);

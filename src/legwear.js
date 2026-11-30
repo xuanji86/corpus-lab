@@ -23,6 +23,30 @@ function strongestParents(S,parent) {
   });
 }
 
+// Start the fitted pattern from the skin vertex that is actually nearest. A greedy
+// walk from the binding vertex can stop on the far side of a fold (the vulva, the
+// groin crease) and leave fabric under the skin there. Later walks start from these.
+function nearestSeeds(H,skin,P,seeds) {
+  const cell=.01,grid=new Map(),key=(x,y,z)=>(Math.floor(x/cell)*4096+Math.floor(y/cell))*4096+Math.floor(z/cell);
+  const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+  for(let i=0;i<P.length;i++){const k=i%3;lo[k]=Math.min(lo[k],P[i]);hi[k]=Math.max(hi[k],P[i]);}
+  const {start}=H.vf3;
+  for(let v=0;v<skin.length/3;v++){
+    if(start[v]===start[v+1])continue; // a retired garment anchor inside the pelvis, not surface
+    const x=skin[3*v],y=skin[3*v+1],z=skin[3*v+2];
+    if(x<lo[0]-cell||x>hi[0]+cell||y<lo[1]-cell||y>hi[1]+cell||z<lo[2]-cell||z>hi[2]+cell)continue;
+    const k=key(x,y,z);let list=grid.get(k);if(!list)grid.set(k,list=[]);list.push(v);
+  }
+  for(let i=0;i<seeds.length;i++){
+    const x=P[3*i],y=P[3*i+1],z=P[3*i+2],cx=Math.floor(x/cell),cy=Math.floor(y/cell),cz=Math.floor(z/cell);
+    let best=Infinity,nearest=-1;
+    for(let a=-1;a<=1;a++)for(let b=-1;b<=1;b++)for(let c=-1;c<=1;c++)for(const v of grid.get(((cx+a)*4096+cy+b)*4096+cz+c)??[]){
+      const d=(x-skin[3*v])**2+(y-skin[3*v+1])**2+(z-skin[3*v+2])**2;if(d<best){best=d;nearest=v;}
+    }
+    if(nearest>=0)seeds[i]=nearest;
+  }
+}
+
 // Cross sections of the actual leg/hips. A sliding cuff follows these measured
 // circumferences; a free pull never changes the wearer's fitted coordinates.
 class BodySections {
@@ -176,6 +200,7 @@ export class Legwear {
       for(let k=1;k<3;k++)if(b[j+3+k]>b[j+3+best])best=k;
       return b[j+best];
     });
+    nearestSeeds(H,skin,this.rest,this.seed);
     this.correctSkin(this.rest,this.seed,Uint32Array.from({length:n},(_,i)=>i));
     this.fineSeed=strongestParents(F,strongestParents(this.mid,this.seed));
     this.pos=this.rest.slice();this.prev=this.rest.slice();this.offset=new Float32Array(3*n);
@@ -239,7 +264,7 @@ export class Legwear {
     if(this.pantyhose)this.mesh.renderOrder=1;
     this.mesh.castShadow=!this.hose;this.mesh.receiveShadow=true;this.mesh.frustumCulled=false;
     this.dir=new THREE.Vector3();this.hand=new THREE.Vector3();this.localStart=new THREE.Vector3();this.worldStart=new THREE.Vector3();this.tmp=new THREE.Vector3();
-    this.setOpacity(.45);this.correctSkin(this.fineRest,this.fineSeed,this.all);this.finePos.set(this.fineRest);
+    this.setOpacity(.45);nearestSeeds(H,skin,this.fineRest,this.fineSeed);this.correctSkin(this.fineRest,this.fineSeed,this.all);this.finePos.set(this.fineRest);
     this.joinSeams(this.fineRest);this.finePos.set(this.fineRest);
     this.worn=this.rest.slice();this.fineWorn=this.fineRest.slice();
     if(this.hose)this.runs=new StockingRuns(this);
