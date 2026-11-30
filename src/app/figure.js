@@ -237,6 +237,8 @@ function fitUpperBody(keepLower) {
 // The lower body changed shape: the skin, its pull reaction and the lower wear are rebuilt on it. The
 // upper body is the same (or lifted with longer legs): the upper garment refits as for a breast slider.
 // The view hears 'reshaped' once the new body is drawn.
+// lazy: the lower wear is rebuilt from scratch (~150 of ~190 ms per step with stockings, and tears are
+// mended); give Legwear a refit that keeps its mesh, material and stencils if dragging must be smoother.
 function fitLegs() {
   notify('release');H=withLegs(withBand(rawBody,params.band),params.legs);
   regenerate(true,false,true);notify('reshaped');
