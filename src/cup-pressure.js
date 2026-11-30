@@ -3,7 +3,7 @@
 import { Vector3 } from '../public/vendor/three-r170/three.module.min.js';
 import { accumulateNormals } from './human.js';
 import { applyRows } from './subdiv.js';
-import { apexLining, cupCells, cupTravel } from './cup-surface.js';
+import { apexLining, clothSurface, cupCells, cupTravel } from './cup-surface.js';
 
 const patches=new WeakMap();
 function cupPatch(H,bra,soft) {
@@ -35,7 +35,8 @@ function cupPatch(H,bra,soft) {
   patches.set(bra.reference,rows);return rows;
 }
 const smooth=v=>{const t=Math.max(0,Math.min(1,v));return t*t*(3-2*t);};
-function distributeCupLoad(H,body,bra,soft) {
+const SPILL=2,COVER=.06; // COVER: farthest a cup panel can stand off the skin it covers
+function distributeCupLoad(H,body,bra,soft,surface) {
   const source=body.sup;
   if(Math.min(...bra.coverage)>=.998)return source;
   const rows=cupPatch(H,bra,soft),R=bra.reference.shape.p1,P=source.p1;
@@ -44,11 +45,13 @@ function distributeCupLoad(H,body,bra,soft) {
   accumulateNormals(H.faces1,null,P,normals,H.wide1.list);
   // Seat the supported tissue on the fitted inner panel. Distance from that
   // panel controls how its load decays across the open perimeter.
-  const room=new Float32Array(H.n1);
+  const share=new Float32Array(H.n1),open=new Float32Array(H.n1),beyond=new Float32Array(H.n1),reach=new Float32Array(H.n1),plane=new Float32Array(H.n1);
   for(const {i,face,weights,d,normal} of rows){
     const k=3*i,m=soft.g.mob[i],release=smooth((d-.003)/.045);
     const depth=Math.hypot(P[k]-soft.g.base[k],P[k+1]-soft.g.base[k+1],P[k+2]-soft.g.base[k+2]);
-    const freeTravel=.28*depth*m;
+    // The breasts meet on the midline: a vertex there bounds both lobes, so
+    // it is loaded without sideways travel and is moved by neither side alone.
+    const midline=Math.abs(soft.g.base[k])<1e-5;
     let gap=0;
     if(face){
       gap=.0005;
@@ -65,7 +68,7 @@ function distributeCupLoad(H,body,bra,soft) {
     const tip=3*H.tip[soft.g.side[i]];
     const lower=bra.foldLoad*smooth((P[tip+1]-.02-P[k+1])/.04);
     let press=0;
-    if(face)for(let c=0;c<3;c++){
+    if(face)for(let c=midline?1:0;c<3;c++){
       let seat=0;for(let j=0;j<3;j++){
         const a=3*face[j]+c;seat+=weights[j]*(bra.fitS[a]-bra.pattern[a]);
       }
@@ -77,12 +80,15 @@ function distributeCupLoad(H,body,bra,soft) {
       const displacement=load*(mapped+lower*(supported-mapped));
       p1[k+c]+=displacement;press-=displacement*normal[c];
     }
+    // Past the hem the panel's surface, continued, still holds the skin it pressed.
     const align=normal[0]*normals[k]+normal[1]*normals[k+1]+normal[2]*normals[k+2];
-    const inner=face && align>.20 ? Math.max(0,(press-gap)/align):freeTravel;
-    room[i]=((1-release)*Math.min(freeTravel,inner)+release*freeTravel)*(1-lower)*(1-medial);
+    plane[i]=face && align>.20 ? Math.max(0,(press-gap)/align):Infinity;
+    reach[i]=.28*depth*m;open[i]=release;beyond[i]=smooth((d-.003)/.015);share[i]=midline?0:(1-lower)*(1-medial);
   }
+  // Every recovery below stops at the first sewn surface along its direction.
+  const path=cupTravel(bra,surface);
   if(bra.foldLoad>0){
-    const path=cupTravel(bra),travel=new Float32Array(H.n1),length=new Float32Array(H.n1);
+    const travel=new Float32Array(H.n1),length=new Float32Array(H.n1);
     for(const {i} of rows){
       const k=3*i, dx=P[k]-p1[k],dy=P[k+1]-p1[k+1],dz=P[k+2]-p1[k+2],l=Math.hypot(dx,dy,dz);
       length[i]=l;travel[i]=bra.foldLoad*path(p1,k,dx,dy,dz,l);
@@ -102,27 +108,48 @@ function distributeCupLoad(H,body,bra,soft) {
     }
     for(const {i} of rows){const k=3*i,t=length[i]?travel[i]/length[i]:0;
       for(let c=0;c<3;c++)p1[k+c]+=t*(P[k+c]-p1[k+c]);
-      room[i]=path(p1,k,normals[k],normals[k+1],normals[k+2],room[i]);
     }
   }
-  // Displaced tissue can fill unused cup depth as well as the open perimeter.
-  // Scale this motion by the local depth of mobile tissue over the ribcage.
+  // Displaced tissue fills the unused depth of the cup, up to its actual inner
+  // surface, and the open perimeter. Scale this motion by the local depth of
+  // mobile tissue over the ribcage. Only when that room is full does tissue past
+  // the hem bulge further: incompressible tissue is redistributed, never lost.
+  // lazy: uncovered tissue bulges at most 1+SPILL times its free travel; a larger
+  // mismatch still loses volume and would need the cup fabric to stretch.
+  const room=new Float32Array(H.n1),spill=new Float32Array(H.n1);
+  for(const {i} of rows){
+    if(!share[i])continue;
+    // Under the fabric the ray measures the real clearance to the cup.
+    const k=3*i,far=Math.max(COVER,(1+SPILL)*reach[i]),clear=path(p1,k,normals[k],normals[k+1],normals[k+2],far);
+    // Neither breast may swell across the cleavage gap the body keeps (see buildBody).
+    const sd=soft.g.side[i],toward=-sd*normals[k],gap=Math.min(.006,.35*Math.abs(soft.g.base[k]));
+    const apart=toward>1e-6 ? Math.max(0,(sd*p1[k]-gap)/toward) : Infinity,limit=Math.min(clear,apart);
+    const inner=clear<far ? clear : plane[i],free=Math.min(limit,(1-open[i])*Math.min(reach[i],inner)+open[i]*reach[i]);
+    room[i]=share[i]*free;
+    spill[i]=share[i]*beyond[i]*Math.max(0,Math.min(limit,(1+SPILL)*reach[i])-free);
+  }
   const seated=p1.slice();
   for(const sd of [1,-1]){
     const target=soft.volume(sd,P,soft.origin[sd]),rest=soft.volume(sd,p1,soft.origin[sd]);
     if(target-rest<1e-8)continue;
+    // t in [0,1] fills the room; t in [1,2] adds the spill. Volume rises with t.
     const move=t=>{
+      const a=Math.min(1,t),b=Math.max(0,t-1);
       for(const {i} of rows)if(soft.g.side[i]===sd){
-        const o=3*i,v=t*room[i];
+        const o=3*i,v=a*room[i]+b*spill[i];
         for(let d=0;d<3;d++)p1[o+d]=seated[o+d]+v*normals[o+d];
       }
       return soft.volume(sd,p1,soft.origin[sd]);
     };
-    const cap=move(1);
-    if(cap<=rest){move(0);continue;}
-    if(cap>target){
-      const fraction=(target-rest)/(cap-rest),actual=move(fraction);
-      if(Math.abs(actual-target)>1e-7)move(Math.max(0,Math.min(1,fraction*(target-rest)/(actual-rest))));
+    let lo=0,vLo=rest,hi=2,vHi=move(2);
+    if(vHi<=rest)move(0);
+    if(vHi<=target)continue;
+    // Regula falsi (Illinois) on the monotone volume, then leave p1 at the root.
+    for(let it=0,side=0;it<24;it++){
+      const t=(lo*(vHi-target)-hi*(vLo-target))/(vHi-vLo),v=move(t);
+      if(Math.abs(v-target)<1e-9)break;
+      if(v<target){lo=t;vLo=v;if(side===-1)vHi=target+.5*(vHi-target);side=-1;}
+      else{hi=t;vHi=v;if(side===1)vLo=target+.5*(vLo-target);side=1;}
     }
   }
   for(const {i} of rows)for(let d=0;d<3;d++)delta[3*i+d]=p1[3*i+d]-P[3*i+d];
@@ -134,10 +161,10 @@ function distributeCupLoad(H,body,bra,soft) {
 
 export function fitCupPressure(H,body,bra,soft) {
   if(bra.bandFit==='cannot-pull-over')return body.sup;
-  const shape=distributeCupLoad(H,body,bra,soft);
+  const surface=clothSurface(bra),shape=distributeCupLoad(H,body,bra,soft,surface);
   const tip={};
   for(const sd of [1,-1])tip[sd]=shape.p3.subarray(3*H.tip[sd],3*H.tip[sd]+3);
-  const lining=apexLining(bra,tip),loads={1:[],[-1]:[]},width=.016;
+  const lining=apexLining(bra,tip,surface),loads={1:[],[-1]:[]},width=.016;
   for(const sd of [1,-1]){
     const [x,y]=tip[sd];
     const covered=[[0,0],[-.006,0],[.006,0],[0,-.006],[0,.006]].every(([dx,dy])=>Number.isFinite(lining[sd](x+dx,y+dy)));

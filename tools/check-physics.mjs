@@ -101,12 +101,15 @@ function squeeze(p, side, support, yaw, hit, wholeHand = false) {
   const c = Math.cos(yaw), a = Math.sin(yaw);
   const M = { elements: [c,0,-a,0, 0,1,0,0, a,0,c,0, .12,.03,-.07,1] };
   s.setSupport(support, support, true); s.place(M);
-  const tip = hit ? nearestTissue(s,side,hit.point) : H.tip[side], o = 3*tip, P = s.pos, start = P.slice(), N = new Float32Array(P.length);
+  // A recorded page hit is kept relative to the supported nipple it was taken beside,
+  // so it stays on the same patch of tissue when the shape presets move the breast.
+  const at = hit && (hit.point ?? hit.nipple.map((d,k) => s.restL[3*H.tip[side]+k]+d));
+  const tip = hit ? nearestTissue(s,side,at) : H.tip[side], o = 3*tip, P = s.pos, start = P.slice(), N = new Float32Array(P.length);
   accumulateNormals(H.faces1, null, s.restL, N, Uint32Array.from({length:g.n}, (_,i) => i));
   const rotate = ([x,y,z]) => ({x:c*x+a*z,y,z:-a*x+c*z});
   const point = { x:P[o], y:P[o+1], z:P[o+2] };
-  if (hit?.point) {
-    const q = rotate(hit.point);
+  if (at) {
+    const q = rotate(at);
     point.x = q.x + M.elements[12]; point.y = q.y + M.elements[13]; point.z = q.z + M.elements[14];
   }
   const normal = rotate(hit?.normal ?? N.subarray(o,o+3)), tangent = rotate(hit?.tangent ?? [wholeHand ? side : 1,0,0]);
@@ -226,8 +229,9 @@ if (process.argv[1] === url.fileURLToPath(import.meta.url)) {
     ok(q.peakVolumeError < .01, 'press: redistribute the displaced tissue across the free surface');
     ok(q.residual < .0005, 'press: tissue must recover after the finger is lifted');
   }
-  { // The default page's covered hit at (412,264) on a 1024 × 650 viewport lies on a steep flank.
-    const coveredHit = { point:[.096028,.254313,.170099], normal:[-.01237,-.34149,.93980], tangent:[.97582,.20102,.08588] };
+  { // The default page's covered hit at (412,264) on a 1024 × 650 viewport lies on a steep flank,
+    // 4 mm below the supported nipple; it was recorded at body point (.096028,.254313,.170099).
+    const coveredHit = { nipple:[.001391,-.004034,.003248], normal:[-.01237,-.34149,.93980], tangent:[.97582,.20102,.08588] };
     const cases = [['teardrop','C',1,0,0], ['teardrop','C',1,0,1.25], ['teardrop','C',1,1,1.25],
       ['round','A',-1,1,1.6], ['relaxed','DD',-1,0,-1.8], ['relaxed','G',1,1,-.8], ['teardrop','C',1,1,0,coveredHit]];
     const results = cases.map(([sh, cup, sd, sup, yaw, hit]) => {
@@ -257,23 +261,32 @@ if (process.argv[1] === url.fileURLToPath(import.meta.url)) {
       'Whole-hand grip must rotate with the model');
     ok(grips[2].closure < grips[1].closure, 'A supported breast must yield less to the same closing grip');
   }
-  { // On this tapering rim a horizontal closing axis would put one pad on fixed ribs.
-    const s = R.teardropC.soft, v = nearestTissue(s,1,[.0051033,.1755222,.1434683]), o = 3*v, N = new Float32Array(s.pos.length);
-    s.place(mat(0,0)); accumulateNormals(H.faces1,null,s.restL,N,[v]);
-    const n = {x:N[o], y:N[o+1], z:N[o+2]}, point = {x:s.pos[o], y:s.pos[o+1], z:s.pos[o+2]};
-    const landed = s.beginSqueeze(point,n,{x:1,y:0,z:0},v);
-    ok(landed, 'A wrist roll should seat both pads on the mobile rim');
-    if (landed) {
-      const t = s.squeeze.tangent, alignment = t.x / Math.sqrt(1-n.x*n.x);
-      ok(alignment > .86 && alignment < .99, 'The rim contact must roll within 30 degrees of the original tangent');
+  { // Where the tissue tapers onto the ribs, a horizontal closing axis puts one pad on fixed
+    // ribs. Find every such point on the mobile rim of the right breast (off the midline,
+    // where both breasts meet) and require a wrist roll of at most 30 degrees to seat both pads.
+    const s = R.teardropC.soft, N = new Float32Array(s.pos.length);
+    s.place(mat(0,0)); accumulateNormals(H.faces1,null,s.restL,N,Uint32Array.from({length:H.n1},(_,i)=>i));
+    let rim = 0;
+    for (const v of s.lists[1]) {
+      const o = 3*v, m = s.g.mob[v];
+      if (m < .3 || m > .95 || s.g.base[o] < .001) continue;
+      const n = {x:N[o], y:N[o+1], z:N[o+2]}, point = {x:s.pos[o], y:s.pos[o+1], z:s.pos[o+2]};
+      const landed = s.beginSqueeze(point,n,{x:1,y:0,z:0},v);
+      const alignment = landed ? s.squeeze.tangent.x / Math.sqrt(1-n.x*n.x) : 0;
       s.endSqueeze();
+      if (alignment > .999) continue; // the horizontal axis already seats both pads here
+      rim++;
+      ok(landed, 'A wrist roll should seat both pads on the mobile rim (vertex ' + v + ')');
+      ok(!landed || alignment > .86, 'The rim contact must roll within 30 degrees of the original tangent (vertex ' + v + ')');
     }
+    ok(rim > 0, 'teardrop C must have a tapering rim where the horizontal axis cannot close');
   }
   { const s = R.teardropC.soft, t = 3 * H.tip[1], M = mat(0, 0);
     s.place(M); s.take(s.pos[t], s.pos[t + 1], s.pos[t + 2], H.tip[1]); s.draw(.03, .02, 0); s.draw(0, 0, 0);
     ok(s.pins.every(p => p.x === p.x0 && p.y === p.y0 && p.z === p.z0), 'grab: returning the pointer to its origin must also return the grasp targets'); }
-  for (const cup of ['A', 'C', 'DD', 'G']) { const ew = facing({ ...SHAPES.eastwest, size: CUPS[cup] }), td = facing({ ...SHAPES.teardrop, size: CUPS[cup] });
-    console.log('east-west', cup + ': nipple faces', ew.out.toFixed(0) + '° outward (teardrop', td.out.toFixed(0) + '°), tissue reaches', ew.edge.toFixed(1), 'cm from the midline (teardrop', td.edge.toFixed(1) + ')');
+  // Compare the turned-out preset with the same breast, at the same spacing, facing forward.
+  for (const cup of ['A', 'C', 'DD', 'G']) { const ew = facing({ ...SHAPES.eastwest, size: CUPS[cup] }), td = facing({ ...SHAPES.eastwest, turn: 0, size: CUPS[cup] });
+    console.log('east-west', cup + ': nipple faces', ew.out.toFixed(0) + '° outward (unturned', td.out.toFixed(0) + '°), tissue reaches', ew.edge.toFixed(1), 'cm from the midline (unturned', td.edge.toFixed(1) + ')');
     ok(ew.out > td.out + 15, cup + ': east-west must face outward, not just sit further apart'); ok(ew.edge < td.edge + 1, cup + ': east-west must stay on the ribs, not slide off toward the arm'); }
   if (fail.length) { console.error('FAIL\n ' + fail.join('\n ')); process.exit(1); }
   console.log('ok');

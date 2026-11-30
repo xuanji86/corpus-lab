@@ -179,7 +179,9 @@ function foldClearance(bra,shape,cloth) {
     const cx=P[3*H.tip[sd]];
     for(let i=0;i<7;i++){stations.push(cx*(.54+i*.11));folds.push(Infinity);hems.push(Infinity);}
   }
-  const {mob,base}=sim, settled=i=>Math.hypot(P[3*i]-base[3*i],P[3*i+1]-base[3*i+1],P[3*i+2]-base[3*i+2])<.012;
+  // Only skin that stands out from the chest wall belongs to the breast. Tissue
+  // the shape targets merely slide along the wall, below the mound, is no fold.
+  const {mob,base,baseN}=sim, settled=i=>(P[3*i]-base[3*i])*baseN[3*i]+(P[3*i+1]-base[3*i+1])*baseN[3*i+1]+(P[3*i+2]-base[3*i+2])*baseN[3*i+2]<.012;
   const trace=(z,faces,body)=>{
     const low=body?folds:hems;
     for(const f of faces)for(let j=1;j+1<f.length;j++){

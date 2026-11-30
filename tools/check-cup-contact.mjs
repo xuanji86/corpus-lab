@@ -7,7 +7,7 @@ import {Ray,Triangle,Vector3} from '../public/vendor/three-r170/three.module.min
 import {prepareHuman,applyBodyStyle,bodyBands,buildBody,closestSkinVertex,withBand,SHAPES,CUPS} from '../src/human.js';
 import {Bra,RadiusMap} from '../src/bra.js';
 import {Soft} from '../src/soft.js';
-import {clothStencil} from '../src/cup-surface.js';
+import {clothStencil,clothSurface,cupTravel} from '../src/cup-surface.js';
 import {fitCupPressure} from '../src/cup-pressure.js';
 import {applyRows} from '../src/subdiv.js';
 
@@ -118,13 +118,49 @@ const full=applyBodyStyle(standard,'full',read('bodies/full.json'));
     const bra=new Bra(H,body,H.garments.triangle,CUPS.D,withBand(full,band,{pattern:true}));
     const fixed=bra.fitS.slice(),seated=fitCupPressure(H,body,bra,soft);
     assert.deepEqual(bra.fitS,fixed,'Pressure recovery must not enlarge the seated panel.');
-    for(const side of [1,-1]){
+    const ratios=[1,-1].map(side=>{
       const origin=soft.origin[side],wall=soft.volume(side,body.sim.base,origin);
       const ratio=(soft.volume(side,seated.p1,origin)-wall)/(soft.volume(side,body.sup.p1,origin)-wall);
       assert.ok(Math.abs(1-ratio)<.06,'34H in '+band+'D lost tissue at the lower fold: measure real unused space inside the cup. Ratio '+ratio);
-      if(side===1)console.log('34H in '+band+'D retains '+(100*ratio).toFixed(1)+'% of supported tissue volume');
-    }
+      return ratio;
+    });
+    // The body is symmetric. A garment cut a few millimetres differently on one
+    // side may reshape that breast, but cannot make it lose more tissue.
+    assert.ok(Math.abs(ratios[0]-ratios[1])<.01,'34H in '+band+'D keeps '+ratios.map(r=>(100*r).toFixed(1)+'%').join(' / ')+' (right / left): redistribute what one cup displaces on that side.');
+    console.log('34H in '+band+'D retains '+ratios.map(r=>(100*r).toFixed(1)+'%').join(' / ')+' (right / left) of supported tissue volume');
   }
+}
+// A triangle in the body's own cup letter has no inframammary fold far below its
+// hem to be seated on. Skin the shape targets slide down the chest wall is no fold.
+{
+  const H=withBand(standard,36);
+  for(const shape of Object.keys(SHAPES))for(const cup of ['B','C','D','DD','G']){
+    const body=buildBody(H,{...SHAPES[shape],size:CUPS[cup],areola:.45}),bra=new Bra(H,body,H.garments.triangle,CUPS[cup]);
+    assert.ok(bra.foldLoad<.5,shape+' 36'+cup+' in its own size lowers the wire toward a fold (load '+bra.foldLoad.toFixed(2)+'): find the fold on skin that stands out from the chest wall.');
+  }
+}
+// The recovery stops at the first sewn surface along a ray. Compare the gridded
+// query with a plain test of every triangle on the same subdivided cloth.
+{
+  const H=withBand(full,34),body=bodyAt(H,'H'),bra=new Bra(H,body,H.garments.triangle,CUPS.D,withBand(full,36,{pattern:true}));
+  const P=clothSurface(bra),A=clothStencil(bra),path=cupTravel(bra,P),tris=[];
+  for(const f of A.faces)for(let j=1;j+1<f.length;j++){
+    const v=[f[0],f[j],f[j+1]];
+    if(v.some(i=>P[3*i+2]>.035))tris.push(v.map(i=>new Vector3().fromArray(P,3*i)));
+  }
+  const ray=new Ray(),hit=new Vector3(),skin=body.sup.p1;let seed=11,checked=0,blocked=0;
+  const random=()=>(seed=seed*16807%2147483647)/2147483647-.5;
+  for(const i of H.wide1.list){
+    if(body.sim.mob[i]<=0 || i%7)continue;
+    const o=3*i,d=[random(),random(),random()+.4],max=.002+.12*(random()+.5);
+    ray.origin.fromArray(skin,o);ray.direction.set(...d).normalize();
+    let expected=max;
+    for(const [a,b,c] of tris)if(ray.intersectTriangle(a,b,c,false,hit))expected=Math.min(expected,Math.max(0,hit.distanceTo(ray.origin)-.002));
+    const got=path(skin,o,...d,max);checked++;if(expected<max)blocked++;
+    assert.ok(Math.abs(got-expected)<1e-7,'cupTravel must return the first sewn surface along the ray: '+got+' vs '+expected);
+  }
+  assert.ok(checked>100 && blocked>20,'The travel comparison must cover rays that do and do not meet the cloth.');
+  console.log('cupTravel matches a full triangle scan on',checked,'rays,',blocked,'of them blocked by the cloth');
 }
 const wearer=withBand(full,36),small=withBand(standard,32,{pattern:true}),body=bodyAt(wearer,'D'),soft=new Soft(body.sim,.55);
 const shapeBefore=body.nat.p1.slice(),map=new RadiusMap();soft.place(M);map.build(soft.local,wearer.n1);

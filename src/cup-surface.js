@@ -130,8 +130,8 @@ const textileThickness=new WeakMap();
 // The query is the highest covering face, less its clearance. Faces are filed in
 // coarse bins keyed x*32+y; neighbouring keys can alias. A finer grid only finds
 // candidates: a face counts only if the coarse bin of the query holds it too.
-export function apexLining(bra,tip) {
-  const A=clothStencil(bra),P=applyRows(A,bra.fitS,new Float32Array(3*A.n));
+export function apexLining(bra,tip,P=clothSurface(bra)) {
+  const A=clothStencil(bra);
   let thickness=textileThickness.get(bra);
   if(!thickness||thickness.length!==A.n){
     thickness=applyRows(A,Float32Array.from({length:bra.n},(_,i)=>bra.thicknessAt(i)),new Float32Array(A.n),1);
@@ -207,20 +207,76 @@ export function cupCells(P,faces,cell,accept) {
   return {bins,grid,key};
 }
 
+// The seated textile at the subdivided display resolution. Callers that need it
+// more than once for the same fitted cloth pass it on instead of recomputing it.
+export function clothSurface(bra) {
+  const A=clothStencil(bra);
+  return applyRows(A,bra.fitS,new Float32Array(3*A.n));
+}
+
 // Stop recovery at the first sewn surface along the proposed direction,
-// including the side and underside of a cup.
-export function cupTravel(bra) {
-  const A=clothStencil(bra),P=applyRows(A,bra.fitS,new Float32Array(3*A.n));
-  const {bins,grid,key}=cupCells(P,A.faces,.02,ids=>ids.some(i=>P[3*i+2]>.035));
-  const ray=new Ray(),p=new Vector3(),hit=new Vector3(),end=new Vector3();
-  return (P,o,dx,dy,dz,max)=>{
-    const len=Math.hypot(dx,dy,dz);if(len<1e-6||max<=0)return 0;
-    p.fromArray(P,o);ray.origin.copy(p);ray.direction.set(dx/len,dy/len,dz/len);end.copy(p).addScaledVector(ray.direction,max);
-    let result=max;
-    for(let x=grid(Math.min(p.x,end.x));x<=grid(Math.max(p.x,end.x));x++)for(let y=grid(Math.min(p.y,end.y));y<=grid(Math.max(p.y,end.y));y++)for(let z=grid(Math.min(p.z,end.z));z<=grid(Math.max(p.z,end.z));z++){
-      const list=bins.get(key(x,y,z));if(!list)continue;
-      for(const {tri:t} of list)if(ray.intersectTriangle(t.a,t.b,t.c,false,hit)){const d=p.distanceTo(hit)-.002;result=Math.min(result,Math.max(0,d));}
+// including the side and underside of a cup. Returns the free distance less
+// a 2 mm clearance, at most max. The query walks only the grid cells that the
+// segment crosses and tests each filed triangle once.
+export function cupTravel(bra,P=clothSurface(bra)) {
+  const A=clothStencil(bra),cell=.005,inv=1/cell;
+  let count=0;for(const f of A.faces)count+=f.length-2;
+  // Triangles in front of the ribs: origin and two edges, plus their cell range.
+  const T=new Float64Array(9*count),box=new Int32Array(6*count),lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+  let m=0,list,fill;
+  for(const f of A.faces)for(let j=1;j+1<f.length;j++){
+    const a=3*f[0],b=3*f[j],c=3*f[j+1];
+    if(!(P[a+2]>.035 || P[b+2]>.035 || P[c+2]>.035))continue;
+    const q=9*m;
+    for(let k=0;k<3;k++){
+      T[q+k]=P[a+k];T[q+3+k]=P[b+k]-P[a+k];T[q+6+k]=P[c+k]-P[a+k];
+      const l=Math.floor(Math.min(P[a+k],P[b+k],P[c+k])*inv),h=Math.floor(Math.max(P[a+k],P[b+k],P[c+k])*inv);
+      box[6*m+2*k]=l;box[6*m+2*k+1]=h;if(l<lo[k])lo[k]=l;if(h>hi[k])hi[k]=h;
     }
-    return result;
+    m++;
+  }
+  // File the triangles in a dense grid over their bounds, stored row-compressed.
+  const nx=m?hi[0]-lo[0]+1:0,ny=m?hi[1]-lo[1]+1:0,nz=m?hi[2]-lo[2]+1:0,cells=nx*ny*nz,start=new Uint32Array(cells+1);
+  for(let pass=0;pass<2;pass++){
+    for(let t=0;t<m;t++){
+      const q=6*t;
+      for(let x=box[q]-lo[0];x<=box[q+1]-lo[0];x++)for(let y=box[q+2]-lo[1];y<=box[q+3]-lo[1];y++)for(let z=box[q+4]-lo[2];z<=box[q+5]-lo[2];z++){
+        const c=(x*ny+y)*nz+z;
+        if(pass)list[fill[c]++]=t;else start[c+1]++;
+      }
+    }
+    if(!pass){for(let c=0;c<cells;c++)start[c+1]+=start[c];list=new Uint32Array(start[cells]);fill=start.slice(0,cells);}
+  }
+  const seen=new Uint32Array(m);let query=0;
+  return (Q,o,dx,dy,dz,max)=>{
+    const len=Math.hypot(dx,dy,dz);if(len<1e-6||max<=0)return 0;
+    const ux=dx/len,uy=dy/len,uz=dz/len,px=Q[o],py=Q[o+1],pz=Q[o+2],end=max+.002;
+    let result=max;query++;
+    // Amanatides–Woo traversal of the cells along [0, end].
+    let x=Math.floor(px*inv),y=Math.floor(py*inv),z=Math.floor(pz*inv);
+    const sx=ux>0?1:-1,sy=uy>0?1:-1,sz=uz>0?1:-1;
+    const ex=ux?Math.abs(cell/ux):Infinity,ey=uy?Math.abs(cell/uy):Infinity,ez=uz?Math.abs(cell/uz):Infinity;
+    let tx=ux?((x+(ux>0))*cell-px)/ux:Infinity,ty=uy?((y+(uy>0))*cell-py)/uy:Infinity,tz=uz?((z+(uz>0))*cell-pz)/uz:Infinity;
+    for(;;){
+      const gx=x-lo[0],gy=y-lo[1],gz=z-lo[2];
+      if(gx>=0&&gy>=0&&gz>=0&&gx<nx&&gy<ny&&gz<nz)for(let r=start[(gx*ny+gy)*nz+gz],e=start[(gx*ny+gy)*nz+gz+1];r<e;r++){
+        const t=list[r];
+        if(seen[t]===query)continue;seen[t]=query;
+        // Möller–Trumbore, both faces; a hit behind the origin does not count.
+        const q=9*t,e1x=T[q+3],e1y=T[q+4],e1z=T[q+5],e2x=T[q+6],e2y=T[q+7],e2z=T[q+8];
+        const hx=uy*e2z-uz*e2y,hy=uz*e2x-ux*e2z,hz=ux*e2y-uy*e2x,det=e1x*hx+e1y*hy+e1z*hz;
+        if(det===0)continue;
+        const f=1/det,ox=px-T[q],oy=py-T[q+1],oz=pz-T[q+2],u=f*(ox*hx+oy*hy+oz*hz);
+        if(u<0||u>1)continue;
+        const qx=oy*e1z-oz*e1y,qy=oz*e1x-ox*e1z,qz=ox*e1y-oy*e1x,v=f*(ux*qx+uy*qy+uz*qz);
+        if(v<0||u+v>1)continue;
+        const s=f*(e2x*qx+e2y*qy+e2z*qz);
+        if(s>=0)result=Math.min(result,Math.max(0,s-.002));
+      }
+      const next=Math.min(tx,ty,tz);
+      // Nothing beyond the next boundary can lower the result any further.
+      if(next>end || next>result+.002)return result;
+      if(next===tx){x+=sx;tx+=ex;}else if(next===ty){y+=sy;ty+=ey;}else{z+=sz;tz+=ez;}
+    }
   };
 }
