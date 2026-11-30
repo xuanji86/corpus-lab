@@ -114,8 +114,29 @@ for (const [id, briefs, hose, belt, drop, x] of [['sport-briefs', 'sport-briefs'
   ['string-4', 'string-4', 'none', 'none', .03, .05], ['suspender-belt', 'french-briefs', 'sheer-stockings', 'suspender-belt', .1, .08],
   ['sheer-stockings', 'sport-briefs', 'sheer-stockings', 'none', .03, .09], ['pantyhose-01', 'sport-briefs', 'pantyhose-01', 'none', .03, .05]])
   fabric(id, `closePanel.click(); ${pick('garments', 'triangle')}; ${outfit(briefs, hose, belt)}`, aim(front(id, drop, x), 15, 2, .7), aim(front(id, drop, x), 22, 4, .17));
+// Bare skin up close:   node tools/shoot.mjs <url> <outDir> skin
+// The dressed and bare full figure, then six close views (key and side light) on a light, medium and dark tone.
+// surf(x, y, dir): the rest surface point nearest (x, y) facing +z (dir 1) or -z (dir -1).
+const surf = `window.surf=(x,y,dir)=>{const P=__lab.humanData.base0;let b=0,z=-1e9;for(let i=0;i<P.length;i+=3)if(Math.abs(P[i]-x)<.012&&Math.abs(P[i+1]-y)<.012&&dir*P[i+2]>z){z=dir*P[i+2];b=i;}return [P[b],P[b+1],P[b+2]];};
+  window.light=on=>{if(sideLight.getAttribute('aria-pressed')!==String(on))sideLight.click();}`;
+const CLOSE = [
+  ['breast', aim('Array.from(__lab.soft.pos.subarray(3*__lab.humanData.tip[1],3*__lab.humanData.tip[1]+3))', 22, 4, .3)],
+  ['abdomen', aim('surf(.02,(L.leftUnderbust.position[1]+L.pelvis.position[1])/2,1)', 0, 2, .3)],
+  ['inner-thigh', aim('surf(.06,(L.leftHip.position[1]+L.leftKnee.position[1])/2+.04,1).map((v,i)=>i===0?.01:v)', 0, -6, .42)],
+  ['back', aim('surf(0,L.leftUnderbust.position[1]-.04,-1)', 180, 4, .4)],
+  ['knee', aim('surf(L.leftKnee.position[0],L.leftKnee.position[1],1)', 18, 4, .28)],
+  ['hand-back', aim(hand, 90, 0, .28)],
+  ['armpit', aim('[.13,.26,0]', 55, -5, .45)],
+];
+const SKIN = [['dressed-full-front', desktop, `${surf}; closePanel.click(); click("[data-frame=full]"); click("[data-view=front]")`, 1500],
+  ['dressed-full-back', desktop, 'click("[data-view=back]")']];
+for (const [tone, hex] of [['light', '#f4dccb'], ['medium', '#e0b293'], ['dark', '#5c3b27']]) {
+  SKIN.push([`${tone}-full-front`, desktop, `light(false); click('#skins [data-v="${hex}"]'); ${pick('hoseChoices', 'none')}; __lab.bra.state!=="off" && __lab.bra.release(); click("[data-frame=full]"); click("[data-view=front]")`, 1500],
+    [`${tone}-full-back`, desktop, 'click("[data-view=back]")']);
+  for (const [name, view] of CLOSE) SKIN.push([`${tone}-${name}-key`, desktop, 'light(false); ' + view], [`${tone}-${name}-side`, desktop, 'light(true)']);
+}
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, fabric: FABRIC }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]
