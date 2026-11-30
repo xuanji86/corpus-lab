@@ -33,10 +33,13 @@ onChange(what => {
       break;
     case 'sizing': updateSizing(); break;
     case 'framing':
-      clothCamera.textContent='查看衣物'; clothCamera.setAttribute('aria-pressed',false);
+      clothCamera.setAttribute('aria-pressed',false);
       for (const button of document.querySelectorAll('[data-frame]')) button.setAttribute('aria-pressed',button.dataset.frame===view.getFraming());
       break;
-    case 'cloth-view': clothCamera.textContent = '返回模型'; clothCamera.setAttribute('aria-pressed', true); break;
+    case 'cloth-view': // following the garment takes the place of the body framings in the same group
+      clothCamera.setAttribute('aria-pressed', true);
+      for (const button of document.querySelectorAll('[data-frame]')) button.setAttribute('aria-pressed', false);
+      break;
     case 'rendered': $('loading').hidden = true; break;
   }
 });
@@ -44,15 +47,13 @@ onChange(what => {
 function updateSizing() {
   const m=figure.human?.measurements;if(!m)return;
   const {band,cup}=figure.measuredBraSize();
-  const top=m.bustCm.toFixed(1)+' cm / '+(m.bustCm/2.54).toFixed(1)+' in';
-  const under=m.underbustCm.toFixed(1)+' cm / '+(m.underbustCm/2.54).toFixed(1)+' in';
+  const rows=[['上胸围',m.bustCm],['下胸围',m.underbustCm]].map(([name,cm])=>[name,cm.toFixed(1)+' cm',(cm/2.54).toFixed(1)+' in']);
   const bodySize=band && cup ? 'US '+band+cup : '超出尺码表';
   $('sizeValue').value=bodySize;
-  $('bustMeasures').value='上胸围 '+top+'　下胸围 '+under;
-  $('size').setAttribute('aria-valuetext',bodySize+'，上胸围 '+top+'，下胸围 '+under);
-  const fittedSize='US '+params.braBand+params.braCup;
-  $('garmentSize').value=fittedSize;
-  $('pairedBra').value='胸罩 '+fittedSize;
+  // Laid out as a name / cm / in table; the spaces keep the output's value readable as one line.
+  $('bustMeasures').replaceChildren(...rows.flat().flatMap(text=>[Object.assign(document.createElement('span'),{textContent:text}),' ']));
+  $('size').setAttribute('aria-valuetext',bodySize+'，'+rows.map(r=>r.join(' ')).join('，'));
+  $('garmentSize').value='US '+params.braBand+params.braCup;
   $('autoBraSize').checked=params.autoBraSize;
   for(const [group,value] of [['braBands',String(params.braBand)],['braCups',params.braCup]])
     for(const b of document.querySelectorAll('#'+group+' .chip'))b.setAttribute('aria-pressed',b.dataset.v===value);
@@ -71,9 +72,8 @@ export function syncUI(sliders = true) {
 
   for (const input of document.querySelectorAll('#panel input[type=range][data-k]')) {
     if (sliders) input.value = params[input.dataset.k];
-    input.style.setProperty('--fill', (100 * (+input.value - +input.min) / (+input.max - +input.min)) + '%');
-    const out = input.nextElementSibling;
-    if (input.id!=='size' && out?.tagName === 'OUTPUT') out.value = (+input.value).toFixed(2);
+    const fill = showFill(input);
+    if (input.id !== 'size') input.setAttribute('aria-valuetext', fill);
   }
   for (const [id, key] of [['areolaColors','areolaColor'], ['skins','skin']]) {
     document.querySelector('#' + id + ' input').value = params[key];
@@ -81,6 +81,12 @@ export function syncUI(sliders = true) {
 }
 
 // ---- builders ------------------------------------------------------------------
+// The slider track fills up to the thumb; returns that position as a percentage.
+function showFill(input) {
+  const fill = Math.round(100 * (+input.value - +input.min) / (+input.max - +input.min)) + '%';
+  input.style.setProperty('--fill', fill);
+  return fill;
+}
 function chips(el, names, onPick) {
   for (const [k, label] of Object.entries(names)) {
     const b = document.createElement('button'); b.className = 'chip'; b.textContent = label; b.dataset.v = k;
@@ -91,7 +97,7 @@ function swatches(el, colors, key, custom = true) {
   for (const c of colors) {
     const b = document.createElement('button'); b.className = 'sw'; b.dataset.v = c;
     if (c === 'print') { b.classList.add('original-fabric'); b.textContent = '原配'; }
-    else b.style.background = c;
+    else b.style.backgroundColor = c; // only the colour: the clip in studio.css keeps a touch margin around the dot
     b.setAttribute('aria-label', c === 'print' ? '原配面料' : c);
     b.onclick = () => { setColor(key, c); }; el.append(b);
   }
@@ -124,8 +130,6 @@ async function switchBody(id) {
 chips($('bodyStyles'), Object.fromEntries(Object.entries(figure.H.bodyStyles).map(([id,s])=>[id,s.label])), switchBody);
 const bands=[32,34,36,38,40,42,44,46];
 const bodyBandGroup=$('bands'),allowed=bodyBands();
-bodyBandGroup.style.setProperty('--band-count',allowed.length);
-$('bandRange').textContent='身体下围可选 US '+allowed[0]+'–'+allowed.at(-1)+'。胸罩下围可独立选择 32–46。';
 chips(bodyBandGroup,Object.fromEntries(allowed.map(n=>[n,String(n)])),value=>{
   const next=Number(value);
   if(next!==params.band && allowed.includes(next)){
@@ -148,8 +152,7 @@ swatches($('hoseColors'),['print','#22252a','#463324','#6e4a45','#304259','#cfb5
 const density=$('hoseDensity');
 density.oninput=()=>{
   figure.setHoseDensity(+density.value);
-  density.nextElementSibling.value=Math.round(100*+density.value)+'%';
-  density.style.setProperty('--fill',density.nextElementSibling.value);
+  density.setAttribute('aria-valuetext',showFill(density));
 };
 density.oninput();
 
@@ -181,23 +184,40 @@ for (const [k, b] of Object.entries(toolBtns)) b.onclick = () => {
 $('bounce').onclick = figure.bounce;
 $('dress').onclick = figure.redress;
 clothCamera.onclick = () => { if (view.isFollowingCloth()) view.preset('home'); else view.followCloth(); };
-for (const b of document.querySelectorAll('[data-tab]')) b.onclick = () => {
-  $('braPairing').hidden=b.dataset.tab==='lowerWear';
-  for (const item of document.querySelectorAll('[data-tab]')) {
-    const active = item === b;
-    item.setAttribute('aria-pressed', active); $(item.dataset.tab).hidden = !active;
-  }
-};
+for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => view.preset(b.dataset.view);
+
+// On a phone the panel is a bottom sheet: collapsed, it keeps its tab row, and picking a tab opens it.
 const smallScreen = matchMedia('(max-width:720px)'), panel = $('panel'), panelToggle = $('panelToggle'), closePanel = $('closePanel');
+const tabs = [...document.querySelectorAll('[role=tab]')];
+const isOpen = () => !document.body.classList.contains('panel-closed');
+function selectTab(tab) {
+  for (const item of tabs) {
+    const active = item === tab;
+    item.setAttribute('aria-selected', active); item.tabIndex = active ? 0 : -1; $(item.dataset.tab).hidden = !active;
+  }
+}
 function togglePanel(open) {
-  panel.hidden = !open; document.body.classList.toggle('panel-closed', !open); panelToggle.setAttribute('aria-expanded', open);
+  document.body.classList.toggle('panel-closed', !open);
+  panel.hidden = !open && !smallScreen.matches;
+  panelToggle.setAttribute('aria-expanded', open);
+}
+for (const tab of tabs) {
+  tab.onclick = () => { selectTab(tab); if (!isOpen() && smallScreen.matches) togglePanel(true); };
+  tab.onkeydown = e => {
+    const i = tabs.indexOf(tab), to = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    const next = tabs[(to + tabs.length) % tabs.length]; selectTab(next); next.focus();
+  };
 }
 togglePanel(!smallScreen.matches);
 smallScreen.addEventListener('change', () => togglePanel(!smallScreen.matches));
 panelToggle.onclick = () => { togglePanel(true); closePanel.focus(); };
-closePanel.onclick = () => { togglePanel(false); panelToggle.focus(); };
-panel.addEventListener('keydown', e => { if (e.key === 'Escape') closePanel.click(); });
-for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => view.preset(b.dataset.view);
+closePanel.onclick = () => {
+  togglePanel(false);
+  (smallScreen.matches ? tabs.find(t => t.tabIndex === 0) : panelToggle).focus();
+};
+panel.addEventListener('keydown', e => { if (e.key === 'Escape' && isOpen()) closePanel.click(); });
 const sideLight = $('sideLight');
 sideLight.onclick = () => {
   const side = sideLight.getAttribute('aria-pressed') === 'false'; sideLight.setAttribute('aria-pressed', side);

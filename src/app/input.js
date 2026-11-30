@@ -12,6 +12,7 @@ import * as view from './view.js';
 const handContact = new HandContact();
 const plane = new THREE.Plane(), tmp = new THREE.Vector3();
 const handHints = { hold:'按住一侧，整手包握', squeeze:'按住罩杯或皮肤，两指捏合' };
+const toolHints = { ...handHints, pinch:'拖动杯缘、带子或皮肤' }; // handHints also marks which tools pose the hand
 let tool = 'hold', drag = null;
 const { ray } = view;
 
@@ -62,7 +63,7 @@ function midpoint() {
 }
 export function updateToolHint() {
   const framing = view.getFraming();
-  let text=framing==='lower' ? '向下拉袜口或腰边，向外扯可撕开' : handHints[tool];
+  let text=framing==='lower' ? '向下拉袜口或腰边，向外扯可撕开' : toolHints[tool];
   if(framing==='lower' && [...figure.legwear.values()].some(g=>g.mesh.visible && g.tears))
     text='在「下装」里点已穿的同款可复原';
   if (drag?.kind==='legwear') {

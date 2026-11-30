@@ -11,9 +11,17 @@ import { setTimeout as pause } from 'node:timers/promises';
 
 const [url = 'http://localhost:5178/', out = '.shots/views'] = process.argv.slice(2);
 const desktop = { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false }, phone = { width: 390, height: 844, deviceScaleFactor: 2, mobile: true };
+const tablet = { width: 900, height: 800, deviceScaleFactor: 2, mobile: false };
+const panelEnd = 'document.querySelector("#panel .scroll").scrollTop=1e5', panelTop = 'document.querySelector("#panel .scroll").scrollTop=0';
 // [file, viewport, page script run before the capture]
 const VIEWS = [
   ['ui-desktop', desktop, ''],
+  ['ui-desktop-end', desktop, panelEnd],
+  ['ui-desktop-build', desktop, panelTop + '; click("[data-tab=build]")'],
+  ['ui-desktop-top', desktop, 'click("[data-tab=topWear]")'],
+  ['ui-desktop-lower', desktop, 'click("[data-tab=lowerWear]")'],
+  ['ui-desktop-strain', desktop, 'click("[data-tab=form]"); strainMode.click()'],
+  ['ui-tablet', tablet, 'surfaceMode.click()'],
   ['full-front', desktop, 'closePanel.click(); click("[data-frame=full]"); click("[data-view=front]")'],
   ['full-back', desktop, 'click("[data-view=back]")'],
   ['upper-front', desktop, 'click("[data-frame=upper]"); click("[data-view=front]")'],
@@ -22,11 +30,14 @@ const VIEWS = [
   ['detail-sidelight', desktop, 'sideLight.click()'],
   ['lower-front', desktop, 'sideLight.click(); click("[data-frame=lower]"); click("[data-view=front]")'],
   ['ui-phone', phone, 'click("[data-frame=full]"); click("[data-view=front]"); panelToggle.click()'],
+  ['ui-phone-top', phone, 'click("[data-tab=topWear]")'],
   ['ui-phone-closed', phone, 'closePanel.click()'],
+  ['ui-phone-lower', phone, 'click("[data-tab=lowerWear]")'],
   // The garment is dropped last: the remaining views show bare skin.
   ['bare-detail', desktop, 'closePanel.click(); click("[data-view=detail]"); __lab.bra.release(); __lab.tick(600, 1/120)'],
   ['bare-detail-sidelight', desktop, 'sideLight.click()'],
   ['bare-upper-side', desktop, 'sideLight.click(); click("[data-frame=upper]"); click("[data-view=side]")'],
+  ['ui-phone-bare', phone, 'click("[data-frame=full]"); click("[data-view=front]")'],
 ];
 
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-shoot-'));
