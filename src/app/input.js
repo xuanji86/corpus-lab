@@ -110,6 +110,12 @@ function beginSqueeze(hit, covered=false) {
     ? new THREE.Vector3(soft.g.side[at], 0, 0).transformDirection(body.matrixWorld)
     : new THREE.Vector3(1, .32, 0).applyQuaternion(camera.quaternion);
   tangent.projectOnPlane(normal);
+  if (!wholeHand) {
+    // On a surface seen edge-on the screen-right tangent runs along the line of sight and stacks one finger
+    // behind the other. Remove that part in proportion to how edge-on the surface is.
+    const sight = camera.getWorldDirection(tmp).projectOnPlane(normal);
+    tangent.addScaledVector(sight, -tangent.dot(sight));
+  }
   if (tangent.lengthSq() < .02) tangent.copy(camera.up).projectOnPlane(normal);
   const tip=figure.H.tip[soft.g.side[at]], radius=nippleParams(figure.params).Rn;
   const tipPoint=new THREE.Vector3().fromArray(soft.pos,3*tip);
