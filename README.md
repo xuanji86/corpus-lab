@@ -1,0 +1,85 @@
+# Corpus · 人体实验室
+
+浏览器里的人体软组织与衣物仿真。成年女性人体、乳房软组织、文胸与内裤的布料、长筒袜与连裤袜,全部在本机实时计算和渲染。
+
+页面含裸露的成人人体模型。
+
+## 运行
+
+需要 Node 22 以上和一个支持 WebGL 2 的浏览器。没有依赖,不用安装,不用构建。
+
+```bash
+node serve.mjs
+```
+
+打开 <http://localhost:5178/>。换端口:`node serve.mjs 8080`。
+
+## 能做什么
+
+- 体型:三套体型预设、下胸围、罩杯、六种胸型,以及间距、下垂、朝向等细调
+- 软组织:重力、晃动、按压、整手握持、双指捏合,体积守恒
+- 文胸:多款版型,按身体尺码自动配码或手动选码;过小会勒、过大会空;可拉扯、可撕裂
+- 下装与袜类:内裤、吊袜带、长筒袜、连裤袜;勒痕、抽丝、撕裂
+- 拉扯衣物时身体有反馈
+- 声音:织物摩擦、撕裂、回弹(默认静音)
+
+## 检查
+
+```bash
+npm run check
+```
+
+不需要浏览器:几何、体型、手部接触、罩杯贴合、尺码、布料、物理。
+
+```bash
+npm run check:browser
+```
+
+需要本机有 Chrome,并且页面服务已在运行。默认连 `http://localhost:5178/`,用 `LAB_URL` 改地址,用 `CHROME_PATH` 指定浏览器。会跑完全部项目再汇总失败项。
+
+```bash
+npm run bench
+```
+
+核心模块的 CPU 耗时。
+
+固定机位截图,用于改动前后对照:
+
+```bash
+node tools/shoot.mjs http://localhost:5178/ .shots/out
+```
+
+## 结构
+
+```
+index.html, studio.css   页面与样式
+serve.mjs                本地静态服务
+src/main.js              入口,只负责装配
+src/app/                 页面层:舞台、人体与衣物的运行时、镜头、输入、反馈、声音、主循环、面板、调试钩子
+src/human.js             人体:变形目标、体型、胸型参数
+src/subdiv.js            Catmull-Clark 细分
+src/soft.js              软组织
+src/bra.js, cup-*.js     文胸布料、罩杯贴合与压力
+src/legwear.js 等        内裤与袜类
+src/skin.js, *-material.js, studio-shadow.js   皮肤与织物材质、阴影
+public/                  人体数据、衣物、皮肤、环境光、Three.js
+tools/                   构建脚本、检查、原始素材
+```
+
+`src/app/` 的依赖方向单向:stage → figure → view → input → sound → loop → ui → debug → main。
+
+调试时在控制台用 `window.__lab`。
+
+## 重新生成数据
+
+`public/body.json` 和 `public/bodies/` 是生成物,不要手改。改 `tools/build-body.mjs` 或 `tools/makehuman/` 下的原始素材后:
+
+```bash
+node tools/build-body.mjs
+```
+
+## 许可
+
+代码以 [AGPL-3.0](LICENSE) 发布。
+
+素材各有来源和许可(MakeHuman、MakeHuman 社区作者、Microsoft Mixed Reality Toolkit、Poly Haven、Three.js),逐项列在 [CREDITS.md](CREDITS.md)。
