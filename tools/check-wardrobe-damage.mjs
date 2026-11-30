@@ -10,7 +10,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { setupLegwearProbe } from './legwear-check.mjs';
 
 const argv=process.argv.slice(2), url=argv.find(a=>!a.startsWith('--'))??'http://localhost:5178/';
-const profile=await mkdtemp(path.join(tmpdir(),'mamma-damage-'));
+const profile=await mkdtemp(path.join(tmpdir(),'corpus-damage-'));
 const exe=process.env.CHROME_PATH??(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'google-chrome');
 const browser=spawn(exe,['--headless','--no-first-run','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:'ignore'});
 const exited=once(browser,'close');

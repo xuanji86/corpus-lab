@@ -22,7 +22,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 const url = process.argv.slice(2).find(arg => !arg.startsWith('--')) || 'http://localhost:5178/';
 const executable = process.env.CHROME_PATH || (process.platform === 'darwin'
   ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const profile = await mkdtemp(path.join(tmpdir(), 'mamma-test-'));
+const profile = await mkdtemp(path.join(tmpdir(), 'corpus-test-'));
 const chrome = spawn(executable, ['--headless', '--disable-background-networking', '--no-first-run',
   '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
 const pending = new Map();

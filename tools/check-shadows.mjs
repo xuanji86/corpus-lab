@@ -86,7 +86,7 @@ const server = http.createServer((req, res) => {
   }
 });
 server.listen(0, '127.0.0.1'); await once(server, 'listening');
-const profile = await mkdtemp(path.join(tmpdir(), 'mamma-shadow-'));
+const profile = await mkdtemp(path.join(tmpdir(), 'corpus-shadow-'));
 try {
   const { stdout } = await promisify(execFile)(chrome, ['--headless', '--no-first-run', '--force-device-scale-factor=1',
     '--dump-dom', '--virtual-time-budget=15000', '--user-data-dir=' + profile,

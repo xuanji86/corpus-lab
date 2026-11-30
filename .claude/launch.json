@@ -1,1 +1,1 @@
-{ "version": "0.0.1", "configurations": [ { "name": "lab", "runtimeExecutable": "node", "runtimeArgs": ["/Users/anji/Desktop/乳房实验室/serve.mjs", "5178"], "port": 5178 } ] }
+{ "version": "0.0.1", "configurations": [ { "name": "lab", "runtimeExecutable": "node", "runtimeArgs": ["serve.mjs", "5178"], "port": 5178 } ] }
