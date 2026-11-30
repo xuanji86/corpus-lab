@@ -769,19 +769,83 @@ function chestFrame(H, flat) {
   const n1 = H.n1, all1 = Uint32Array.from({ length: n1 }, (_, i) => i);
   const baseN = new Float32Array(3 * n1); accumulateNormals(H.faces1, null, flat.p1, baseN, all1);
   const side = new Int8Array(n1); for (let i = 0; i < n1; i++) side[i] = flat.p1[3 * i] >= 0 ? 1 : -1;
-  // edges of the level-1 quads (+ diagonals) around mobile vertices, triangles per side for the volume constraint
-  const mob = H.mob1, edges = [], seen = new Set(), tris = { 1: [], [-1]: [] };
-  const add = (a, b, s) => { if (!(mob[a] > 0 || mob[b] > 0)) return; const k = a < b ? a * n1 + b : b * n1 + a; if (seen.has(k)) return; seen.add(k); edges.push(a, b, s); };
-  for (const f of H.faces1) {
-    for (let k = 0; k < 4; k++) add(f[k], f[(k + 1) % 4], .25);
-    add(f[0], f[2], .12); add(f[1], f[3], .12);
-    if (mob[f[0]] + mob[f[1]] + mob[f[2]] + mob[f[3]] > 0) { const cx = flat.p1[3 * f[0]] + flat.p1[3 * f[1]] + flat.p1[3 * f[2]] + flat.p1[3 * f[3]]; tris[cx >= 0 ? 1 : -1].push(f[0], f[1], f[2], f[0], f[2], f[3]); }
-  }
+  const mob = H.mob1, { edges, tris } = simTopology(H, flat.p1, mob);
   const origin = {};
   for (const s of [1, -1]) { const o = 3 * H.tip[s]; origin[s] = [flat.p1[o] - baseN[o] * .03, flat.p1[o + 1] - baseN[o + 1] * .03, flat.p1[o + 2] - baseN[o + 2] * .03]; }
   const frame = { faces: H.faces1, mob, tip: H.tip, baseN, side, edges, tris, origin };
   chestFrames.set(flat, frame);
   return frame;
+}
+// Edges of the level-1 quads (+ diagonals) around mobile vertices, triangles per side (by the face centre
+// on P1) for the volume constraint. Shared by the breasts and the lower body.
+function simTopology(H, P1, mob) {
+  const n1 = H.n1, edges = [], seen = new Set(), tris = { 1: [], [-1]: [] };
+  const add = (a, b, s) => { if (!(mob[a] > 0 || mob[b] > 0)) return; const k = a < b ? a * n1 + b : b * n1 + a; if (seen.has(k)) return; seen.add(k); edges.push(a, b, s); };
+  for (const f of H.faces1) {
+    for (let k = 0; k < 4; k++) add(f[k], f[(k + 1) % 4], .25);
+    add(f[0], f[2], .12); add(f[1], f[3], .12);
+    if (mob[f[0]] + mob[f[1]] + mob[f[2]] + mob[f[3]] > 0) { const cx = P1[3 * f[0]] + P1[3 * f[1]] + P1[3 * f[2]] + P1[3 * f[3]]; tris[cx >= 0 ? 1 : -1].push(f[0], f[1], f[2], f[0], f[2], f[3]); }
+  }
+  return { edges, tris };
+}
+
+// ---- the lower body's soft tissue (buttocks, hips and upper thighs) --------------------------------
+// The same simulation as the breasts (soft.js), on its own vertices: where the lean ends of the lower-body
+// sliders (buttocks, thigh, hips at -1) take tissue away there is tissue to move. Its depth over the
+// muscle sets how soft and how heavy it is, so a fuller buttock or thigh is softer and swings more.
+// The region keeps clear of the mirror plane (the cleft and the crotch stay put), of the hands and of
+// the knees, and lies inside the reach of the pull reaction (figure.js draws both through the same
+// offsets). Null for a body without lower-body sliders. Built once per body (H); callers treat it as read-only.
+// lazy: per-style depth and laxity are a hand-set table; derive them from the macro targets' fat
+// thickness at build time (tools/build-body.mjs) if more styles come.
+export const LOWER_STYLE = { standard: { depth: 1, lax: .3 }, full: { depth: 1.3, lax: .45 }, mature: { depth: 1.1, lax: .6 } };
+const lowerFrames = new WeakMap();
+export function lowerBody(H) {
+  if (lowerFrames.has(H)) return lowerFrames.get(H);
+  const shapes = H.reaction ? legShapes(H) : null;
+  if (!shapes) { lowerFrames.set(H, null); return null; }
+  const n0 = H.n0, n1 = H.n1, P1 = H.base1, L = H.landmarks, legs = H.legs ?? {};
+  // how much each lean end takes away, 0..1 (level 0), refined to the simulated level
+  const share = key => {
+    const d = shapes[key][0].d, f = new Float32Array(n0); let most = 0;
+    for (let i = 0; i < n0; i++) { f[i] = Math.hypot(d[3 * i], d[3 * i + 1], d[3 * i + 2]); most = Math.max(most, f[i]); }
+    for (let i = 0; i < n0; i++) f[i] /= most || 1;
+    return applyRows(H.S1, f, new Float32Array(n1), 1);
+  };
+  const b = share('buttocks'), t = share('thigh'), h = share('hips'), support = H.reaction.lists[1], inside = new Uint8Array(n1);
+  for (const v of support) inside[v] = 1;
+  // nor may it reach the skin the breasts and the cup fit draw (H.wide3), down to the lower belly
+  const breast2 = new Uint8Array(H.n2);
+  for (const v of H.wide3.list) for (let k = H.S3.rowStart[v]; k < H.S3.rowStart[v + 1]; k++) breast2[H.S3.col[k]] = 1;
+  for (let v = 0; v < H.n2; v++) if (breast2[v]) for (let k = H.S2.rowStart[v]; k < H.S2.rowStart[v + 1]; k++) inside[H.S2.col[k]] = 0;
+  const knee = Math.max(L.leftKnee.position[1], L.rightKnee.position[1]), hip = .5 * (L.leftHip.position[1] + L.rightHip.position[1]);
+  const style = LOWER_STYLE[H.styleId] ?? LOWER_STYLE.standard, mob = new Float32Array(n1), depth = new Float32Array(n1);
+  const full = (key, w) => w * (1 + .35 * clamp(legs[key] || 0, -1, 1));
+  // the hands hang 6-8 mm off the thighs: the skin within 4 cm of them (handClearance), and a little around
+  // it, stays put
+  const near0 = new Float32Array(n0); for (const side of handClearance(H.legSource ?? H)) for (const [v] of side.near) near0[v] = 1;
+  const near = applyRows(H.S1, near0, new Float32Array(n1), 1);
+  for (let i = 0; i < n1; i++) {
+    const o = 3 * i, x = P1[o], y = P1[o + 1];
+    if (!inside[i] || H.arm1[i] > .02) continue;
+    const f = Math.max(b[i], t[i], .8 * h[i]);
+    const m = smooth(.1, .45, f) * smooth(.006, .035, Math.abs(x)) * smooth(knee + .05, knee + .15, y) * (1 - smooth(hip + .03, hip + .11, y)) * (1 - smooth(0, .25, near[i]));
+    if (m < .02) continue;
+    mob[i] = m;
+    depth[i] = m * style.depth * (.010 + full('buttocks', .022 * b[i]) + full('thigh', .016 * t[i]) + full('hips', .010 * h[i]));
+  }
+  // the muscle under it lies one tissue depth in along the rest normal
+  const all1 = Uint32Array.from({ length: n1 }, (_, i) => i), baseN = new Float32Array(3 * n1);
+  accumulateNormals(H.faces1, null, P1, baseN, all1);
+  const base = P1.slice(), side = new Int8Array(n1);
+  for (let i = 0; i < n1; i++) { const o = 3 * i; side[i] = P1[o] >= 0 ? 1 : -1; for (let c = 0; c < 3; c++) base[o + c] -= depth[i] * baseN[o + c]; }
+  const { edges, tris } = simTopology(H, P1, mob);
+  const origin = { 1: L.leftHip.position.slice(), [-1]: L.rightHip.position.slice() };
+  // bulge: what a hand presses in comes up within about 6 cm of it (soft.js), not over the whole region;
+  // match: a weak whole-region shape match, so a press stays local
+  const sim = { n: n1, restN: P1, restS: P1, base, baseN, mob, side, lax: style.lax, edges, tris, origin, areola: 0, bulge: .06, match: [.1, 0] };
+  lowerFrames.set(H, sim);
+  return sim;
 }
 
 // A MakeHuman garment follows the body: every vertex is a weighted point of three level-0 body vertices plus an offset.

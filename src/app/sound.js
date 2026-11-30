@@ -227,8 +227,7 @@ export function listen(dt) {
     if (bra.state === 'off' && bra.awake > 0) landing(m, bra.pos, null, ground, dt, out.events); else m.heights = null;
     Object.assign(m, { state: bra.state, seam: bra.seamOpen, pins: Boolean(bra.pins), attached, tension: h?.kind === 'bra' ? h.tension : 0 });
   }
-  const soft = figure.soft;
-  if (soft) {
+  for (const soft of [figure.soft, figure.low]) if (soft) {
     let m = memo.get(soft);
     const pinched = Boolean(soft.pins && !soft.squeeze);
     if (!m) memo.set(soft, m = { pinched, tension: 0 });

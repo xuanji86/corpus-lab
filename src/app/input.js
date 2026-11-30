@@ -34,7 +34,9 @@ function hitsLace(layer,hit) {
   return ctx.getImageData(x,y,1,1).data[3]>=255*alphaTest;
 }
 // What the current ray (view.ray) hits first: { kind: 'legwear' | 'bra' | 'skin', hit, layer?, covered? } or null.
-export function pick(pressThrough = false) {
+// pressThrough: a hand reaches the breast under the bra. throughLegwear: a press reaches the soft lower
+// tissue under the lower wear (pulling the fabric is left to the other tools).
+export function pick(pressThrough = false, throughLegwear = false) {
   const { legwear, braMesh, proxy } = figure;
   const hits = [];
   for (const layer of legwear.values()) if (layer.mesh.visible) {
@@ -45,14 +47,24 @@ export function pick(pressThrough = false) {
   proxy.visible = true; const h = ray.intersectObject(proxy, false)[0]; proxy.visible = false;
   if (h) hits.push({ kind: 'skin', hit: h });
   hits.sort((a, b) => a.hit.distance - b.hit.distance);
-  if (hits[0]?.kind==='skin' && hits[1]?.kind==='legwear' && hits[1].hit.distance-hits[0].hit.distance<.002) return hits[1];
-  if (pressThrough && hits[0]?.kind === 'bra' && hits[1]?.kind === 'skin' && hits[1].hit.distance - hits[0].hit.distance < .025 && isBreast(hits[1].hit)) return {...hits[1],covered:true};
+  if (throughLegwear && hits[0]?.kind === 'legwear') {
+    const skin = hits.findIndex(p => p.kind !== 'legwear');
+    if (skin > 0 && hits[skin].kind === 'skin' && hits[skin].hit.distance - hits[0].hit.distance < .025 && tissueOf(hits[skin].hit) === figure.low) return { ...hits[skin], covered:true };
+  }
+  if (hits[0]?.kind==='skin' && hits[1]?.kind==='legwear' && hits[1].hit.distance-hits[0].hit.distance<.002 &&
+      !(throughLegwear && tissueOf(hits[0].hit) === figure.low)) return hits[1];
+  if (pressThrough && hits[0]?.kind === 'bra' && hits[1]?.kind === 'skin' && hits[1].hit.distance - hits[0].hit.distance < .025 && tissueOf(hits[1].hit) === figure.soft) return {...hits[1],covered:true};
   return hits[0] || null;
 }
-function isBreast(hit) { // only near the breasts is there anything to hold
-  const { a, b, c } = hit.face, m = figure.human.sim.mob, H = figure.H;
-  return H.arm1[a] + H.arm1[b] + H.arm1[c] < 1.5 && m[a] + m[b] + m[c] > 0;
+// The soft tissue a skin hit lands on: the breasts (figure.soft), the buttocks and thighs (figure.low) or
+// nothing to hold (null). The hands hang beside the thighs: they are never tissue.
+function tissueOf(hit) {
+  const { a, b, c } = hit.face, H = figure.H;
+  if (H.arm1[a] + H.arm1[b] + H.arm1[c] >= 1.5) return null;
+  for (const soft of [figure.soft, figure.low]) { const m = soft?.g.mob; if (m && m[a] + m[b] + m[c] > 0) return soft; }
+  return null;
 }
+const isBreast = hit => tissueOf(hit) === figure.soft;
 
 // ---- feedback --------------------------------------------------------------------
 const pointers = new Map(), contact = document.getElementById('contact'), handHint = document.getElementById('handHint');
@@ -94,8 +106,7 @@ export function trackGrip() {
 export function layerStateChanged(layer) { if(drag?.layer===layer) updateToolHint(); }
 
 // ---- grips -------------------------------------------------------------------------
-function beginSqueeze(hit, covered=false) {
-  const soft = figure.soft;
+function beginSqueeze(hit, covered=false, soft=figure.soft) {
   const normal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
   if (normal.dot(ray.ray.direction) > 0) normal.negate();
   const { a, b, c } = hit.face;
@@ -105,9 +116,11 @@ function beginSqueeze(hit, covered=false) {
     if (soft.g.mob[v] > 0 && weight > bestWeight) { at = v; bestWeight = weight; }
   }
   const wholeHand = tool === 'hold';
-  // On each side the thumb faces the sternum and the four fingers wrap the outer curve.
+  // On each breast the thumb faces the sternum and the four fingers wrap the outer curve. On the buttocks
+  // and thighs the hand lies along the leg, the fingers reaching down over the curve and the thumb above:
+  // sideways it would meet the hanging hand or the other leg.
   const tangent = wholeHand
-    ? new THREE.Vector3(soft.g.side[at], 0, 0).transformDirection(body.matrixWorld)
+    ? new THREE.Vector3(soft.g.tip ? soft.g.side[at] : 0, soft.g.tip ? 0 : -1, 0).transformDirection(body.matrixWorld)
     : new THREE.Vector3(1, .32, 0).applyQuaternion(camera.quaternion);
   tangent.projectOnPlane(normal);
   if (!wholeHand) {
@@ -117,12 +130,13 @@ function beginSqueeze(hit, covered=false) {
     tangent.addScaledVector(sight, -tangent.dot(sight));
   }
   if (tangent.lengthSq() < .02) tangent.copy(camera.up).projectOnPlane(normal);
-  const tip=figure.H.tip[soft.g.side[at]], radius=nippleParams(figure.params).Rn;
-  const tipPoint=new THREE.Vector3().fromArray(soft.pos,3*tip);
-  const onTip=!wholeHand && !covered && hit.point.distanceTo(tipPoint)<Math.max(.010,1.8*radius);
+  // only a nipple can be lifted between two fingertips
+  const tip=soft.g.tip?.[soft.g.side[at]], radius=nippleParams(figure.params).Rn;
+  const tipPoint=tip===undefined ? null : new THREE.Vector3().fromArray(soft.pos,3*tip);
+  const onTip=Boolean(tipPoint) && !wholeHand && !covered && hit.point.distanceTo(tipPoint)<Math.max(.010,1.8*radius);
   if (!soft.beginSqueeze(onTip?tipPoint:hit.point, normal, tangent.normalize(), onTip?tip:at, wholeHand, onTip?radius:0)) return false;
   plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(tmp), hit.point);
-  drag = { kind:'squeeze', origin:hit.point.clone(), ray:ray.ray.clone(), closure:0, pressure:1,
+  drag = { kind:'squeeze', soft, origin:hit.point.clone(), ray:ray.ray.clone(), closure:0, pressure:1,
     command:new THREE.Vector4(NaN,0,0,0) };
   poseGrip(0, 0, 0, 0);
   handHint.hidden = true;
@@ -131,7 +145,7 @@ function beginSqueeze(hit, covered=false) {
   return true;
 }
 export function cancelDrag() {
-  const { soft, bra } = figure;
+  const { bra } = figure, soft = drag?.soft ?? figure.soft;
   if (drag?.kind === 'legwear') drag.layer.release();
   if (drag?.kind === 'squeeze') {
     soft.endSqueeze();
@@ -152,7 +166,7 @@ export function setTool(name) { cancelDrag(); tool = name; updateToolHint(); }
 
 // The skin, the garment and the displayed glove consume the same fixed-step pose.
 function poseGrip(dx, dy, dz, amount, moving = false) {
-  const soft = figure.soft, showStrain = figure.showStrain;
+  const soft = drag.soft, showStrain = figure.showStrain;
   const last = drag.command;
   if (!moving && last.x === dx && last.y === dy && last.z === dz && last.w === amount && drag.inspection === showStrain) return;
   last.set(dx,dy,dz,amount); drag.inspection = showStrain;
@@ -188,7 +202,7 @@ export function setStrainView(on) {
 // Apply the held pointer to the figure for one fixed step.
 export function updateDrag(dt, moving) {
   if (!drag?.ray) return;
-  const { soft, bra } = figure;
+  const { bra } = figure, soft = drag.soft ?? figure.soft;
   const hit = drag.ray.intersectPlane(plane, tmp); if (!hit) return;
   const dx = hit.x - drag.origin.x, dy = hit.y - drag.origin.y, dz = hit.z - drag.origin.z;
   if (drag.kind === 'legwear') { drag.layer.drag(tmp.set(dx,dy,dz)); return; }
@@ -222,8 +236,8 @@ export function updateDrag(dt, moving) {
   soft.wake();
 }
 
-function tap(pt) {
-  const soft = figure.soft, mob = figure.human.sim.mob;
+function tap(pt, soft) {
+  const mob = soft.g.mob;
   const P = soft.pos, dir = ray.ray.direction;
   for (const i of soft.active) { const o = 3 * i, d2 = (P[o] - pt.x) ** 2 + (P[o + 1] - pt.y) ** 2 + (P[o + 2] - pt.z) ** 2; if (d2 < .06 ** 2) { const w = (.002 + .1 * soft.give[i]) * Math.exp(-d2 / .03 ** 2) * mob[i]; figure.touchSkin(i, .22 * Math.exp(-d2 / .02 ** 2)); P[o] += dir.x * w; P[o + 1] += dir.y * w; P[o + 2] += dir.z * w; } }
   soft.wake();
@@ -239,16 +253,16 @@ canvas.addEventListener('pointerdown', e => {
   pointers.set(e.pointerId, {clientX:e.clientX,clientY:e.clientY});
   if (pointers.size >= 2) { cancelDrag(); gesture = midpoint(); return; }
   view.setRay(e);
-  const p = e.button === 0 && !e.shiftKey && !e.altKey ? pick(tool !== 'pinch') : null;
+  const p = e.button === 0 && !e.shiftKey && !e.altKey ? pick(tool !== 'pinch', tool === 'push') : null;
   const start = { x: e.clientX, y: e.clientY, t: performance.now() };
-  const { soft, bra } = figure;
+  const { bra } = figure, soft = p?.kind === 'skin' ? tissueOf(p.hit) : null;
   if (p?.kind === 'legwear' && p.layer.grab(p.hit.point,p.hit)) {
     drag = { kind:'legwear', origin:p.hit.point.clone(), layer:p.layer, start }; updateToolHint();
   } else if (handHints[tool]) {
-    if (p?.kind === 'skin' && isBreast(p.hit)) {
-      if (beginSqueeze(p.hit,p.covered)) {
+    if (soft) {
+      if (beginSqueeze(p.hit,p.covered,soft)) {
         if (e.pointerType === 'pen') drag.pressure = e.pressure;
-      } else {
+      } else if (soft === figure.soft) {
         handHint.textContent = '向胸部中央移动一点再试';
         handHint.hidden = false;
       }
@@ -265,11 +279,11 @@ canvas.addEventListener('pointerdown', e => {
     const lift = p.hit.face.normal.clone().transformDirection(p.hit.object.matrixWorld);
     if (lift.dot(ray.ray.direction) > 0) lift.negate();
     bra.grab(pins); drag = { kind:'bra', origin:pt.clone(), lift, start };
-  } else if (p && p.kind === 'skin' && isBreast(p.hit)) {
+  } else if (soft) {
     const pt = p.hit.point, face = p.hit.face, at = [face.a, face.b, face.c].reduce((a,b) => soft.depth[a] > soft.depth[b] ? a : b);
     soft.wake();
     if (tool === 'pinch') soft.take(pt.x, pt.y, pt.z, at);
-    drag = { kind:'skin', origin:pt.clone(), start, dist:p.hit.distance, depth:0, at };
+    drag = { kind:'skin', soft, origin:pt.clone(), start, dist:p.hit.distance, depth:0, at };
   }
   if (!drag) drag = { kind:e.button === 1 || e.altKey ? 'pan' : 'view', start, ...view.orbitStart() };
   if (drag.origin) {
@@ -298,7 +312,7 @@ canvas.addEventListener('pointermove', e => {
 function endDrag(e) {
   if (!pointers.delete(e.pointerId)) return;
   if (pointers.size < 2) gesture = null;
-  if (drag?.kind === 'skin' && tool === 'pinch' && e.type === 'pointerup' && performance.now()-drag.start.t < 250 && Math.hypot(e.clientX-drag.start.x,e.clientY-drag.start.y) < 5) tap(drag.origin);
+  if (drag?.kind === 'skin' && tool === 'pinch' && e.type === 'pointerup' && performance.now()-drag.start.t < 250 && Math.hypot(e.clientX-drag.start.x,e.clientY-drag.start.y) < 5) tap(drag.origin, drag.soft);
   cancelDrag();
 }
 canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag); canvas.addEventListener('lostpointercapture', endDrag);
@@ -319,8 +333,8 @@ let hoverQueued = false, lastHover = null;
 // Once per frame: update the cursor for the last pointer position.
 export function hover() {
   if (!hoverQueued || drag) return; hoverQueued = false;
-  view.setRay(lastHover); const p = pick(tool !== 'pinch');
-  const interactive = p && (p.kind==='legwear' || (p.kind === 'bra' ? !handHints[tool] : isBreast(p.hit)));
+  view.setRay(lastHover); const p = pick(tool !== 'pinch', tool === 'push');
+  const interactive = p && (p.kind==='legwear' || (p.kind === 'bra' ? !handHints[tool] : Boolean(tissueOf(p.hit))));
   canvas.className = interactive ? 'grab' : '';
 }
 

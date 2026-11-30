@@ -16,5 +16,8 @@ export function installDebug() {
     // the groove under brief leg openings, on or off (before/after views)
     setLegOpeningMarks: figure.setLegOpeningMarks,
     // the drawn pull reaction: pose (null at rest), drawn, offsets { D0, D1, D2, D3, R3, NR3 } while drawn
-    reaction: figure.reaction };
+    reaction: figure.reaction,
+    // the soft tissue of the buttocks and thighs (null without lower-body sliders); lowerTissue: { on, dyn3, P3, N3 }:
+    // on while it is drawn off its rest (through reaction.offsets), the drawn vertices it moves, the rest skin
+    get low() { return figure.low; }, lowerTissue: figure.lowerTissue };
 }
