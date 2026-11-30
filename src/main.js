@@ -1,5 +1,5 @@
 // Assembles the lab and starts it. Dependency order (one way, no cycles):
-//   app/stage → app/figure → app/view → app/input → app/loop → app/ui → app/debug → main
+//   app/stage → app/figure (→ app/reflex) → app/view → app/input → app/sound → app/loop → app/ui → app/debug → main
 // Module evaluation order matters: it fixes the creation order of scene objects and the order of change listeners.
 import * as figure from './app/figure.js';
 import { resize } from './app/view.js';
