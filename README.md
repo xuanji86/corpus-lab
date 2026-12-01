@@ -45,7 +45,15 @@ npm run check
 npm run check:browser
 ```
 
-需要本机有 Chrome,并且页面服务已在运行。默认连 `http://localhost:5178/`,用 `LAB_URL` 改地址,用 `CHROME_PATH` 指定浏览器。会跑完全部项目再汇总失败项。
+需要本机有 Chrome,并且页面服务已在运行。默认连 `http://localhost:5178/`,用 `LAB_URL` 改地址,用 `CHROME_PATH` 指定浏览器。
+
+两组都是多项同时跑,跑完全部再汇总失败项。改动过程中只跑相关的几项,全部项目留到改完再跑:
+
+```bash
+npm run check -- stance legs
+npm run check:browser -- sway feet
+npm run check:browser -- --list
+```
 
 ```bash
 npm run bench
