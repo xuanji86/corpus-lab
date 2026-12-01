@@ -35,6 +35,7 @@ onChange(what => {
       break;
     case 'sizing': updateSizing(); break;
     case 'framing':
+      showAngles();
       clothCamera.setAttribute('aria-pressed',false);
       for (const button of document.querySelectorAll('[data-frame]')) button.setAttribute('aria-pressed',button.dataset.frame===view.getFraming());
       break;
@@ -161,7 +162,7 @@ for (const [kind, group] of [['briefs','briefChoices'],['hosiery','hoseChoices']
 swatches($('briefColors'),['print','#23494d','#192432','#642e49','#d3b49c'],'briefs',false);
 swatches($('hoseColors'),['print','#22252a','#463324','#6e4a45','#304259','#cfb595'],'hosiery',false);
 chips($('hosePattern'),{none:'素面',small:'小网',medium:'中网',large:'大网',lace:'蕾丝'},k=>{figure.setHoseLook('pattern',k);density.oninput();});
-const density=$('hoseDensity'), gloss=$('hoseGloss');
+const density=$('hoseDensity'), gloss=$('hoseGloss'), toe=$('hoseToe');
 // A plain knit reads as an approximate denier (optical depth grows with yarn mass); a net or lace as a percentage.
 density.oninput=()=>{
   figure.setHoseDensity(+density.value);
@@ -174,6 +175,11 @@ gloss.oninput=()=>{
   gloss.setAttribute('aria-valuetext',showFill(gloss));
 };
 gloss.oninput();
+toe.oninput=()=>{
+  figure.setHoseLook('toe',+toe.value);
+  toe.setAttribute('aria-valuetext',showFill(toe));
+};
+toe.oninput();
 
 // ---- shape, garment, colours -------------------------------------------------------
 for (const b of document.querySelectorAll('[data-frame]')) b.onclick=()=>view.setFraming(b.dataset.frame);
@@ -203,7 +209,21 @@ for (const [k, b] of Object.entries(toolBtns)) b.onclick = () => {
 $('bounce').onclick = figure.bounce;
 $('dress').onclick = figure.redress;
 clothCamera.onclick = () => { if (view.isFollowingCloth()) view.preset('home'); else view.followCloth(); };
-for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => view.preset(b.dataset.view);
+// The angle group: the body's four angles; the lower framing adds the backs of the knees, the feet framing
+// has its own.
+const ANGLE_SETS = { body: [['front','正面'],['side','侧面'],['back','背面'],['detail','近景']] };
+ANGLE_SETS.lower = [...ANGLE_SETS.body, ['knee','膝窝']];
+ANGLE_SETS.feet = [['front','正面'],['side','侧面'],['heel','后跟'],['toes','脚趾'],['sole','脚底']];
+let angleSet = null;
+function showAngles() {
+  const set = ANGLE_SETS[view.getFraming()] ?? ANGLE_SETS.body;
+  if (set === angleSet) return;
+  angleSet = set;
+  $('angles').replaceChildren(...set.map(([v, label]) => {
+    const b = document.createElement('button'); b.dataset.view = v; b.textContent = label; b.onclick = () => view.preset(v); return b;
+  }));
+}
+showAngles();
 
 // On a phone the panel is a bottom sheet: collapsed, it keeps its tab row, and picking a tab opens it.
 const smallScreen = matchMedia('(max-width:720px)'), panel = $('panel'), panelToggle = $('panelToggle'), closePanel = $('closePanel');

@@ -3,7 +3,7 @@
 // Reads the stage overlay layout (head, foot, hand hint) to frame the body in the unobstructed area
 // and writes the 5 cm scale mark.
 import * as THREE from 'three';
-import { canvas, stageEl, camera, scene, surfaces, floor, shadowCatcher, inspectionFloor, invalidate, notify, onChange, setStageSize } from './stage.js';
+import { canvas, stageEl, camera, scene, surfaces, floor, shadowCatcher, inspectionFloor, invalidate, notify, onChange, setStageSize, setUnderLight } from './stage.js';
 import * as figure from './figure.js';
 
 let framing = figure.H.fullBody ? 'full' : 'upper', lastHome = null;
@@ -53,12 +53,77 @@ function frameHome() {
   const distance=.13+Math.max((high-low)*h/(2*tan*(h-top-bottom)), Math.hypot(width,depth)/(1.84*tan*camera.aspect));
   return {y:(low+high)/2+(top-bottom)*distance*tan/h, distance};
 }
-export function minViewPitch() { return followingCloth ? .3 : framing==='lower' ? -.85 : -.32; }
-function maxViewPitch() { return followingCloth ? 1.4 : .58; }
+// Aimed views of a part of the body: the rest points to frame (level 0, body frame: pick(H) gives a test of
+// x, y, z), the camera's turn from the body's front and its pitch, and how far a drag may tilt it. The feet
+// framing has its own: the feet (front), from the side, the heels and Achilles from low behind, the toes, and the
+// soles from under the floor (it is one-sided: a shadow catcher seen from above only), toes up, with the fill
+// light turned to come from below. The lower framing adds the backs of the knees.
+const marks = H => { const L = H.landmarks; return { ankle: Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), heel: L.leftAnkle.position[2], knee: L.leftKnee.position, floor: H.floorY }; };
+const feetOf = H => { const m = marks(H); return (x, y) => y < m.ankle + .03; };
+const AIMS = {
+  feet: { pick: feetOf, yaw: .5, pitch: .4, tilt: [-.15, 1.1] },
+  'feet-side': { pick: feetOf, yaw: Math.PI / 2, pitch: .2, tilt: [-.15, 1.1] },
+  heel: { pick: H => { const m = marks(H); return (x, y, z) => y < m.ankle + .1 && z < m.heel + .02; }, yaw: Math.PI, pitch: .05, tilt: [-.25, .9] },
+  // the toes of the left foot, close
+  toes: { pick: H => { const m = marks(H); let front = -Infinity; for (let i = 1; i < H.base0.length; i += 3) if (H.base0[i - 1] > 0 && H.base0[i] < m.floor + .04) front = Math.max(front, H.base0[i + 1]); return (x, y, z) => x > 0 && y < m.floor + .045 && z > front - .055; }, yaw: .15, pitch: .55, tilt: [0, 1.2] },
+  sole: { pick: H => { const m = marks(H); return (x, y) => y < m.ankle + .01; }, yaw: 0, pitch: -1.36, tilt: [-1.5, -1.0], under: true },
+  knee: { pick: H => { const m = marks(H); return (x, y, z) => Math.abs(y - m.knee[1]) < .11 && z < m.knee[2] + .01; }, yaw: Math.PI, pitch: .03, tilt: [-.4, .6] },
+};
+// The buttons of the angle group (ui.js) by framing, and the aimed view each opens.
+export const ANGLES = { lower: { knee: 'knee' }, feet: { front: 'feet', home: 'feet', side: 'feet-side', back: 'heel', heel: 'heel', detail: 'toes', toes: 'toes', sole: 'sole' } };
+let aimed = null, aimYaw = 0;
+// The orbit target and distance that fit the aim's points into the area the overlays leave, at camera turn yaw.
+function aimHome(yaw) {
+  const H = figure.H, P = H.base0, inside = AIMS[aimed].pick(H), tan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  // the camera frame in the body's own frame (the camera turns with the body)
+  const turn = yaw - figure.motion.yaw, cp = Math.cos(orbit.pitch);
+  const o = new THREE.Vector3(Math.sin(turn) * cp, Math.sin(orbit.pitch), Math.cos(turn) * cp), x = new THREE.Vector3().crossVectors(camera.up, o).normalize(), y = new THREE.Vector3().crossVectors(o, x);
+  const box = stageEl.getBoundingClientRect(), h = Math.max(1, box.height);
+  const head = stageEl.querySelector('.stage-head').getBoundingClientRect(), foot = stageEl.querySelector('.stage-foot').getBoundingClientRect();
+  // clear of the view buttons too: a row under the head, or two columns down the sides of a phone
+  const nav = stageEl.querySelector('.camera').getBoundingClientRect();
+  const high = 1 - 2 * Math.min(.4 * h, Math.max(15, head.bottom - box.top + 8, nav.bottom - box.top + 8)) / h, low = -1 + 2 * Math.min(.35 * h, Math.max(30, box.bottom - foot.top + 16)) / h;
+  const half = (high - low) / 2, width = .9 * camera.aspect, lo = [Infinity, Infinity], hi = [-Infinity, -Infinity], p = new THREE.Vector3(), picked = [];
+  let depth = 0;
+  for (let i = 0; i < P.length; i += 3) if (inside(P[i], P[i + 1], P[i + 2])) {
+    picked.push(i); p.fromArray(P, i); const a = p.dot(x), b = p.dot(y);
+    lo[0] = Math.min(lo[0], a); hi[0] = Math.max(hi[0], a); lo[1] = Math.min(lo[1], b); hi[1] = Math.max(hi[1], b); depth += p.dot(o);
+  }
+  const centre = x.clone().multiplyScalar((lo[0] + hi[0]) / 2).addScaledVector(y, (lo[1] + hi[1]) / 2).addScaledVector(o, depth / picked.length);
+  let distance = 0;
+  for (const i of picked) {
+    p.fromArray(P, i).sub(centre); const near = p.dot(o);
+    distance = Math.max(distance, near + Math.abs(p.dot(x)) / (tan * width), near + Math.abs(p.dot(y)) / (tan * half));
+  }
+  distance *= 1.04;
+  const target = centre.addScaledVector(y, -(high + low) / 2 * distance * tan).applyAxisAngle(camera.up, figure.motion.yaw);
+  return { target, distance };
+}
+function aimAt(name) {
+  if (followingCloth) { floor.material=shadowCatcher; scene.add(floor); followingCloth=false; autoFrameCloth=false; }
+  const yaw = figure.holdTurn();
+  aimed = name; setUnderLight(Boolean(AIMS[name].under));
+  aimYaw = orbit.yaw = yaw + AIMS[name].yaw; orbit.pitch = AIMS[name].pitch;
+  notify('framing'); camera.userData.framing = framing;
+  reaim(false); figure.wakeSoft();
+}
+// The aimed view after the body or the stage changed: framed anew, keeping the zoom when asked.
+function reaim(keepZoom) {
+  const zoom = keepZoom && lastHome ? orbit.dist / lastHome.distance : 1;
+  lastHome = aimHome(orbit.yaw); orbit.target.copy(lastHome.target);
+  orbit.dist = THREE.MathUtils.clamp(lastHome.distance * zoom, minDistance(), zoomLimit());
+  repositionCamera();
+}
+function leaveAim() { if (aimed) { aimed = null; setUnderLight(false); } }
+export function minViewPitch() { return followingCloth ? .3 : aimed ? AIMS[aimed].tilt[0] : framing==='lower' ? -.85 : -.32; }
+function maxViewPitch() { return followingCloth ? 1.4 : aimed ? AIMS[aimed].tilt[1] : .58; }
+function minDistance() { return followingCloth ? .34 : aimed ? .12 : .42; }
 function zoomLimit() {
   return Math.max(2.7,(lastHome?.distance??1.42)*1.5,figure.H.bounds.height*3.2);
 }
 export function refreshBodyFraming() {
+  if (framing==='feet' && !followingCloth) { aimAt('feet'); return; }
+  leaveAim();
   if (followingCloth) { floor.material=shadowCatcher; scene.add(floor); }
   followingCloth=false; autoFrameCloth=false;
   notify('framing');
@@ -68,16 +133,22 @@ export function refreshBodyFraming() {
 }
 // After the upper body was rebuilt: keep the current view (only refresh the home distance) or reframe it.
 export function reframeAfterRefit(keepView) {
-  if(keepView){lastHome=frameHome();repositionCamera();}else refreshBodyFraming();
+  if(aimed) reaim(keepView);
+  else if(keepView){lastHome=frameHome();repositionCamera();}else refreshBodyFraming();
 }
 export function setFraming(name) {
-  if (!['full','upper','lower'].includes(name)) return;
+  if (!['full','upper','lower','feet'].includes(name)) return;
   framing=figure.H.fullBody ? name : 'upper';
   orbit.pitch=.035;
+  if (framing==='feet') leaveAim();
   refreshBodyFraming();
 }
-// name: 'home', 'front', 'side', 'back' or 'detail'
+// name: 'home', 'front', 'side', 'back', 'detail', or one of the framing's own (ANGLES: 'knee'; on the feet
+// 'heel', 'toes', 'sole', and front, side, back and detail turned into the feet's)
 export function preset(name) {
+  const own = ANGLES[framing]?.[name];
+  if (own) { aimAt(own); return; }
+  leaveAim();
   const yaw = figure.holdTurn();
   const lowerDetail=name==='detail' && framing==='lower';
   if(!lowerDetail) {
@@ -100,13 +171,15 @@ export function orbitStart() { return { yawT:figure.motion.yawT, yaw:orbit.yaw, 
 export function dragOrbit(drag, e) {
   const angle = (e.clientX - drag.start.x) * .007;
   if (followingCloth) orbit.yaw = drag.yaw - angle;
+  else if (aimed) orbit.yaw = THREE.MathUtils.clamp(drag.yaw - angle, aimYaw - .7, aimYaw + .7); // around the part in view, a little
   else figure.turnBodyTo(drag.yawT + angle);
   orbit.pitch = THREE.MathUtils.clamp(drag.pitch + (e.clientY - drag.start.y) * .003, minViewPitch(), maxViewPitch());
   figure.wakeSoft(); repositionCamera();
 }
 // Keyboard steps. The caller repositions the camera afterwards.
 export function turnStep(turn, cameraOnly) {
-  if (cameraOnly || followingCloth) orbit.yaw -= turn;
+  if (aimed) orbit.yaw = THREE.MathUtils.clamp(orbit.yaw - turn, aimYaw - .7, aimYaw + .7);
+  else if (cameraOnly || followingCloth) orbit.yaw -= turn;
   else figure.turnBodyBy(turn);
 }
 export function tiltStep(up) {
@@ -115,7 +188,7 @@ export function tiltStep(up) {
 }
 export function zoomStep(closer) {
   autoFrameCloth = false;
-  if (closer) orbit.dist = Math.max(followingCloth ? .34 : .42, orbit.dist / 1.12);
+  if (closer) orbit.dist = Math.max(minDistance(), orbit.dist / 1.12);
   else orbit.dist = Math.min(zoomLimit(), orbit.dist * 1.12);
 }
 // Zoom by ratio, keeping the point under `from` (on the focus surface point, or the orbit target's depth) under `to`.
@@ -124,7 +197,7 @@ export function zoomAt(from, to, ratio, focus) {
   setRay(from);
   cameraPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(tmp), focus ? focus : orbit.target);
   if (!ray.ray.intersectPlane(cameraPlane, anchor)) return;
-  orbit.dist = THREE.MathUtils.clamp(orbit.dist * ratio, followingCloth ? .34 : .42, zoomLimit());
+  orbit.dist = THREE.MathUtils.clamp(orbit.dist * ratio, minDistance(), zoomLimit());
   repositionCamera(); setRay(to);
   if (ray.ray.intersectPlane(cameraPlane, tmp)) {
     orbit.target.add(anchor.sub(tmp));
@@ -135,6 +208,7 @@ export function zoomAt(from, to, ratio, focus) {
 
 // ---- following the removed garment ------------------------------------------
 export function followCloth() {
+  leaveAim();
   followingCloth = autoFrameCloth = true;
   floor.material = inspectionFloor; surfaces.add(floor);
   clothBounds.setFromBufferAttribute(figure.braMesh.geometry.attributes.position).getCenter(trackedCenter);
@@ -175,10 +249,11 @@ export function resize() {
   if (!w || !h) return;
   const zoom=lastHome ? orbit.dist/lastHome.distance : 1, offsetY=lastHome ? orbit.target.y-lastHome.y : 0;
   setStageSize(w, h);
+  if (aimed) { reaim(true); return; }
   lastHome=frameHome(); camera.userData.framing=framing;
   if (!followingCloth) {
     orbit.target.y=lastHome.y+offsetY;
-    orbit.dist=THREE.MathUtils.clamp(lastHome.distance*zoom,.42,zoomLimit());
+    orbit.dist=THREE.MathUtils.clamp(lastHome.distance*zoom,minDistance(),zoomLimit());
   }
   repositionCamera();
 }

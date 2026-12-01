@@ -28,7 +28,7 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
 import { fabricShader } from './fabric-detail.js';
-import { fitGarment } from './human.js';
+import { fitGarment, footFrame } from './human.js';
 import { applyRows } from './subdiv.js';
 
 const WALE = .00065, COURSE = .00048; // metres per loop, slightly enlarged so close views resolve them
@@ -45,11 +45,22 @@ export const HOSE_PATTERNS = {
 const CALF = .36, DENSITY = .30 + 2.75 * .65 * .65; // circumference of a square cell; the density the yarn widths are given at
 // The pattern starts below the welt each asset's texture draws (lace top, waistband): the texture v
 // where it turns plain, and a second v for the u range of a panel whose band was laid out lower
-// (the pantyhose's centre panel). Above the toe the yarn is reinforced (geodesic metres from its tip).
-const WELT = { 'sheer-stockings': [.8275, 0, 0, 0], 'pantyhose-01': [.8625, .532, .663, .845] }, TOE = .045;
+// (the pantyhose's centre panel).
+const WELT = { 'sheer-stockings': [.8275, 0, 0, 0], 'pantyhose-01': [.8625, .532, .663, .845] };
+// The reinforced toe and heel: knitted denser (the toe slider, 0 a sheer toe, 1 a dense one), the toe up to a
+// course straight across the foot TOE metres behind the tip, the heel a patch HEEL metres along the sole and up
+// the back, its corner rounded (footKnit: per refined vertex, metres along the foot from the heel and above the floor).
+const TOE = .056, HEEL = [.062, .056], ROUND = .022;
+const FOOT_FRAGMENT = `
+  vec2 heelQ = vFoot - vec2( ${(HEEL[0] - ROUND).toFixed(4)}, ${(HEEL[1] - ROUND).toFixed(4)} );
+  float footD = min( uFootLen - ${TOE.toFixed(4)} - vFoot.x, length( max( heelQ, 0.0 ) ) + min( max( heelQ.x, heelQ.y ), 0.0 ) - ${ROUND.toFixed(4)} );
+  float footIn = 1.0 - smoothstep( - 0.0015, 0.0015, footD );
+  // its last course: a denser row along the edge
+  float footEdge = exp( - footD * footD / 4e-7 );
+  float footKnit = uToe * ( footIn + 0.5 * footEdge );`;
 
 const NET_COMMON = `
-uniform float uNetCells, uNetYarn, uNetPly; uniform vec4 uNetWelt; varying vec3 vNet0, vNet1; varying vec2 vNetEdge;`;
+uniform float uNetCells, uNetYarn, uNetPly; uniform vec4 uNetWelt; varying vec3 vNet0, vNet1; varying float vNetSide;`;
 // In: diffuseColor with the sheer knit's alpha. Out: diffuseColor, and for later chunks netTilt (a
 // tangent lean of the normal), netYarnDir (the surface gradient across the top yarn, for its
 // anisotropic glint) and netGaps (how much of the sheer knit's between-fibre glint remains).
@@ -57,7 +68,7 @@ const NET_FRAGMENT = `
   vec3 netTilt = vec3( 0.0 ), netYarnDir = vec3( 0.0 );
   float netGaps = 1.0;
   if ( uShowStrain < 0.5 ) {
-    vec3 vNet = vNetEdge.y < 0.0 ? vNet1 : vNet0;
+    vec3 vNet = vNetSide < 0.0 ? vNet1 : vNet0;
     vec3 n = normalize( vNormal ), px = dFdx( - vViewPosition ), py = dFdy( - vViewPosition );
     vec3 r1 = cross( py, n ), r2 = cross( n, px );
     float det = dot( px, r1 );
@@ -74,7 +85,11 @@ const NET_FRAGMENT = `
     float yarnW = uNetYarn * sqrt( uDensity / ${DENSITY.toFixed(6)} ) * inversesqrt( max( vStretch, 0.25 ) * ( 1.0 + clamp( vStrain, 0.0, 1.0 ) ) )
       * inversesqrt( max( abs( dot( n, normalize( vViewPosition ) ) ), 0.2 ) );
     float welt = vMapUv.x > uNetWelt.y && vMapUv.x < uNetWelt.z ? uNetWelt.w : uNetWelt.x;
-    float mask = ( 1.0 - smoothstep( welt - fwidth( vMapUv.y ), welt, vMapUv.y ) ) * smoothstep( 0.0, 0.002, vNetEdge.x );
+    float mask = 1.0 - smoothstep( welt - fwidth( vMapUv.y ), welt, vMapUv.y );
+    #ifdef HOSE_FOOT
+      // a net gives way to the plain reinforced knit once the toe is knitted dense at all
+      mask *= 1.0 - smoothstep( 0.1, 0.35, uToe ) * max( footIn, footEdge );
+    #endif
     float cover, shade = 1.0, res;
     #if HOSE_NET == 1
       // Fishnet: two families of diagonal yarns, a = u + v and b = u - v, knotted where they cross.
@@ -151,7 +166,7 @@ const NET_FRAGMENT = `
       shade = 1.0 - 0.1 * fill * ( 1.0 - cords );
     #endif
     // Pantyhose: the two leg tubes are sewn up the centre.
-    float seam = 1.0 - smoothstep( 0.0011 - pxM, 0.0011 + pxM, abs( vNetEdge.y ) );
+    float seam = 1.0 - smoothstep( 0.0011 - pxM, 0.0011 + pxM, abs( vNetSide ) );
     diffuseColor.a = max( mix( diffuseColor.a, cover, mask ), 0.95 * seam );
     diffuseColor.rgb *= mix( 1.0, shade, mask );
     netTilt *= mask * ( 1.0 - seam ); netYarnDir *= mask * ( 1.0 - seam );
@@ -171,17 +186,20 @@ export function makeHosieryMaterial(layer, geometry, { map, normalMap }) {
   m.userData.hosiery = { layer, net, welt: null };
   const laceTop = layer.legCuffs ? WELT[layer.asset.id]?.[0] : null; // the stockings' lace welt
   m.onBeforeCompile = shader => {
-    const kind = m.defines.HOSE_NET ?? 0;
+    const kind = m.defines.HOSE_NET ?? 0, foot = m.defines.HOSE_FOOT !== undefined;
     applyStrainShader(shader, layer.strainUniform);
-    Object.assign(shader.uniforms, uniforms, kind ? net : {});
+    // every program gets every uniform: three keeps the uniforms of the program it compiled last for the material,
+    // also when it later switches back to another cached program of it (the regions toggle defines per frame)
+    Object.assign(shader.uniforms, uniforms, net, feet);
     shader.vertexShader = patchShader(shader.vertexShader, [
-      ['#include <common>', '#include <common>\nattribute float aStretch; varying float vStretch;' + (kind ? '\nattribute vec3 aNet0, aNet1; attribute vec2 aNetEdge; varying vec3 vNet0, vNet1; varying vec2 vNetEdge;' : '')],
-      ['#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch;' + (kind ? '\nvNet0 = aNet0; vNet1 = aNet1; vNetEdge = aNetEdge;' : '')],
+      ['#include <common>', '#include <common>\nattribute float aStretch; varying float vStretch;' + (kind ? '\nattribute vec3 aNet0, aNet1; attribute float aNetSide; varying vec3 vNet0, vNet1; varying float vNetSide;' : '')
+        + (foot ? '\nattribute vec2 aFoot; varying vec2 vFoot;' : '')],
+      ['#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch;' + (kind ? '\nvNet0 = aNet0; vNet1 = aNet1; vNetSide = aNetSide;' : '') + (foot ? '\nvFoot = aFoot;' : '')],
     ], 'hosiery');
     shader.fragmentShader = patchShader(shader.fragmentShader, [
       ['#include <common>', `#include <common>
 uniform float uDensity; uniform vec2 uKnit; varying float vStretch;
-float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` + (kind ? NET_COMMON : '')],
+float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` + (kind ? NET_COMMON : '') + (foot ? '\nuniform float uToe, uFootLen; varying vec2 vFoot;' : '')],
       ['#include <map_fragment>', `#include <map_fragment>
   // Jersey loops: two yarn legs per stitch lean into a V; courses stagger slightly.
   vec2 knit = vMapUv * uKnit;
@@ -194,9 +212,12 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   float loops = mix( 1.0, ( 0.45 + 1.4 * yarn ) / 0.95, resolved ) * ( 1.0 + 0.10 * ( knitHash( row ) - 0.5 ) );
   diffuseColor.rgb *= mix( 1.0, 0.9 + 0.2 * yarn, resolved );
   float depth = - log( max( 1.0 - diffuseColor.a, 1e-4 ) ) * uDensity * 0.8;
-  depth *= loops / ( max( vStretch, 0.25 ) * pow( 1.0 + clamp( vStrain, 0.0, 1.0 ), 1.5 ) );
+  depth *= loops / ( max( vStretch, 0.25 ) * pow( 1.0 + clamp( vStrain, 0.0, 1.0 ), 1.5 ) );` + (foot ? FOOT_FRAGMENT + `
+  depth *= 1.0 + 3.2 * footKnit;
+  diffuseColor.rgb *= 1.0 - 0.08 * footKnit;` : '') + `
   diffuseColor.a = uShowStrain > 0.5 ? 0.96 : 1.0 - exp( - depth );` + (kind ? NET_FRAGMENT : '')],
-      ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
+      ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>` + (foot ? `
+  material.roughness = min( 1.0, material.roughness + 0.12 * footKnit ); // the denser knit is more matte` : '') + `
   #ifdef USE_SHEEN
     material.sheenColor *= 0.4 + 0.6 * diffuseColor.rgb; // dyed fibre: a black knit glints grey, not silver
   #endif
@@ -234,15 +255,57 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   };
   m.customProgramCacheKey = () => 'hosiery-sheer' + (m.defines.HOSE_NET ? '-net' + m.defines.HOSE_NET : '');
   geometry.setAttribute('aStretch', new THREE.BufferAttribute(stretch, 1));
-  if (laceTop) laceWelt(layer, geometry, m, laceTop, Math.min(perU, perV));
+  const feet = { uToe: { value: .5 }, uFootLen: { value: 0 } };
+  m.userData.hosiery.feet = feet;
+  const regions = [];
+  if (laceTop) regions.push(laceWelt(layer, geometry, m, laceTop, Math.min(perU, perV)));
+  regions.push(footKnit(layer, geometry, feet));
+  // A region's code enters the stocking's program only while it is wanted (each region's own test). Every other
+  // frame draws with the plain knit's own program, so the plain knit renders bit for bit as before (a GPU
+  // compiler may round the plain path differently inside the larger program).
+  m.onBeforeRender = (renderer, scene, camera, geometry, object) => {
+    let changed = false;
+    for (const { define, wanted } of regions) {
+      const on = wanted(renderer, camera, object);
+      if (on === (m.defines[define] !== undefined)) continue;
+      if (on) m.defines[define] = ''; else delete m.defines[define];
+      changed = true;
+    }
+    if (changed) m.needsUpdate = true;
+  };
   return m;
+}
+
+// The reinforced toe and heel (FOOT_FRAGMENT): per refined vertex, metres along its foot from the heel and above
+// the floor. Drawn while a foot is in view and the toe slider is above zero.
+function footKnit(layer, geometry, feet) {
+  const H = layer.H, P = layer.fineRest, L = H.landmarks, ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]);
+  const frames = [1, -1].map(s => footFrame(H.base0, H.floorY, ankle, s)), foot = new Float32Array(2 * layer.src.length);
+  feet.uFootLen.value = frames[0].length;
+  const boxes = [new THREE.Box3(), new THREE.Box3()], p = new THREE.Vector3(); // the toes, the heels
+  layer.src.forEach((v, i) => {
+    const x = P[3 * v], y = P[3 * v + 1], z = P[3 * v + 2], { origin: [ox, oz], axis: [ax, az] } = frames[x >= 0 ? 0 : 1];
+    const along = foot[2 * i] = (x - ox) * ax + (z - oz) * az, up = foot[2 * i + 1] = y - H.floorY;
+    if (along > frames[0].length - TOE - .004) boxes[0].expandByPoint(p.set(x, y, z));
+    else if (along < HEEL[0] + .004 && up < HEEL[1] + .004) boxes[1].expandByPoint(p.set(x, y, z));
+  });
+  geometry.setAttribute('aFoot', new THREE.BufferAttribute(foot, 2));
+  // lazy: the zones as worn; a toe pulled into view while the zone itself is out of it draws plain until the zone is seen
+  const world = new THREE.Box3(), frustum = new THREE.Frustum(), view = new THREE.Matrix4(), toward = new THREE.Vector3(), ahead = new THREE.Vector3();
+  return { define: 'HOSE_FOOT', wanted: (renderer, camera, object) => {
+    if (feet.uToe.value <= 0) return false;
+    frustum.setFromProjectionMatrix(view.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    if (frustum.intersectsBox(world.copy(boxes[0]).applyMatrix4(object.matrixWorld))) return true;
+    if (!frustum.intersectsBox(world.copy(boxes[1]).applyMatrix4(object.matrixWorld))) return false;
+    // the heels face back, down and to the sides: seen from within 25 degrees of straight ahead they are hidden
+    toward.subVectors(camera.position, world.getCenter(toward)).normalize();
+    return toward.dot(ahead.set(0, 0, 1).transformDirection(object.matrixWorld)) < .9;
+  } };
 }
 
 // The stockings' lace welt, up close: the texture filter of fabric-detail.js (its pattern is knitted in
 // flat, so no corded relief; the jersey loops above give its yarn). The filter enters the stocking's
-// program only while the welt is in view and near enough for its texels to cover more than a pixel. Every
-// other frame draws with the plain knit's own program, so the plain knit renders bit for bit as before
-// (a GPU compiler may round the plain path differently inside the larger program).
+// program only while the welt is in view and near enough for its texels to cover more than a pixel.
 // metresPerUv: the finer of the pattern's metres per unit u and v (knitScale).
 function laceWelt(layer, geometry, m, top, metresPerUv) {
   const box = new THREE.Box3(), p = new THREE.Vector3(), uv = geometry.attributes.uv;
@@ -253,21 +316,20 @@ function laceWelt(layer, geometry, m, top, metresPerUv) {
   };
   measure(layer.fineRest);
   const world = new THREE.Box3(), frustum = new THREE.Frustum(), view = new THREE.Matrix4(), size = new THREE.Vector2();
-  m.onBeforeRender = (renderer, scene, camera, geometry, object) => {
+  return { define: 'FABRIC_WELT', wanted: (renderer, camera, object) => {
     world.copy(box).applyMatrix4(object.matrixWorld);
     frustum.setFromProjectionMatrix(view.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     const texel = metresPerUv / (m.map?.image?.height || 1024), height = renderer.getDrawingBufferSize(size).y;
     const pixel = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * world.distanceToPoint(camera.position) / height;
-    const near = frustum.intersectsBox(world) && pixel < 1.5 * texel;
-    if (near === (m.defines.FABRIC_WELT !== undefined)) return;
-    if (near) m.defines.FABRIC_WELT = ''; else delete m.defines.FABRIC_WELT;
-    m.needsUpdate = true;
-  };
+    return frustum.intersectsBox(world) && pixel < 1.5 * texel;
+  } };
 }
 
-// Pattern ('none', 'small', 'medium', 'large', 'lace') and gloss (0 matte, .5 as modelled, 1 glossy).
-export function setHosieryLook(layer, { pattern = 'none', gloss = .5 }) {
-  const m = layer.mesh.material, { net } = m.userData.hosiery, p = HOSE_PATTERNS[pattern] ?? null;
+// Pattern ('none', 'small', 'medium', 'large', 'lace'), gloss (0 matte, .5 as modelled, 1 glossy) and the
+// reinforced toe and heel (0 sheer, 1 dense).
+export function setHosieryLook(layer, { pattern = 'none', gloss = .5, toe = .5 }) {
+  const m = layer.mesh.material, { net, feet } = m.userData.hosiery, p = HOSE_PATTERNS[pattern] ?? null;
+  feet.uToe.value = toe;
   if (p && !layer.mesh.geometry.attributes.aNet0) measureTube(layer);
   const kind = p?.net ?? 0;
   if ((m.defines.HOSE_NET ?? 0) !== kind) {
@@ -291,7 +353,7 @@ export function setHosieryLook(layer, { pattern = 'none', gloss = .5 }) {
 // aNet0 / aNet1: (x, y) about the axis in that frame and the course position (square cells on a 36 cm
 // calf, slightly taller than wide below it), for the tube on +x and on -x. Pantyhose are two leg tubes
 // sewn up the centre, so each fragment takes the tube on its own side of x = 0.
-// aNetEdge: metres above the reinforced toe, and the rest x.
+// aNetSide: the rest x.
 function measureTube(layer) {
   const F = layer.fine, P = layer.fineWorn, n = F.n, src = layer.src, BIN = .004;
   const next = Array.from({ length: n }, () => []), uses = new Map();
@@ -330,9 +392,8 @@ function measureTube(layer) {
   const bins = Math.ceil(Math.max(...depth.filter(Number.isFinite)) / BIN) + 2;
   const tubes = [0, 1].map(side => {
     const sum = new Float64Array(4 * bins), on = v => (P[3 * v] < 0) === Boolean(side);
-    let deepest = 0;
     for (let v = 0; v < n; v++) if (on(v) && Number.isFinite(depth[v])) {
-      const i = Math.round(depth[v] / BIN) * 4; deepest = Math.max(deepest, depth[v]);
+      const i = Math.round(depth[v] / BIN) * 4;
       sum[i] += P[3 * v]; sum[i + 1] += P[3 * v + 1]; sum[i + 2] += P[3 * v + 2]; sum[i + 3]++;
     }
     // Course centroids, gaps filled from the nearest course, then smoothed over ~3.6 cm.
@@ -359,9 +420,9 @@ function measureTube(layer) {
       if (seen[i]) last = 2 * Math.PI * girth[i] / seen[i];
       course[i + 1] = course[i] + BIN / Math.sqrt(Math.max(last, .05) / CALF) / CALF;
     }
-    return { centre, ref, other, course, deepest };
+    return { centre, ref, other, course };
   });
-  const nets = [new Float32Array(3 * src.length), new Float32Array(3 * src.length)], edge = new Float32Array(2 * src.length);
+  const nets = [new Float32Array(3 * src.length), new Float32Array(3 * src.length)], side = new Float32Array(src.length);
   const p = new THREE.Vector3(), c = new THREE.Vector3(), r = new THREE.Vector3(), o = new THREE.Vector3();
   src.forEach((v, i) => {
     const d = Number.isFinite(depth[v]) ? depth[v] : 0, t = Math.min(d / BIN, bins - 1.001), k = Math.floor(t), f = t - k;
@@ -371,12 +432,12 @@ function measureTube(layer) {
       c.subVectors(p, c);
       nets[side].set([c.dot(r), c.dot(o), tube.course[k] + (tube.course[k + 1] - tube.course[k]) * f], 3 * i);
     });
-    edge.set([tubes[P[3 * v] < 0 ? 1 : 0].deepest - d - TOE, P[3 * v]], 2 * i);
+    side[i] = P[3 * v];
   });
   const g = layer.mesh.geometry;
   g.setAttribute('aNet0', new THREE.BufferAttribute(nets[0], 3));
   g.setAttribute('aNet1', new THREE.BufferAttribute(nets[1], 3));
-  g.setAttribute('aNetEdge', new THREE.BufferAttribute(edge, 2));
+  g.setAttribute('aNetSide', new THREE.BufferAttribute(side, 1));
 }
 
 // The metres per unit of u and of v of a Legwear's pattern, worn (the median over its refined triangles).

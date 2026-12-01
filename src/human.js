@@ -1014,3 +1014,19 @@ export function fitWornGarment(H, G, shape, out = new Float32Array(3 * G.n), {st
   }
   return out;
 }
+
+// A foot standing on the floor (side 1: the left foot, on +x), from rest vertices P (flat xyz): its long axis
+// in the floor plane, toward the toes (the principal axis of the skin within 6 mm of the floor), the back of
+// the heel on that axis (origin, x and z) and the length to the tip of the longest toe.
+export function footFrame(P, floorY, ankleY, side) {
+  let mx = 0, mz = 0, n = 0, xx = 0, xz = 0, zz = 0;
+  for (let i = 0; i < P.length; i += 3) if (side * P[i] > 0 && P[i + 1] < floorY + .006) { mx += P[i]; mz += P[i + 2]; n++; }
+  mx /= n; mz /= n;
+  for (let i = 0; i < P.length; i += 3) if (side * P[i] > 0 && P[i + 1] < floorY + .006) { const x = P[i] - mx, z = P[i + 2] - mz; xx += x * x; xz += x * z; zz += z * z; }
+  const a = .5 * Math.atan2(2 * xz, xx - zz); let ax = Math.cos(a), az = Math.sin(a);
+  if (Math.abs(az) < Math.abs(ax)) [ax, az] = [-az, ax];
+  if (az < 0) { ax = -ax; az = -az; }
+  let t0 = Infinity, t1 = -Infinity;
+  for (let i = 0; i < P.length; i += 3) if (side * P[i] > 0 && P[i + 1] < ankleY) { const t = (P[i] - mx) * ax + (P[i + 2] - mz) * az; t0 = Math.min(t0, t); t1 = Math.max(t1, t); }
+  return { origin: [mx + ax * t0, mz + az * t0], axis: [ax, az], length: t1 - t0 };
+}

@@ -27,6 +27,7 @@ const TONE = {
   environment: .30, sky: .22, // image-based and hemisphere ambient: how far the shadow side lifts
   key: 1.85, rim: 1.6, fill: .30,
   side: { rim: 1.8, fill: .18 }, // with the side light on (setSideLight)
+  under: .45, // the fill turned to come from below, in the sole view (setUnderLight)
   glow: [260, 610, 10, 330, 520, 860],
   backdrop: [[0, '#6e848d'], [.3, '#586f76'], [.55, '#4d6069'], [.72, '#475a64'], [.88, '#3a4d56'], [1, '#34454e']],
 };
@@ -123,10 +124,17 @@ export function fitStageTo(H) {
   }
 }
 
+let sideLit = false, underLit = false;
 export function setSideLight(side) {
+  sideLit = side;
   key.position.set(side ? -1.42 : -.85, key.target.position.y+(side ? .37 : 1.07), side ? .20 : .95);
-  const tone = side ? TONE.side : TONE;
-  fill.intensity = tone.fill; rim.intensity = tone.rim; renderer.shadowMap.needsUpdate = true; invalidate();
+  rim.intensity = (side ? TONE.side : TONE).rim; placeFill(); renderer.shadowMap.needsUpdate = true; invalidate();
+}
+// The soles face the floor, away from every light: the sole view (view.js) turns the fill to come softly from below.
+export function setUnderLight(on) { underLit = on; placeFill(); invalidate(); }
+function placeFill() {
+  if (underLit) { fill.position.set(.45, -1, .55); fill.intensity = TONE.under; }
+  else { fill.position.set(.85, .34, .85); fill.intensity = (sideLit ? TONE.side : TONE).fill; }
 }
 
 export function setStageSize(w, h) {

@@ -75,8 +75,9 @@ function midpoint() {
 export function updateToolHint() {
   const framing = view.getFraming();
   // every other tool goes through the lower wear to the tissue: only the pull takes hold of it
-  let text=framing==='lower' && tool==='pinch' ? '向下拉袜口或腰边，向外扯可撕开' : toolHints[tool];
-  if(framing==='lower' && [...figure.legwear.values()].some(g=>g.mesh.visible && g.tears))
+  const legs=framing==='lower' || framing==='feet';
+  let text=legs && tool==='pinch' ? '向下拉袜口或腰边，向外扯可撕开' : toolHints[tool];
+  if(legs && [...figure.legwear.values()].some(g=>g.mesh.visible && g.tears))
     text='在「下装」里点已穿的同款可复原';
   if (drag?.kind==='legwear') {
     const layer=drag.layer;

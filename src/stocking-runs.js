@@ -1,5 +1,8 @@
-// A broken loop releases a vertical run. The opening removes real triangles;
+// A broken loop releases a run along its wale. The opening removes real triangles;
 // the still connected wales and occasional transverse strands shade at yarn scale.
+// Each run has its own frame at the break: t across the wales, s along them (the run), and the depth k = t x s.
+// On the leg the run is vertical and t horizontal; where the knit lies flat (the sole, the top of the foot) the
+// wale is the pattern's own v direction.
 import {BufferAttribute,DataTexture,FloatType,RGBAFormat,Vector3,Triangle} from '../public/vendor/three-r170/three.module.min.js';
 
 const phaseX=(r,y)=>r.rx*Math.exp(-.45*Math.abs(y/r.ry))*(.085*Math.sin(2.3*y/r.ry+r.seed)+.045*Math.sin(5.7*y/r.ry));
@@ -7,10 +10,31 @@ function radius(r,x,y) {
   const a=Math.atan2(y/r.ry,x/r.rx);
   return Math.hypot(x/r.rx,y/r.ry)/(1+.048*Math.sin(3*a+r.seed)+.036*Math.sin(7*a-1.3*r.seed)+.018*Math.sin(13*a+r.seed));
 }
+const offset=new Vector3();
 function coords(r,p) {
-  const dx=p.x-r.c.x,dz=p.z-r.c.z,y=p.y-r.c.y;
-  if(p.x*r.c.x<=0 || Math.abs(dz*r.tx-dx*r.tz)>.047)return null;
-  return [dx*r.tx+dz*r.tz-phaseX(r,y),y];
+  const d=offset.subVectors(p,r.c),y=d.dot(r.s);
+  if(p.x*r.c.x<=0 || Math.abs(d.dot(r.k))>.047)return null;
+  return [d.dot(r.t)-phaseX(r,y),y];
+}
+const UP=new Vector3(0,1,0);
+// The run's frame at point c of the knit at rest, n the skin normal there.
+function runFrame(layer,c,n) {
+  let s=UP.clone();
+  if(Math.abs(n.y)>.7) {
+    // the wale: the pattern's v direction on the nearest triangle, along the surface
+    const I=layer.wholeIndex,P=layer.mesh.geometry.attributes.aKnitRest,uv=layer.mesh.geometry.attributes.uv,a=new Vector3(),b=new Vector3(),e=new Vector3();
+    let best=Infinity,face=0;
+    for(let k=0;k<I.length;k+=3){a.fromBufferAttribute(P,I[k]).add(b.fromBufferAttribute(P,I[k+1])).add(e.fromBufferAttribute(P,I[k+2])).multiplyScalar(1/3);const d=a.distanceToSquared(c);if(d<best){best=d;face=k;}}
+    const [i,j,k]=[I[face],I[face+1],I[face+2]],p0=new Vector3().fromBufferAttribute(P,i),e1=a.fromBufferAttribute(P,j).sub(p0),e2=b.fromBufferAttribute(P,k).sub(p0);
+    const du1=uv.getX(j)-uv.getX(i),dv1=uv.getY(j)-uv.getY(i),du2=uv.getX(k)-uv.getX(i),dv2=uv.getY(k)-uv.getY(i),det=du1*dv2-du2*dv1;
+    if(Math.abs(det)>1e-12) {
+      const wale=e2.clone().multiplyScalar(du1).addScaledVector(e1,-du2).divideScalar(det);
+      wale.addScaledVector(n,-wale.dot(n));
+      if(wale.lengthSq()>1e-12) s=wale.normalize().multiplyScalar(Math.abs(wale.y)>.3?Math.sign(wale.y):Math.sign(wale.z)||1);
+    }
+  }
+  const t=new Vector3().crossVectors(s,n);if(t.lengthSq()<1e-12)t.set(1,0,0);t.normalize();
+  return {t,s,k:new Vector3().crossVectors(t,s)};
 }
 
 export class StockingRuns {
@@ -27,10 +51,10 @@ export class StockingRuns {
     const n=this.items.length,tex=this.data.value;
     if(!tex || tex.image.height<Math.max(1,n)) {
       tex?.dispose();const rows=2**Math.ceil(Math.log2(Math.max(1,n)));
-      this.data.value=new DataTexture(new Float32Array(12*rows),3,rows,RGBAFormat,FloatType);
+      this.data.value=new DataTexture(new Float32Array(16*rows),4,rows,RGBAFormat,FloatType);
     }
     const image=this.data.value;
-    this.items.forEach((r,i)=>image.image.data.set([r.c.x,r.c.y,r.c.z,r.seed,r.tx,r.tz,r.rx,r.ry,r.top,r.bottom,0,0],12*i));
+    this.items.forEach((r,i)=>image.image.data.set([r.c.x,r.c.y,r.c.z,r.seed,r.t.x,r.t.y,r.t.z,r.rx,r.s.x,r.s.y,r.s.z,r.ry,r.top,r.bottom,0,0],16*i));
     image.needsUpdate=true;this.count.value=n;
   }
   hitPoint(hit,out) {
@@ -47,11 +71,12 @@ export class StockingRuns {
     }
     return Boolean(this.current);
   }
+  // The direction a new run at the aim will take (the current run's, when it grows).
+  wale(layer) {return this.current?this.current.s:runFrame(layer,this.aim,layer.dir).s;}
   open(layer) {
     let r=this.current;
     if(!r) {
-      const n=layer.dir,len=Math.hypot(n.x,n.z);
-      r={c:this.aim.clone(),tx:len?n.z/len:1,tz:len?-n.x/len:0,rx:.012,ry:.020,top:.067,bottom:.076,seed:(this.items.length+1)*2.39996};
+      r={c:this.aim.clone(),...runFrame(layer,this.aim,layer.dir),rx:.012,ry:.020,top:.067,bottom:.076,seed:(this.items.length+1)*2.39996};
       this.items.push(r);this.current=r;
     }else{
       r.rx=Math.min(.033,r.rx+.0038);r.ry=Math.min(.058,r.ry+.007);
@@ -114,10 +139,10 @@ export class StockingRuns {
         return mix(1.-smoothstep(width-aa,width+aa,dist),2.*width,smoothstep(.2,.6,aa));
       }`).replace('#include <alphatest_fragment>',`
       for(int i=0;i<uRunCount;i++){
-        vec4 a=texelFetch(uRunTable,ivec2(0,i),0),b=texelFetch(uRunTable,ivec2(1,i),0),tails=texelFetch(uRunTable,ivec2(2,i),0);
-        vec3 d=vKnitRest-a.xyz;float y=d.y,rx=b.z,ry=b.w,seed=a.w;
-        if(vKnitRest.x*a.x<=0. || abs(dot(d.xz,vec2(-b.y,b.x)))>.047 || y>tails.x+ry || y< -tails.y-ry)continue;
-        float yy=y/ry, x=dot(d.xz,b.xy)-rx*exp(-.45*abs(yy))*(.085*sin(2.3*yy+seed)+.045*sin(5.7*yy));
+        vec4 a=texelFetch(uRunTable,ivec2(0,i),0),b=texelFetch(uRunTable,ivec2(1,i),0),s=texelFetch(uRunTable,ivec2(2,i),0),tails=texelFetch(uRunTable,ivec2(3,i),0);
+        vec3 d=vKnitRest-a.xyz;float y=dot(d,s.xyz),rx=b.w,ry=s.w,seed=a.w;
+        if(vKnitRest.x*a.x<=0. || abs(dot(d,cross(b.xyz,s.xyz)))>.047 || y>tails.x+ry || y< -tails.y-ry)continue;
+        float yy=y/ry, x=dot(d,b.xyz)-rx*exp(-.45*abs(yy))*(.085*sin(2.3*yy+seed)+.045*sin(5.7*yy));
         if(abs(x)>rx*1.4)continue;
         float angle=atan(yy,x/rx), bound=1.+.048*sin(3.*angle+seed)+.036*sin(7.*angle-1.3*seed)+.018*sin(13.*angle+seed);
         float sd=(length(vec2(x/rx,yy))-bound)*rx, aa=clamp(fwidth(sd),.00010,.0025);
@@ -125,6 +150,9 @@ export class StockingRuns {
         float tail=clamp((abs(y)-.66*ry)/(y>0.?tails.x:tails.y),0.,1.);
         float width=rx*mix(.89,.018,pow(tail,.77));
         float run=(1.-smoothstep(width-.001,width+.001,abs(x)))*(1.-smoothstep(.82,1.,tail));
+        #ifdef HOSE_FOOT
+          run*=1.-footIn*smoothstep(0.,.2,uToe); // a run stops at the reinforced toe and heel (hosiery-material.js)
+        #endif
         float warp=yarnLine(x/.00132+.11*sin(y*135.+seed),.09);
         float weft=yarnLine(y/.0034+.06*sin(x*310.+seed),.055);
         float yarn=max(warp,.28*weft);
