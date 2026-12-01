@@ -288,9 +288,11 @@ function dressBra() {
 function writeSkin(scope, fitLayers = false) {
   const { nat, sup } = human, [sR, sL] = supDisplay, all = scope === 'all', set = scope === 'live' ? live : wide, verts = all ? all3 : set.verts;
   applyRows(H.S2, soft.disp, d2, 3, dyn2.list); applyRows(H.S3, d2, d3, 3, dyn3.list);
-  for (const v of verts) {
-    const o = 3 * v, k = 1 - (side3[v] > 0 ? sR : sL);
-    P3[o] = sup.p3[o] + (nat.p3[o] - sup.p3[o]) * k + d3[o]; P3[o + 1] = sup.p3[o + 1] + (nat.p3[o + 1] - sup.p3[o + 1]) * k + d3[o + 1]; P3[o + 2] = sup.p3[o + 2] + (nat.p3[o + 2] - sup.p3[o + 2]) * k + d3[o + 2];
+  // (the vertex lists are read by index: Safari's engine runs for-of over a typed array slowly)
+  const worn = sup.p3, bare = nat.p3;
+  for (let j = 0; j < verts.length; j++) {
+    const v = verts[j], o = 3 * v, k = 1 - (side3[v] > 0 ? sR : sL);
+    P3[o] = worn[o] + (bare[o] - worn[o]) * k + d3[o]; P3[o + 1] = worn[o + 1] + (bare[o + 1] - worn[o + 1]) * k + d3[o + 1]; P3[o + 2] = worn[o + 2] + (bare[o + 2] - worn[o + 2]) * k + d3[o + 2];
   }
   accumulateNormals(H.faces3, relief.faces, P3, N3, relief.verts);
   for (const v of relief.verts) { const o = 3 * v, h = relief.h[v] * (1 - .85 * (side3[v] > 0 ? sR : sL)); P3[o] += N3[o] * h; P3[o + 1] += N3[o + 1] * h; P3[o + 2] += N3[o + 2] * h; }
@@ -316,8 +318,8 @@ function writeSkin(scope, fitLayers = false) {
     accumulateNormals(H.faces3,all?null:set.faces,P3,N3,verts);
   }
 
-  const pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
-  for (const v of verts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+  const pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r, drawnP = pA.array, drawnN = nA.array;
+  for (let j = 0; j < verts.length; j++) { const v = verts[j], o = 3 * v; for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q]; drawnP[r] = P3[o]; drawnP[r + 1] = P3[o + 1]; drawnP[r + 2] = P3[o + 2]; drawnN[r] = N3[o]; drawnN[r + 1] = N3[o + 1]; drawnN[r + 2] = N3[o + 2]; } }
   // the reshapable vertices are a prefix of the buffers: upload only that, unless everything was rewritten
   if (all) fullUpload = true;
   if (showStrain) updateSkinStrain();

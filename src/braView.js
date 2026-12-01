@@ -227,7 +227,8 @@ class SewnShell {
       const x=mid[b]-mid[a],y=mid[b+1]-mid[a+1],z=mid[b+2]-mid[a+2];
       const nx=fn[a]+fn[b],ny=fn[a+1]+fn[b+1],nz=fn[a+2]+fn[b+2];
       const sx=y*nz-z*ny,sy=z*nx-x*nz,sz=x*ny-y*nx, inv=1/(Math.hypot(sx,sy,sz)||1);
-      for(const j of [3*e.i,3*e.j]){out[j]+=sx*inv;out[j+1]+=sy*inv;out[j+2]+=sz*inv;}
+      const i=3*e.i,j=3*e.j,ox=sx*inv,oy=sy*inv,oz=sz*inv;
+      out[i]+=ox;out[i+1]+=oy;out[i+2]+=oz;out[j]+=ox;out[j+1]+=oy;out[j+2]+=oz;
     }
     for(let i=0;i<this.rimSrc.length;i++) {
       const v=this.rimSrc[i],o=3*v,j=3*i,r=9*i;
