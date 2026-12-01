@@ -393,6 +393,7 @@ export function hover() {
 // ---- keyboard ------------------------------------------------------------------
 function onKeys(e) {
   if (e.target !== canvas && e.target !== document.body) return;
+  if (e.code === 'KeyZ' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) { if (figure.canUndoTear()) { e.preventDefault(); figure.undoTear(); } return; }
   if (e.code === 'KeyG' && e.target === canvas && handHints[tool] && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();
     if (e.repeat || drag || pointers.size) return;

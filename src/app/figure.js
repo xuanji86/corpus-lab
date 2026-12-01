@@ -948,6 +948,14 @@ export function chooseLower(kind, id) {
   if (lowerSelection[kind]) fitLower(id);
   notify('lower'); invalidate();
 }
+// The stocking's last tearing pull, taken back (Legwear.undoTear); canUndoTear: whether there is one.
+const tornHose=()=>{const layer=legwear.get(lowerSelection.hosiery);return layer?.pulls?.length?layer:null;};
+export const canUndoTear=()=>Boolean(tornHose());
+export function undoTear() {
+  const layer=tornHose();if(!layer)return;
+  notify('release');layer.undoTear();
+  syncHosePressure(layer);layer.update();renderer.shadowMap.needsUpdate=true;notify('lower');invalidate();
+}
 // The groove under brief leg openings on (default) or off, for before/after views (debug.js).
 export function setLegOpeningMarks(on) {
   legOpenings.press=on;

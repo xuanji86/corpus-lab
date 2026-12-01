@@ -297,7 +297,7 @@ export class Legwear {
     this.dir=new THREE.Vector3();this.hand=new THREE.Vector3();this.localStart=new THREE.Vector3();this.worldStart=new THREE.Vector3();this.tmp=new THREE.Vector3();
     this.setOpacity(.45);this.fineRest=fit.fineRest;this.finePos.set(this.fineRest);
     this.worn=this.rest.slice();this.fineWorn=this.fineRest.slice();
-    if(this.hose)this.runs=new StockingRuns(this);
+    if(this.hose){this.runs=new StockingRuns(this);this.pulls=[];this.pull=null;} // pulls: each tearing pull's steps, for undoTear
     this.restSeed=this.seed.slice();this.wornSeed=this.seed.slice();this.fineWornSeed=this.fineSeed.slice();this.sections=new Map();
     this.tops=this.legCuffs?[-Infinity,-Infinity]:[-Infinity];this.measureTops();
     this.rawDrag=new THREE.Vector3();this.surfaceRevision=0;this.dirty=true;this.update();
@@ -428,7 +428,7 @@ export class Legwear {
     if(this.layering?.over)this.layering.over.drawSurface(this.layering.over.finePos);
     this.layering=null;
     this.state='worn';this.grabVertex=-1;this.tears=0;this.shifted.fill(0);
-    this.damageFaces.clear();this.openSeams.clear();this.runs?.reset();this.drawRemainingFaces();
+    this.damageFaces.clear();this.openSeams.clear();this.runs?.reset();this.drawRemainingFaces();if(this.pulls){this.pulls.length=0;this.pull=null;}
     if(this.mesh.material.side!==THREE.FrontSide){this.mesh.material.side=THREE.FrontSide;this.mesh.material.needsUpdate=true;}
     for(const s of this.sections.values())s.slip.fill(0);
     this.rest.set(this.worn);this.fineRest.set(this.fineWorn);this.seed.set(this.wornSeed);this.restSeed.set(this.wornSeed);this.fineSeed.set(this.fineWornSeed);this.lengthsAtRest();this.relink();
@@ -497,7 +497,7 @@ export class Legwear {
     // Lead the held patch by the change of that displacement since the grip, so it stays where it was led.
     if(this.gripWarp && this.grabVertex>=0)this.hand.add(this.gripWarp).sub(this.leadAt(this.grabVertex,this.tmp));
   }
-  release() {this.gripped=false;this.cuff=null;this.elapsed=0;this.seed.set(this.restSeed);}
+  release() {this.gripped=false;this.cuff=null;this.elapsed=0;this.seed.set(this.restSeed);this.pull=null;}
   slideCuff(dt) {
     this.holdAge+=dt;
     const c=this.cuff,down=-this.rawDrag.y;
@@ -565,7 +565,7 @@ export class Legwear {
       if(d<nearest){nearest=d;first=fi;}
     }
     if(first<0 || nearest>.068**2)return false;
-    const opened=G.faces[first];this.damageFaces.add(first);
+    const opened=G.faces[first],step={faces:[first],state:this.state,tears:this.tears};this.damageFaces.add(first);
     // A run follows the wale (down the leg, along the foot) into its neighbouring cell. It never jumps to a
     // neighbouring leg or across an unconnected region of the stocking.
     let second=-1,best=-Infinity;
@@ -576,8 +576,8 @@ export class Legwear {
       const advance=y0-along(f);
       if(advance>best){best=advance;second=fi;}
     }
-    if(second>=0)this.damageFaces.add(second);
-    this.runs.open(this);
+    if(second>=0){this.damageFaces.add(second);step.faces.push(second);}
+    step.run=this.runs.open(this);
     this.tears++;this.state='torn';this.relink();this.drawRemainingFaces();
     let next=-1,score=Infinity;const shift=new Float32Array(p.length),hand=this.hand.clone();
     const centerOfRun=new THREE.Vector3();for(const v of opened)centerOfRun.add(this.tmp.fromArray(this.rest,3*v));centerOfRun.multiplyScalar(1/opened.length);
@@ -588,7 +588,9 @@ export class Legwear {
       if(d<score){score=d;next=i;}
       if(radius>.0001){const gain=.0023/radius;shift[j]=dx*gain;shift[j+1]=dy*gain;shift[j+2]=dz*gain;}
     }
-    this.shiftPattern(shift);
+    this.shiftPattern(shift);step.shift=shift;
+    if(!this.pull)this.pulls.push(this.pull=[]);
+    this.pull.push(step);
     if(next>=0){
       // the held point moves to the run's edge: keep the hand's lead continuous across it
       this.gripWarp?.sub(this.leadAt(center,this.tmp)).add(this.leadAt(next,this.tmp));
@@ -596,6 +598,20 @@ export class Legwear {
       for(const i of this.active)if(this.falloff[i]>.17){const k=3*i;this.grabStart[k]-=hand.x;this.grabStart[k+1]-=hand.y;this.grabStart[k+2]-=hand.z;}
     }
     this.cuff=null;return true;
+  }
+  // Take back the last pull that tore the stocking: its faces, its run (or the growth it gave one) and the shift it
+  // gave the pattern. False when there is none.
+  undoTear() {
+    const pull=this.pulls?.pop();if(!pull)return false;
+    this.gripped=false;this.pull=null;
+    for(const step of pull.reverse()){
+      for(const f of step.faces)this.damageFaces.delete(f);
+      this.runs.restore(step.run);
+      this.shiftPattern(step.shift.map(v=>-v));
+      this.state=step.state;this.tears=step.tears;
+    }
+    this.relink();this.drawRemainingFaces();this.cuff=null;this.reset();
+    return true;
   }
   checkTension() {
     const d=this.rawDrag,len=d.length();

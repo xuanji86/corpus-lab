@@ -30,7 +30,9 @@ onChange(what => {
       $('dress').hidden = figure.bra.state==='on';
       break;
     }
+    case 'lower': $('undo').hidden = !figure.canUndoTear(); break;
     case 'cloth':
+      $('undo').hidden = !figure.canUndoTear();
       $('dress').hidden = figure.bra.state === 'on';
       clothCamera.hidden = figure.bra.state !== 'off';
       break;
@@ -205,6 +207,7 @@ for (const [k, b] of Object.entries(toolBtns)) b.onclick = () => {
 };
 $('bounce').onclick = figure.bounce;
 $('dress').onclick = figure.redress;
+$('undo').onclick = figure.undoTear;
 clothCamera.onclick = () => { if (view.isFollowingCloth()) view.preset('home'); else view.followCloth(); };
 // The angle group: the body's four angles; the lower framing adds the backs of the knees, the feet framing
 // has its own.

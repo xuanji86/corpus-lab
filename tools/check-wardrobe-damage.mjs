@@ -128,6 +128,18 @@ try {
         assert.ok(extended.state==='torn' && extended.sites===1 && extended.damageFaces>torn.damageFaces && extended.draw<torn.draw && !extended.remoteTrianglesMissing,
           'Touch must grab a retained yarn edge and enlarge the same stocking opening. '+JSON.stringify(extended));
         await shot(id+'-extended');
+        // 撤销: one click takes back the last pull, the next the one before it
+        await evaluate('document.querySelector("#undo").click()');await advance(30);
+        const back=await read(id);
+        assert.ok(back.state==='torn' && back.tears===torn.tears && back.damageFaces===torn.damageFaces && back.draw===torn.draw && back.sites===1,
+          'Undo must take back the last pull and nothing else. '+JSON.stringify(back));
+        await evaluate('document.querySelector("#undo").click()');await advance(30);
+        const whole=await read(id);
+        assert.ok(whole.state==='worn' && whole.tears===0 && whole.damageFaces===0 && whole.draw===intact.draw && await evaluate('document.querySelector("#undo").hidden'),
+          'Undoing every pull must leave the stocking whole. '+JSON.stringify(whole));
+        assert.ok((await evaluate('damageProbe.changed('+JSON.stringify(id)+')')).holePixels<5,id+': undo did not close the hole');
+        pt=await startPull(id,true);end=await pull(pt,.24,.022,true);await action('up',end,true);await advance(290);
+        assert.equal((await read(id)).state,'torn',id+': it must tear again after an undo');
       } else {
         assert.ok(torn.gaps.some(s=>s>5) && torn.gaps.some(s=>s<.2),id+': a real seam must part independently of the other hip.');
       }
@@ -199,15 +211,15 @@ function setupDamageProbe(){
       // Fabric draws dark, an opening white.
       const g=layer(id),runs=g.runs,r=runs.current??runs.items[0],gl=l.renderer,source=g.mesh.geometry;
       const w=.084,h=2.45*(r.ry+Math.max(r.top,r.bottom)),px=Math.max(.00012,h/4096),W=Math.ceil(w/px),H=Math.ceil(h/px);
-      const geometry=new T.BufferGeometry();for(const name of ['position','uv','aKnitRest'])geometry.setAttribute(name,source.attributes[name]);
+      const geometry=new T.BufferGeometry();for(const name of ['position','uv','aKnitRest','aKnitSide'])geometry.setAttribute(name,source.attributes[name]);
       geometry.setIndex(new T.BufferAttribute(g.wholeIndex,1));
       const white=new T.DataTexture(new Uint8Array([255,255,255,255]),1,1);white.needsUpdate=true;
       const material=new T.MeshBasicMaterial({color:0,map:white,transparent:true,opacity:.8,alphaTest:.01,toneMapped:false,side:T.DoubleSide});
       material.onBeforeCompile=shader=>{
-        runs.shader(shader);Object.assign(shader.uniforms,{uRunC:{value:r.c},uRunT:{value:r.t},uRunS:{value:r.s}});
-        shader.vertexShader=shader.vertexShader.replace('#include <common>','#include <common>\nuniform vec3 uRunC,uRunT,uRunS;')
+        runs.shader(shader);Object.assign(shader.uniforms,{uRunC:{value:r.c},uRunT:{value:r.t},uRunS:{value:r.s},uRunSide:{value:r.side}});
+        shader.vertexShader=shader.vertexShader.replace('#include <common>','#include <common>\nattribute vec3 aKnitRest;uniform vec3 uRunC,uRunT,uRunS;uniform float uRunSide;')
           .replace('#include <project_vertex>',`vec3 rel=aKnitRest-uRunC;float deep=dot(rel,cross(uRunT,uRunS));
-            transformed=vec3(dot(rel,uRunT),dot(rel,uRunS),aKnitRest.x*uRunC.x<=0.||abs(deep)>.047?-5.:deep);\n#include <project_vertex>`);
+            transformed=vec3(dot(rel,uRunT),dot(rel,uRunS),aKnitSide*uRunSide<=0.||abs(deep)>.047?-5.:deep);\n#include <project_vertex>`);
       };
       const mesh=new T.Mesh(geometry,material);mesh.frustumCulled=false;
       const scene=new T.Scene();scene.add(mesh);
