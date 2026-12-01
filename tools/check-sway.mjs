@@ -141,6 +141,43 @@ try {
     assert.ok(s.median <= Math.max(2 * n.median, n.median + 1) && s.p95 <= n.p95 + 3, id + ': the S-shaped stance must fit it as closely as the natural one');
   }
   assert.ok(await evaluate(`(() => { const a = __lab.body.children[0].geometry.attributes.aRest?.array; return !a || a.every(Number.isFinite); })()`), 'the skin detail must hang on a rest position');
+
+  // ---- every stance of the page: the default outfit refits to it, and switching changes nothing worn ----------
+  const ids = await evaluate(`[...document.querySelectorAll('#stances [data-v]')].map(b => b.dataset.v)`);
+  assert.equal(ids[0] + ids[1], 'naturalsway', 'the stance chips must start with 自然 and 妩媚');
+  await evaluate(`sway.stance('sway'); 0`); await outfit('sport-briefs', 'sheer-stockings', 'none');
+  // what is worn: the bra's state and each shown lower layer's state (hidden layers are not worn)
+  const worn = () => evaluate(`JSON.stringify({ bra: __lab.bra.state, lower: [...__lab.legwear].filter(([, g]) => g.mesh.visible).map(([id, g]) => [id, g.state]).sort() })`);
+  // each garment lies on every stance's skin: no fine vertex more than 1 mm under it, and as close to it as in the
+  // natural stance (median within 2x or 1 mm, p95 within 3 mm), as the S-shaped stance above
+  const near = (f, n) => f.under === 0 && f.median <= Math.max(2 * n.median, n.median + 1) && f.p95 <= n.p95 + 3;
+  const before = await worn(), home = await evaluate('sway.settle(), JSON.stringify(sway.snap())');
+  // through every stance and back, the outfit as it is: the same figure, bit for bit
+  for (const id of ids) { await evaluate(`sway.stance(${JSON.stringify(id)}); sway.settle(); 0`); assert.equal(await worn(), before, id + ': switching the stance must leave what is worn as it was'); }
+  await evaluate(`sway.stance('sway'); 0`); await evaluate('sway.settle()');
+  const again = await evaluate(`sway.compare(JSON.parse(${JSON.stringify(home)}), sway.snap())`);
+  console.log('through every stance and back:', JSON.stringify(again));
+  assert.ok(again.skin && again.base0 && again.support && again.state && again.bra < 1e-5 && Object.values(again.lower).every(Boolean), 'every stance and back must give back the same figure. ' + JSON.stringify(again));
+  for (const [g, briefs, hose, belt] of [['sport-briefs', 'sport-briefs', 'sheer-stockings', 'none'], ['sheer-stockings', 'sport-briefs', 'sheer-stockings', 'none'],
+    ['pantyhose-01', 'none', 'pantyhose-01', 'none'], ['suspender-belt', 'french-briefs', 'sheer-stockings', 'suspender-belt']]) {
+    await outfit(briefs, hose, belt);
+    const outfitWorn = await worn(); let natural = null;
+    for (const id of ids) {
+      await pick('stances', id); await evaluate('__lab.tick(120, 1/120); 0');
+      assert.equal(await evaluate('__lab.params.stance + "/" + sway.chip()'), id + '/' + id, id + ': the chip must switch to it');
+      assert.equal(await worn(), outfitWorn, id + ': switching the stance must leave what is worn as it was');
+      const f = await evaluate(`sway.fit(${JSON.stringify(g)})`); natural ??= f;
+      console.log(g.padEnd(16), id.padEnd(8), JSON.stringify(f));
+      assert.ok(near(f, natural), `${id}: ${g} passes under the skin or stands off it (${JSON.stringify(f)}, natural ${JSON.stringify(natural)})`);
+    }
+  }
+  // ?stance=<id> opens in each
+  for (const id of ids) {
+    await call('Page.navigate', { url: url + (url.includes('?') ? '&' : '?') + 'stance=' + id });
+    for (const end = Date.now() + 45000; !await evaluate('Boolean(window.__lab)');) { assert.ok(Date.now() < end, id + ': the page did not load'); await pause(100); }
+    await evaluate('stepScreen(); 0');
+    assert.equal(await evaluate(`__lab.params.stance + "/" + (__lab.humanData.stance ?? "natural") + "/" + document.querySelector('#stances [aria-pressed=true]')?.dataset.v`), `${id}/${id}/${id}`, '?stance=' + id + ' must open in it');
+  }
   assert.deepEqual(errors, [], 'page errors');
   console.log('ok');
 } finally {

@@ -17,7 +17,7 @@ export function installDebug() {
     get dragKind() { return dragKind(); },
     // lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1), rebuilt at once
     setLegs(values) { figure.setLegs(values); figure.rebuildIfQueued(); },
-    // the stance, 'sway' or 'natural' (human.js: withStance), rebuilt at once
+    // the stance, 'natural' or one of the body's stances (figure.stanceIds; human.js: withStance), rebuilt at once
     setStance(stance) { figure.setStance(stance); figure.rebuildIfQueued(); },
     // the groove under brief leg openings, on or off (before/after views)
     setLegOpeningMarks: figure.setLegOpeningMarks,

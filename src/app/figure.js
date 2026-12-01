@@ -25,8 +25,9 @@ export const params = { ...SHAPES.teardrop, size: CUPS.D, band:32, soft: .55, ni
 // ---- geometry -------------------------------------------------------------
 // H: the MakeHuman-derived body. Level 1 is simulated (soft.*), level 3 is drawn.
 export let rawBody=await loadHuman();
-// 'sway' (the S-shaped stance, the default) or 'natural' (human.js: withStance); ?stance=natural opens in the natural one
-params.stance=new URLSearchParams(location.search).get('stance')==='natural'?'natural':'sway';
+// 'natural' or one of the body's stances (human.js: withStance; the first, 'sway', is the default); ?stance=<id> opens in it
+export const stanceIds=['natural',...Object.keys(rawBody.stances)];
+{ const asked=new URLSearchParams(location.search).get('stance'); params.stance=stanceIds.includes(asked)?asked:stanceIds[1]??'natural'; }
 export let H=withStance(withBand(rawBody,params.band),params.stance);
 fitStageTo(H);
 params.garment = H.garment.id;
@@ -905,7 +906,7 @@ export function setShape(name) { Object.assign(params, SHAPES[name]); params.sha
 export function setBand(band) { params.band = band; fitUpperBody(); }
 // Lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1): rebuilt at the next frame.
 export function setLegs(values) { Object.assign(params.legs, values); legsQueued = true; }
-// The stance ('sway' | 'natural'): rebuilt at the next frame like a lower-body change; what is worn stays
+// The stance (one of stanceIds): rebuilt at the next frame like a lower-body change; what is worn stays
 // as it is and is fitted again.
 export function setStance(stance) { if (params.stance === stance) return; params.stance = stance; legsQueued = true; }
 export const loadStyle = id => loadBodyStyle(rawBody, id);

@@ -5,7 +5,7 @@
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { execFileSync } from 'node:child_process'; import os from 'node:os';
 import { graftPelvis } from './build-pelvis.mjs';
-import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, swayPose, SWAY } from './body-pose.mjs';
+import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
 import { catmullClark, applyRows } from '../src/subdiv.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
@@ -651,17 +651,17 @@ const reaction=(()=>{
       leg:idx.map(i=>share(legShare[i])),foot:idx.map(i=>share(footShare[i])),arm:idx.map(i=>share(armShare[i])),
       pullAt:at.map((k,j)=>j?k-at[j-1]:k),pull:standard,rightAt:own.map((k,j)=>j?k-own[j-1]:k),pullRight:right0}};
 })();
-// ---- the S-shaped stance (body-pose.mjs: swayPose) ----------------------------------------------------
+// ---- the stances (body-pose.mjs: STANCES) ----------------------------------------------------
 // Posed in the frame of the chest: everything above the waist stays exactly where the natural stance has it
 // (the breasts, the cup fit, the tape measures and the upper garment are the same body), the pelvis and legs
 // turn below it and the forearms swing at the elbows. Above SWAY_TAPER[0] the offsets fade out and from
 // SWAY_TAPER[1] (y, m, file frame, on the standard body: under the skin the breasts move) they are zero; arms
-// are not faded. The runtime (src/human.js: withPose) turns the drawn figure by `roll` about the floor point
+// are not faded. The runtime (src/human.js: withStance) turns the drawn figure by `roll` about the floor point
 // under the origin and moves it by `shift` (x) and `lift` (y): the shoulders lean, the soles land on the floor.
-// Solved per style: the standing leg in under the centre of mass (volume centroid, `lean` toward the free
-// foot), the free forefoot on the floor at pitch psi, the thighs at least the room they have standing
-// naturally (at most 9 mm, as legFit), each hand at least as far off the hip and thigh as standing naturally
-// (at most 7 mm).
+// Solved per style, as the stance's entry asks: a foot's pitch, one foot level with the other (the free
+// forefoot on the floor), the centre of mass (volume centroid) over the feet's contact; then the legs at least
+// the room they have standing naturally (at most 9 mm, as legFit) and each hand at least as far off the hip
+// and thigh as standing naturally (at most 7 mm).
 const fits=new Map(), fitRest=new Map(); // the stance's leg fits (endFit, below): declared before the stance uses them
 let surface1=null;
 export const SWAY_TAPER=[.08,.18]; // the lowest cage vertex the mobile breast skin is refined from lies at .1826
@@ -684,50 +684,51 @@ function volumeCentroid(W) {
   }
   return c.map(x=>x/v);
 }
-function swayField(id) {
+// One stance of the table (body-pose.mjs: STANCES) on one body style.
+function stanceField(id,def) {
   const profile=profiles[id], N=bodyPositions(id), n=N.length/3, Y=fields.standard.rest, deg=Math.PI/180;
   let feet=Infinity;for(let i=0;i<n;i++)feet=Math.min(feet,N[3*i+1]);
   const fade=Float64Array.from({length:n},(_,i)=>arm[i]>.5?1:1-smoothstep(SWAY_TAPER[0],SWAY_TAPER[1],Y[3*i+1]));
-  const rigid=pack(adult(profile,swayPose({...SWAY,stand:0,knee:0,plantar:0,armR:0,armL:0}).slice(0,2)),morph(profile)); // the pelvis turned, nothing else
+  const rigid=pack(adult(profile,def.pose(def.start).filter(e=>e.bone==='root'||e.bone==='spine03')),morph(profile)); // the pelvis turned, nothing else
   const post=pelvis.posterior.center, cleft=Float64Array.from({length:n},(_,i)=>1-smoothstep(.03,.07,Math.hypot(N[3*i]-N[3*post],N[3*i+1]-N[3*post+1],N[3*i+2]-N[3*post+2])));
-  const roll=SWAY.shoulders*deg,c=Math.cos(roll),s=Math.sin(roll);
-  const foot=side=>Array.from({length:n},(_,i)=>i).filter(i=>side*N[3*i]>0&&N[3*i+1]<feet+.09), freeFoot=foot(1), standing=foot(-1);
-  const p={...SWAY,press:0,stand:6,knee:35,plantar:0,armR:0,armL:0};
+  const roll=def.roll*deg,c=Math.cos(roll),s=Math.sin(roll);
+  const foot=side=>Array.from({length:n},(_,i)=>i).filter(i=>side*N[3*i]>0&&N[3*i+1]<feet+.09), soles={L:foot(1),R:foot(-1)};
+  const other=side=>side==='L'?'R':'L', give=def.give==='L'?1:def.give==='R'?-1:0;
+  const p={...def.start};p.press??=0;
   let last=null;
   const evaluate=()=>{
-    const pts=adult(profile,swayPose(p)), Q=pack(pts,morph(profile)), L=new Float64Array(3*n), W=new Float64Array(3*n);
+    const pts=adult(profile,def.pose(p)), Q=pack(pts,morph(profile)), L=new Float64Array(3*n), W=new Float64Array(3*n);
     for(let i=0;i<n;i++)for(let k=0;k<3;k++){
-      // the gluteal cleft goes with the pelvis alone: the free thigh's turn would fold its grafted detail
+      // the gluteal cleft goes with the pelvis alone: a thigh's turn would fold its grafted detail
       const x=Q[i][k]*SCALE+cleft[i]*(rigid[i][k]*SCALE-Q[i][k]*SCALE);
       L[3*i+k]=N[3*i+k]+fade[i]*(x-N[3*i+k]);
     }
-    if(p.press){ // the free thigh's flesh flattens against the standing one
+    if(p.press){ // the giving thigh's flesh flattens against the other one
       const rows=Array.from({length:n},(_,i)=>[L[3*i],L[3*i+1],L[3*i+2]]);
       packedAdjacency??=(()=>{const a=Array.from({length:P.length},()=>[]);for(const f of faces)f.forEach((u,k)=>{const v=f[(k+1)%f.length];if(!a[u].includes(v)){a[u].push(v);a[v].push(u);}});return a;})();
-      pressOut(rows,faces,i=>leg[i]>.6?1:0,i=>leg[i]< -.6,{clear:p.press,reach:.03,adjacency:packedAdjacency});
+      pressOut(rows,faces,i=>give*leg[i]>.6?1:0,i=>give*leg[i]< -.6,{clear:p.press,reach:.03,adjacency:packedAdjacency});
       rows.forEach((r,i)=>{L[3*i]=r[0];L[3*i+1]=r[1];L[3*i+2]=r[2];});
     }
     for(let i=0;i<n;i++){const x=L[3*i],y=L[3*i+1]-feet;W[3*i]=c*x-s*y;W[3*i+1]=s*x+c*y+feet;W[3*i+2]=L[3*i+2];}
     const low=list=>{let y=Infinity;for(const i of list)y=Math.min(y,W[3*i+1]);return y;};
-    return last={pts,L,W,standLow:low(standing),freeLow:low(freeFoot)};
+    return last={pts,L,W,low:{L:low(soles.L),R:low(soles.R)}};
   };
-  // the free foot's pitch (ankle over the third toe's root, in the sagittal plane), against the natural stance
-  const pitch=pts=>{const a=joint(pts,'foot.L____head'),b=joint(pts,'toe3-1.L____head');return Math.atan2(a[1]-b[1],b[2]-a[2])/deg;};
-  const natural=adult(profile), pitch0=pitch(natural), ankleZ=joint(natural,'foot.L____head')[2]*SCALE;
-  const settle=()=>{ // knee: the forefoot as low as the standing sole; plantar: its pitch
-    p.knee=solveRoot(k=>{
-      p.knee=k;
-      for(let r=0;r<2;r++){p.plantar+=p.psi-(pitch(adult(profile,swayPose(p)))-pitch0);}
-      const e=evaluate();return e.freeLow-e.standLow;
-    },p.flex,70,2e-5); // from the shin upright back: the forefoot behind the knee
+  // a foot's pitch (ankle over the third toe's root, in the sagittal plane), against the natural stance
+  const pitch=(pts,side)=>{const a=joint(pts,'foot.'+side+'____head'),b=joint(pts,'toe3-1.'+side+'____head');return Math.atan2(a[1]-b[1],b[2]-a[2])/deg;};
+  const natural=adult(profile), pitch0=def.pitch&&pitch(natural,def.pitch);
+  const aim=()=>{if(def.pitch)for(let r=0;r<2;r++){p.plantar+=p.psi-(pitch(adult(profile,def.pose(p)),def.pitch)-pitch0);}};
+  const settle=()=>{ // level: that foot's lowest point as low as the other's; plantar: the pitch
+    if(def.level){
+      const {key,side}=def.level;
+      p[key]=solveRoot(k=>{p[key]=k;aim();const e=evaluate();return e.low[side]-e.low[other(side)];},...def.level.range(p),2e-5);
+    }else aim();
     evaluate();
   };
-  const balance=()=>{ // stand: the centre of mass over the standing sole
-    p.stand=solveRoot(g=>{
-      p.stand=g;settle();const W=last.W,C=volumeCentroid(W);let x=0,m=0;
-      for(const i of standing)if(W[3*i+1]<last.standLow+.004){x+=W[3*i];m++;}
-      return C[0]-x/m-p.lean;
-    },-2,16,.0005,10);
+  // the contact of the feet `over` (each within 4 mm of its lowest point): its centre, as drawn
+  const contact=(e,over)=>{let x=0,z=0,m=0;for(const side of over)for(const i of soles[side])if(e.W[3*i+1]<e.low[side]+.004){x+=e.W[3*i];z+=e.W[3*i+2];m++;}return [x/m,0,z/m];};
+  const balance=()=>{ // the centre of mass over the contact
+    const b=def.balance;
+    if(b)p[b.key]=solveRoot(g=>{p[b.key]=g;settle();return volumeCentroid(last.W)[b.axis]-contact(last,b.over)[b.axis]-b.offset;},...b.range,.0005,10);
     settle();
   };
   swaySurface??=(()=>{const S=catmullClark(P.length,faces);return {S,l1:applyRows(S,Float32Array.from(leg),new Float32Array(S.n),1),a1:applyRows(S,Float32Array.from(arm),new Float32Array(S.n),1)};})();
@@ -740,38 +741,47 @@ function swayField(id) {
     i=>a1[i]<.05&&R[3*i+1]<wristY+.12&&R[3*i+1]>wristY-.35,.04));};
   const room=Math.min(thighs(N),.009), reach=side=>Math.min(hand(N,side),.007);
   balance();
-  // where the thighs come nearer than their room (the groin of a full figure), the free thigh's inner flesh
+  // where the legs come nearer than their room (the groin of a full figure), the giving thigh's inner flesh
   // gives way: pressed out to the room, measured on the refined surface
-  for(let k=0,gap=thighs(last.L);k<4&&gap<room;k++){p.press=(p.press||room)+room-gap+.0005;evaluate();gap=thighs(last.L);}
-  // each forearm swung out as little as keeps the hand clear (the right one from 2 degrees in, the left one
-  // from upright: the turn of the figure leans it out by `shoulders`)
-  for(const [key,side,from,to] of [['armR',-1,-2,14],['armL',1,SWAY.shoulders,SWAY.shoulders-12]]){
-    const target=reach(side);let lo=from,hi=to;p[key]=from;evaluate();
+  for(let k=0,gap=thighs(last.L);k<4&&gap<room;k++){
+    if(!give)throw Error(def.label+' ('+id+'): the legs come within '+(1000*gap).toFixed(1)+' mm and neither gives way');
+    p.press=(p.press||room)+room-gap+.0005;evaluate();gap=thighs(last.L);
+  }
+  // each forearm swung as little as keeps the hand clear
+  for(const [key,side] of [['armR',-1],['armL',1]]){
+    const [from,to]=def.arms[key], target=reach(side);let lo=from,hi=to;p[key]=from;evaluate();
     if(hand(last.L,side)<target){for(let k=0;k<7;k++){p[key]=(lo+hi)/2;evaluate();if(hand(last.L,side)>=target)hi=p[key];else lo=p[key];}p[key]=hi;}
   }
-  const e=evaluate(), C=volumeCentroid(e.W), lift=feet-e.standLow;
-  let sx=0,sz=0,m=0,heel=Infinity;
-  for(const i of standing)if(e.W[3*i+1]<e.standLow+.004){sx+=e.W[3*i];sz+=e.W[3*i+2];m++;}
-  for(const i of freeFoot)if(N[3*i+2]<ankleZ-.01)heel=Math.min(heel,e.W[3*i+1]);
+  const e=evaluate(), C=volumeCentroid(e.W), flat=['L','R'].filter(side=>def.feet[side]==='flat');
+  const ground=Math.min(...(flat.length?flat:['L','R']).map(side=>e.low[side])), lift=feet-ground;
   const shift=-C[0], landmarks={};
   for(const [name,bone] of Object.entries(LANDMARK_BONES)){const q=joint(e.pts,bone+'____head').map(meters),r=joint(natural,bone+'____head').map(meters);landmarks[name]=q.map((v,k)=>v-r[k]);}
-  const metrics={pelvisDeg:SWAY.pelvis,shouldersDeg:SWAY.shoulders,thighGapMm:1000*thighs(e.L),thighRoomMm:1000*room,
-    handGapMm:[1000*hand(e.L,1),1000*hand(e.L,-1)],heelMm:1000*(heel-e.standLow),
-    comOverSoleMm:[1000*(C[0]-sx/m),1000*(C[2]-sz/m)],freeToeMm:1000*(e.freeLow-e.standLow)};
+  const heels={}; // how high each ball foot's heel stands (its skin 1 cm or more behind the ankle)
+  for(const side of ['L','R'])if(def.feet[side]==='ball'){
+    const ankleZ=joint(natural,'foot.'+side+'____head')[2]*SCALE;let heel=Infinity;
+    for(const i of soles[side])if(N[3*i+2]<ankleZ-.01)heel=Math.min(heel,e.W[3*i+1]);
+    heels[side]=1000*(heel-ground);
+  }
+  const under=contact(e,def.balance?.over??['L','R']), along=[Infinity,-Infinity]; // the contact's front-to-back extent, from the centre of mass
+  for(const side of ['L','R'])for(const i of soles[side])if(e.W[3*i+1]<e.low[side]+.004){along[0]=Math.min(along[0],e.W[3*i+2]-C[2]);along[1]=Math.max(along[1],e.W[3*i+2]-C[2]);}
+  const metrics={pelvisDeg:def.pelvis,shouldersDeg:def.roll,thighGapMm:1000*thighs(e.L),thighRoomMm:1000*room,
+    handGapMm:[1000*hand(e.L,1),1000*hand(e.L,-1)],heelMm:heels,comOverSoleMm:[1000*(C[0]-under[0]),1000*(C[2]-under[2])],
+    contactMm:along.map(v=>1000*v),
+    lowMm:{L:1000*(e.low.L-ground),R:1000*(e.low.R-ground)}};
   return {d:Float64Array.from(e.L,(v,i)=>fade[Math.floor(i/3)]?v-N[i]:0),roll,shift,lift,landmarks,solved:{...p},metrics};
 }
-const sways=Object.fromEntries(bodyStyleIds.map(id=>[id,swayField(id)]));
-// Shipped sparse: the vertices the stance moves (any style), standard offsets, a style's as differences.
-const swayAsset=(()=>{
-  const q=v=>Math.round(v*1e5), n=P.length, used=[];
-  for(let i=0;i<n;i++)if(bodyStyleIds.some(id=>[0,1,2].some(k=>q(sways[id].d[3*i+k]))))used.push(i);
-  const ints=id=>used.flatMap(i=>[0,1,2].map(k=>q(sways[id].d[3*i+k])));
+// Shipped sparse: the vertices the stance moves (any style), standard offsets, a style's as differences; with
+// the feet and the giving leg the runtime needs (src/human.js: withStance). fields: {style id: stanceField}.
+function stanceAsset(stance,fields) {
+  const def=STANCES[stance], q=v=>Math.round(v*1e5), n=P.length, used=[];
+  for(let i=0;i<n;i++)if(bodyStyleIds.some(id=>[0,1,2].some(k=>q(fields[id].d[3*i+k]))))used.push(i);
+  const ints=id=>used.flatMap(i=>[0,1,2].map(k=>q(fields[id].d[3*i+k])));
   const standard=ints('standard');
-  const of=id=>{const s=sways[id];return {roll:+s.roll.toFixed(6),shift:+s.shift.toFixed(5),lift:+s.lift.toFixed(5),
+  const of=id=>{const s=fields[id];return {roll:+s.roll.toFixed(6),shift:+s.shift.toFixed(5),lift:+s.lift.toFixed(5),
     landmarks:Object.fromEntries(Object.entries(s.landmarks).map(([k,v])=>[k,v.map(x=>q(x))])),solved:s.solved,
     d:id==='standard'?standard:ints(id).map((v,j)=>v-standard[j])};};
-  return {idx:used.map((v,k)=>k?v-used[k-1]:v),of};
-})();
+  return {idx:used.map((v,k)=>k?v-used[k-1]:v),feet:{left:def.feet.L,right:def.feet.R},give:def.give==='L'?1:def.give==='R'?-1:0,of};
+}
 for(const [id,profile]of Object.entries(profiles)) {
   if(id==='standard')continue;
   const posed=adult(profile), pos=pack(posed,morph(profile));
@@ -781,7 +791,7 @@ for(const [id,profile]of Object.entries(profiles)) {
     if(shift.some(v=>v!==0)){idx.push(i);d.push(...shift);}
   }
   const meta=measurements(pos,posed), data={id,label:profile.label,vertexCount:P.length,idx,d,...meta,
-    reaction:{plantar:fields[id].plantar,pull:reaction.pull(id),pullRight:reaction.right(id)},pose:swayAsset.of(id)};
+    reaction:{plantar:fields[id].plantar,pull:reaction.pull(id),pullRight:reaction.right(id)}};
   styleFiles.push([path.join(stylesDir,id+'.json'),data]);
   bodyStyles[id]={label:profile.label,url:'./public/bodies/'+id+'.json',feetY:meta.feetY,bounds:meta.bounds};
 }
@@ -862,16 +872,28 @@ const out = {
   pelvis: { firstVertex:pelvis.start, skinSeeds:pelvis.seeds, posterior:pelvis.posterior },
   pos: P.flatMap(p => p.map(x => +(x * SCALE).toFixed(5))),
   arm, leg, ...baseline, ribTargets, bodyStyles, garment: bra, garments, lowerGarments, faces, uvs: fuv.map(f => f.map(q => [+q[0].toFixed(5), +q[1].toFixed(5)])), targets, reaction: reaction.asset,
-  pose: { idx: swayAsset.idx, ...swayAsset.of('standard') },
 };
 const file = path.join(here, '..', 'public', 'body.json');
 { // every directed edge must be used once and have its opposite: closed, consistently wound
   const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
-export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, sways };
+export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
+  // The stances (body-pose.mjs: STANCES, in the page's order): body.json carries each one's support, labels and
+  // standard offsets, a style file its own as differences.
+  // lazy: every stance ships in body.json and the style files (about 0.26 MB a stance); load the ones not
+  // chosen on demand if the list grows.
+  const stanceLog=[];
+  out.stances={}; for (const [,data] of styleFiles) data.stances={};
+  for (const [stance,def] of Object.entries(STANCES)) {
+    const fields=Object.fromEntries(bodyStyleIds.map(id=>[id,stanceField(id,def)])), asset=stanceAsset(stance,fields);
+    for (const [id,s] of Object.entries(fields)) stanceLog.push(`${stance} ${id} ${JSON.stringify(s.solved,(k,v)=>typeof v==='number'?+v.toFixed(3):v)} ${JSON.stringify(s.metrics,(k,v)=>typeof v==='number'?+v.toFixed(2):v)} roll ${s.roll.toFixed(4)} shift ${s.shift.toFixed(4)} lift ${s.lift.toFixed(4)}`);
+    out.stances[stance]={label:def.label,idx:asset.idx,feet:asset.feet,give:asset.give,...asset.of('standard')};
+    for (const [,data] of styleFiles) data.stances[stance]=asset.of(data.id);
+    stanceLog.push(`${stance} support ${asset.idx.length} vertices, ${(JSON.stringify(out.stances[stance]).length/1024).toFixed(0)} KB + styles ${styleFiles.map(([,data])=>(JSON.stringify(data.stances[stance]).length/1024).toFixed(0)).join(' / ')} KB`);
+  }
   // The standard ends ship in body.json; a style file stores its own as differences from them
   // (they differ mainly where the stance makes room differently).
   // lazy: a style's pull differences under 0.25 mm are dropped (the full-load pull is itself a
@@ -904,7 +926,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
   console.log(`pelvic detail vertices ${P.length-pelvis.start}; loose garment anchors ${pelvis.start-nSkin}; verts ${P.length} faces ${faces.length} caps ${JSON.stringify(caps)} bbox ${JSON.stringify(bb)} -> ${(fs.statSync(file).size / 1024).toFixed(0)} KB`);
   for (const [k, t] of Object.entries(targets)) console.log(' ', k.padEnd(24), t.idx.length);
   for (const line of [...reboundLog,...legLog]) console.log(' ', line);
-  for (const [id,s] of Object.entries(sways)) console.log('  sway', id, JSON.stringify(s.solved,(k,v)=>typeof v==='number'?+v.toFixed(3):v), JSON.stringify(s.metrics,(k,v)=>typeof v==='number'?+v.toFixed(2):v), 'roll', s.roll.toFixed(4), 'shift', s.shift.toFixed(4), 'lift', s.lift.toFixed(4));
-  console.log('  sway support', swayAsset.idx.length, 'vertices');
+  for (const line of stanceLog) console.log('  stance', line);
   for (const [dest] of styleFiles) console.log(' ', path.basename(dest), (fs.statSync(dest).size / 1024).toFixed(0), 'KB');
 }

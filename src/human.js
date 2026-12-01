@@ -166,7 +166,7 @@ export function prepareHuman(j) {
   refineBase(H);
   H.skinSeeds = new Map(j.pelvis?.skinSeeds);
   H.styleId = 'standard';
-  H.sway = j.pose && j.reaction ? decodeSway(n0, j.pose) : null;
+  H.stances = j.stances && j.reaction ? Object.fromEntries(Object.entries(j.stances).map(([id, a]) => [id, decodeStance(n0, a)])) : {};
   H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
   H.fullBody = Number.isFinite(j.feetY);
   H.floorY = H.fullBody ? j.feetY + SHIFT_Y : -.5;
@@ -391,7 +391,7 @@ export function applyBodyStyle(H, id, asset) {
     {...standard.reaction,pull:spreadPull(standard.reaction.idx.length,standard.reaction.pullAt,standard.reaction.pull0,own),
       right:spreadPull(standard.reaction.idx.length,standard.reaction.rightAt,standard.reaction.right0,asset.reaction.pullRight)} : null;
   view.legAsset=view.reaction && standard.legAsset && asset.legShapes ? asset.legShapes.ends : null;
-  view.sway=standard.sway && asset.pose ? decodeSway(standard.n0,asset.pose,standard.sway) : null;
+  view.stances=Object.fromEntries(Object.entries(standard.stances).filter(([id])=>asset.stances?.[id]).map(([id,base])=>[id,decodeStance(standard.n0,asset.stances[id],base)]));
   refineBase(view);
   setBodyMeasurements(view,asset,SHIFT_Y+vertical);
   return view;
@@ -555,22 +555,24 @@ export function withLegs(H, legs) {
   return view;
 }
 
-// ---- the S-shaped stance (tools/build-body.mjs: swayField) -------------------------------------------
-// Two stances: 'sway' (weight on the right leg, the default) and 'natural' (the symmetric stance the asset
-// is built in). The sway offsets of a style (level 0, in the frame of the chest) move the pelvis, the legs
-// and the forearms; from under the breasts up nothing moves, so the cup fit, the tape measures and the
-// upper garment are the same body's. The figure is drawn turned by `roll` about the floor point under the
-// origin and moved by `shift` (x) and `lift` (y) (figure.js: the body transform).
-// lazy: one stance besides the natural one; a pose library would need its own asset per pose.
-export const STANCES = ['sway', 'natural'];
-function decodeSway(n0, asset, base = null) {
+// ---- the stances (tools/body-pose.mjs: STANCES; built by tools/build-body.mjs: stanceField) -------------
+// 'natural' (the symmetric stance the asset is built in) and the stances of body.json (H.stances, in the page's
+// order: the first is the default). A stance's offsets of a style (level 0, in the frame of the chest) move the
+// pelvis, the legs and the forearms; from under the breasts up nothing moves, so the cup fit, the tape measures
+// and the upper garment are the same body's. The figure is drawn turned by `roll` about the floor point under
+// the origin and moved by `shift` (x) and `lift` (y) (figure.js: the body transform). Each stance names its
+// feet ({left, right}: 'flat' on the floor or on the 'ball' of the foot) and the leg whose inner flesh gives
+// way where the legs come too near (give: 1 left, -1 right, 0 none).
+function decodeStance(n0, asset, base = null) {
   const m = base ? base.idx.length : asset.idx.length, idx = base ? base.idx : new Uint32Array(m);
   if (!base) for (let k = 0, v = 0; k < m; k++) idx[k] = v += asset.idx[k];
-  if (asset.d.length !== 3 * m || idx[m - 1] >= n0 || !asset.d.every(Number.isFinite) || !Number.isFinite(asset.roll + asset.shift + asset.lift)) throw new Error('Invalid stance in body asset');
+  const { label, feet, give } = base ?? asset;
+  if (asset.d.length !== 3 * m || idx[m - 1] >= n0 || !asset.d.every(Number.isFinite) || !Number.isFinite(asset.roll + asset.shift + asset.lift) ||
+      ![feet?.left, feet?.right].every(f => f === 'flat' || f === 'ball') || ![1, -1, 0].includes(give)) throw new Error('Invalid stance in body asset');
   const d = new Float32Array(3 * m);
   for (let o = 0; o < d.length; o++) d[o] = (asset.d[o] + (base ? base.ints[o] : 0)) * 1e-5;
   const landmarks = Object.fromEntries(Object.entries(asset.landmarks).map(([k, v]) => [k, v.map(x => x * 1e-5)]));
-  return { idx, d, ints: base ? null : asset.d, roll: asset.roll, shift: asset.shift, lift: asset.lift, landmarks };
+  return { idx, d, ints: base ? null : asset.d, roll: asset.roll, shift: asset.shift, lift: asset.lift, landmarks, label, feet, give };
 }
 // The natural-stance body a view was derived from (itself for a natural view): sides and the rest frame of
 // the skin's detail are read from it.
@@ -578,10 +580,11 @@ export const restOf = H => H.natural ?? H;
 const styleOf = H => { let s = H; while (s.legSource || s.bandSource) s = s.legSource ?? s.bandSource; return s; };
 // Per stance offset entry, the turn the stance gives the skin there (row-major 3 × 3): the rotation of
 // its ring of neighbours (polar part of their cross-covariance), from the style's natural rest to its stance.
-const swayTurns = new WeakMap();
-function stanceTurns(style) {
-  if (swayTurns.has(style)) return swayTurns.get(style);
-  const A = style.sway, P = style.base0, S = style.S1, R = new Float64Array(9 * A.idx.length), at = new Int32Array(style.n0).fill(-1);
+const stanceTurnCache = new WeakMap();
+function stanceTurns(style, stance) {
+  let cache = stanceTurnCache.get(style); if (!cache) stanceTurnCache.set(style, cache = new Map());
+  if (cache.has(stance)) return cache.get(stance);
+  const A = style.stances[stance], P = style.base0, S = style.S1, R = new Float64Array(9 * A.idx.length), at = new Int32Array(style.n0).fill(-1);
   A.idx.forEach((v, k) => { at[v] = k; });
   const off = (v, c) => { const k = at[v]; return k < 0 ? 0 : A.d[3 * k + c]; };
   // a ring of neighbours is nearly flat: the surface normals (level 1, where the cage vertices keep their
@@ -624,15 +627,16 @@ function stanceTurns(style) {
     for (let j = 0; j < A.idx.length; j++) if (!Number.isNaN(R[9 * j])) { const u = 3 * A.idx[j], e = (P[u] - P[o]) ** 2 + (P[u + 1] - P[o + 1]) ** 2 + (P[u + 2] - P[o + 2]) ** 2; if (e < best) { best = e; q = j; } }
     R.copyWithin(9 * k, 9 * q, 9 * q + 9);
   }
-  swayTurns.set(style, R);
+  cache.set(stance, R);
   return R;
 }
 // The two thighs of the stance keep THIGH_ROOM between them on the simulated surface (level 1: two hosiery
-// layers and their cuffs), as the build keeps them in the stance itself (tools/build-body.mjs: swayField): where
-// a fuller thigh comes nearer, the free thigh's inner flesh gives way along the standing thigh's normal, the
-// give fading into the skin around it. In place on base0 (level 0; a cage vertex keeps its number at level 1).
-// lazy: the free thigh's skin within 5 cm of the other thigh in the style's stance, four passes; widen both if
-// a slider ever brings the thighs together elsewhere.
+// layers and their cuffs), as the build keeps them in the stance itself (tools/build-body.mjs: stanceField):
+// where a fuller thigh comes nearer, the giving thigh's inner flesh (give: 1 left, -1 right) yields along the
+// other thigh's normal, the give fading into the skin around it. In place on base0 (level 0; a cage vertex keeps
+// its number at level 1).
+// lazy: the giving thigh's skin within 5 cm of the other thigh in the style's stance, four passes; widen both
+// if a slider ever brings the thighs together elsewhere.
 const THIGH_ROOM = .0092, thighPairs = new WeakMap();
 function closestOnTriangle(p, a, b, c, out) { // Ericson, Real-Time Collision Detection 5.1.5
   const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2], acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
@@ -646,19 +650,20 @@ function closestOnTriangle(p, a, b, c, out) { // Ericson, Real-Time Collision De
   if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); for (let k = 0; k < 3; k++) out[k] = b[k] + w * (c[k] - b[k]); return; }
   const den = 1 / (va + vb + vc); set(vb * den, vc * den);
 }
-function keepThighRoom(style, base0) {
+function keepThighRoom(style, stance, give, base0) {
   const S = style.S1, l1 = style.leg1;
-  let pairs = thighPairs.get(style);
-  if (!pairs) { // the candidates: free (left) thigh cage vertices near the standing thigh's faces, in the style's stance
-    const P = withStance(style, 'sway').base1, faces = style.faces1, near = new Set(), tris = [];
-    const right = []; for (let i = 0; i < style.n1; i++) if (l1[i] < -.6) right.push(i);
+  let cache = thighPairs.get(style); if (!cache) thighPairs.set(style, cache = new Map());
+  let pairs = cache.get(stance);
+  if (!pairs) { // the candidates: giving thigh cage vertices near the other thigh's faces, in the style's stance
+    const P = withStance(style, stance).base1, faces = style.faces1, near = new Set(), tris = [];
+    const right = []; for (let i = 0; i < style.n1; i++) if (give * l1[i] < -.6) right.push(i);
     for (let v = 0; v < style.n1; v++) {
-      if (!(l1[v] > .6)) continue;
+      if (!(give * l1[v] > .6)) continue;
       for (const j of right) if ((P[3 * v] - P[3 * j]) ** 2 + (P[3 * v + 1] - P[3 * j + 1]) ** 2 + (P[3 * v + 2] - P[3 * j + 2]) ** 2 < .05 ** 2) { near.add(v); break; }
     }
     const list = [...near];
-    for (const f of faces) if (f.every(i => l1[i] < -.6) && f.some(i => list.some(v => (P[3 * v] - P[3 * i]) ** 2 + (P[3 * v + 1] - P[3 * i + 1]) ** 2 + (P[3 * v + 2] - P[3 * i + 2]) ** 2 < .07 ** 2))) tris.push(f);
-    thighPairs.set(style, pairs = { free: Uint32Array.from(near), tris });
+    for (const f of faces) if (f.every(i => give * l1[i] < -.6) && f.some(i => list.some(v => (P[3 * v] - P[3 * i]) ** 2 + (P[3 * v + 1] - P[3 * i + 1]) ** 2 + (P[3 * v + 2] - P[3 * i + 2]) ** 2 < .07 ** 2))) tris.push(f);
+    cache.set(stance, pairs = { free: Uint32Array.from(near), tris });
   }
   if (!pairs.free.length) return;
   const n1 = style.n1, P1 = new Float32Array(3 * n1), q = [0, 0, 0], p = [0, 0, 0], at = i => [P1[3 * i], P1[3 * i + 1], P1[3 * i + 2]];
@@ -688,7 +693,7 @@ function keepThighRoom(style, base0) {
     // fade into the thigh around: each neighbour takes half the mean of the pushed cage vertices it borders
     const fade = push.slice();
     for (let v = 0; v < style.n0; v++) {
-      if (push[3 * v] || push[3 * v + 1] || push[3 * v + 2] || !(l1[v] > .6)) continue;
+      if (push[3 * v] || push[3 * v + 1] || push[3 * v + 2] || !(give * l1[v] > .6)) continue;
       let k = 0; const m = [0, 0, 0];
       for (let r = S.rowStart[v]; r < S.rowStart[v + 1]; r++) { const j = S.col[r]; if (j === v || j >= style.n0) continue; k++; for (let c = 0; c < 3; c++) m[c] += push[3 * j + c]; }
       if (k) for (let c = 0; c < 3; c++) fade[3 * v + c] = .5 * m[c] / k;
@@ -699,14 +704,16 @@ function keepThighRoom(style, base0) {
 // The body H (any band, lower-body sliders) in the given stance. What H differs by from its style's natural
 // rest (the graded rib cage, the lower-body sliders) is carried into the stance turned with the skin it lies
 // on; the uniform drop of a longer leg is not turned. Exactly H from under the breasts up. 'natural' and a
-// body without a stance give H itself. Cached per H; shares the topology, bindings and caches keyed on them.
+// body without stances give H itself. Cached per H and stance; shares the topology, bindings and caches keyed
+// on them.
 const stanceViews = new WeakMap();
 export function withStance(H, stance) {
-  if (stance !== 'sway' || H.natural) return H;
-  const style = styleOf(H), A = style.sway;
-  if (!A) return H;
-  if (stanceViews.has(H)) return stanceViews.get(H);
-  const R = stanceTurns(style), S = style.base0, base0 = H.base0.slice(), drop = H.legDrop ?? 0;
+  if (stance === 'natural' || H.natural) return H;
+  const style = styleOf(H), A = style.stances?.[stance];
+  if (!A) { if (!Object.keys(style.stances ?? {}).length) return H; throw new Error('Unknown stance: ' + stance); }
+  let views = stanceViews.get(H); if (!views) stanceViews.set(H, views = new Map());
+  if (views.has(stance)) return views.get(stance);
+  const R = stanceTurns(style, stance), S = style.base0, base0 = H.base0.slice(), drop = H.legDrop ?? 0;
   // the hands swing clear of the legs in the stance itself (swingHands below), not as in the natural one
   const arms = new Uint8Array(H.n0); if (H.legSource) for (const side of handClearance(H.legSource)) for (const v of side.arm) arms[v] = 1;
   for (let k = 0; k < A.idx.length; k++) {
@@ -716,9 +723,9 @@ export function withStance(H, stance) {
     base0[o + 1] = S[o + 1] + A.d[3 * k + 1] + R[r + 3] * dx + R[r + 4] * dy + R[r + 5] * dz - drop;
     base0[o + 2] = S[o + 2] + A.d[3 * k + 2] + R[r + 6] * dx + R[r + 7] * dy + R[r + 8] * dz;
   }
-  if (H !== style) keepThighRoom(style, base0);
+  if (H !== style && A.give) keepThighRoom(style, stance, A.give, base0);
   let reference = null, marks = {};
-  if (H.legSource) { reference = withStance(H.legSource, 'sway'); matchHands(reference, base0, marks); }
+  if (H.legSource) { reference = withStance(H.legSource, stance); matchHands(reference, base0, marks); }
   const at = new Int32Array(H.n0).fill(-1); A.idx.forEach((v, k) => { at[v] = k; });
   const landmarks = Object.fromEntries(Object.entries(H.landmarks).map(([name, { vertex, position }]) => {
     const s = style.landmarks[name].position, d = A.landmarks[name] ?? [0, 0, 0], k = at[vertex];
@@ -726,23 +733,26 @@ export function withStance(H, stance) {
     const turned = k < 0 ? dev : [0, 1, 2].map(r => R[9 * k + 3 * r] * dev[0] + R[9 * k + 3 * r + 1] * dev[1] + R[9 * k + 3 * r + 2] * dev[2]);
     return [name, { vertex, position: [0, 1, 2].map(c => s[c] + d[c] + turned[c] - (c === 1 ? drop : 0)) }];
   }));
-  // The carried offsets put the free forefoot within millimetres of the floor; the ankle turns it onto the
-  // floor exactly as the standing sole lies (as the build solves it), by the foot's share of each vertex.
+  // The carried offsets put a free forefoot (on its ball, beside a flat foot) within millimetres of the floor;
+  // the ankle turns it onto the floor exactly as the standing sole lies (as the build solves it), by the foot's
+  // share of each vertex. (Two feet on their balls stand level as built: the sliders are symmetric.)
   const c = Math.cos(A.roll), s = Math.sin(A.roll), F = H.floorY, worldY = o => s * base0[o] + c * (base0[o + 1] - F) + F;
   const Rr = H.reaction;
-  if (Rr && (H.legSource || H.bandSource)) {
-    const free = [], stand = [], X = S;
+  if (Rr && (H.legSource || H.bandSource)) for (const [side, role, other, ankleName] of [[1, A.feet.left, A.feet.right, 'leftAnkle'], [-1, A.feet.right, A.feet.left, 'rightAnkle']]) {
+    if (role !== 'ball' || other !== 'flat') continue;
+    const free = [], share = [], stand = [], X = S;
     for (let k = 0; k < Rr.idx.length; k++) {
       const v = Rr.idx[k], o = 3 * v; if (X[o + 1] > H.floorY + .09) continue;
-      if (X[o] > 0 && Rr.foot[k] > 0) free.push(k); else if (X[o] < 0) stand.push(k);
+      const w = Rr.foot[side > 0 ? k : Rr.mirror[k]];
+      if (side * X[o] > 0 && w > 0) { free.push(k); share.push(w); } else if (side * X[o] < 0) stand.push(k);
     }
-    const ankle = landmarks.leftAnkle.position, start = free.map(k => base0.slice(3 * Rr.idx[k], 3 * Rr.idx[k] + 3));
+    const ankle = landmarks[ankleName].position, start = free.map(k => base0.slice(3 * Rr.idx[k], 3 * Rr.idx[k] + 3));
     let low = Infinity; for (const k of stand) low = Math.min(low, worldY(3 * Rr.idx[k]));
     // the toe-down turn (rad) at which the lowest point of the free foot meets the standing sole's level
     const turnTo = a => {
       let toe = Infinity;
       free.forEach((k, j) => {
-        const o = 3 * Rr.idx[k], w = a * Rr.foot[k], ca = Math.cos(w), sa = Math.sin(w), q = start[j], y = q[1] - ankle[1], z = q[2] - ankle[2];
+        const o = 3 * Rr.idx[k], w = a * share[j], ca = Math.cos(w), sa = Math.sin(w), q = start[j], y = q[1] - ankle[1], z = q[2] - ankle[2];
         base0[o] = q[0]; base0[o + 1] = ankle[1] + y * ca - z * sa; base0[o + 2] = ankle[2] + y * sa + z * ca;
         toe = Math.min(toe, worldY(o));
       });
@@ -754,7 +764,7 @@ export function withStance(H, stance) {
   }
   for (const name of ['leftSole', 'rightSole']) if (landmarks[name]) landmarks[name].position = Array.from(base0.subarray(3 * landmarks[name].vertex, 3 * landmarks[name].vertex + 3));
   if (reference) for (const name of ['leftWrist', 'rightWrist']) landmarks[name].position = reference.landmarks[name].position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? drop - (reference.legDrop ?? 0) : 0));
-  const view = { ...H, base0, natural: H, stance: 'sway', landmarks, roll: A.roll, poseShift: A.shift };
+  const view = { ...H, base0, natural: H, stance, landmarks, roll: A.roll, poseShift: A.shift };
   refineBase(view);
   // the soles as drawn (turned by roll about the floor point): the figure is lifted onto the floor by the
   // lowest, and the pull reaction keeps that one there
@@ -768,7 +778,7 @@ export function withStance(H, stance) {
   for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
   view.bounds = { min, max, height: max[1] - min[1] };
   view.pelvisY = landmarks.pelvis?.position[1] ?? H.pelvisY;
-  stanceViews.set(H, view);
+  views.set(stance, view);
   return view;
 }
 
