@@ -268,7 +268,7 @@ STANCES.push(['ui-phone-stances', phone, `__lab.setLegs(${plain}); document.body
 // stance and the crossed legs (front and three-quarter); the panel on a phone.
 const ARM_SHOTS = [];
 const upperCentre = '[0,L.leftShoulder.position[1]-.12,0]';
-for (const a of ['down', 'vee', 'raise', 'akimbo', 'hip', 'thigh', 'back']) ARM_SHOTS.push(
+for (const a of ['down', 'vee', 'up', 'raise', 'akimbo', 'hip', 'thigh', 'back']) ARM_SHOTS.push(
   [`${a}-front`, desktop, `${pick('bodyStyles', 'standard')}; __lab.setLegs(${plain}); ${stanceOf('sway')}; click('#arms [data-v="${a}"]'); __lab.tick(2, 1/120); ${outfit0}; document.body.classList.contains("panel-closed") || closePanel.click(); click("[data-frame=full]"); ` + later(aimAt(centre, 0, 2, 3.9), 1500), 2000],
   [`${a}-side`, desktop, aimAt(centre, 90, 2, 3.9)], [`${a}-back`, desktop, aimAt(centre, 180, 2, 3.9)], [`${a}-three-quarter`, desktop, aimAt(centre, 35, 4, 3.9)],
   [`${a}-upper`, desktop, aimAt(upperCentre, 30, 4, 1.5)],

@@ -167,7 +167,7 @@ export function prepareHuman(j) {
   H.skinSeeds = new Map(j.pelvis?.skinSeeds);
   H.styleId = 'standard';
   H.stances = j.stances && j.reaction ? Object.fromEntries(Object.entries(j.stances).map(([id, a]) => [id, decodeStance(n0, a)])) : {};
-  H.armPoses = Object.fromEntries(Object.entries(j.arms ?? {}).map(([id, a]) => [id, decodeArms(n0, a)]));
+  H.armPoses = {}; for (const [id, a] of Object.entries(j.arms ?? {})) H.armPoses[id] = decodeArms(n0, a, null, H.armPoses);
   H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
   H.fullBody = Number.isFinite(j.feetY);
   H.floorY = H.fullBody ? j.feetY + SHIFT_Y : -.5;
@@ -393,7 +393,7 @@ export function applyBodyStyle(H, id, asset) {
       right:spreadPull(standard.reaction.idx.length,standard.reaction.rightAt,standard.reaction.right0,asset.reaction.pullRight)} : null;
   view.legAsset=view.reaction && standard.legAsset && asset.legShapes ? asset.legShapes.ends : null;
   view.stances=Object.fromEntries(Object.entries(standard.stances).filter(([id])=>asset.stances?.[id]).map(([id,base])=>[id,decodeStance(standard.n0,asset.stances[id],base)]));
-  view.armPoses=Object.fromEntries(Object.entries(standard.armPoses).filter(([id])=>asset.arms?.[id]).map(([id,base])=>[id,decodeArms(standard.n0,asset.arms[id],base)]));
+  view.armPoses={}; for (const [id,base] of Object.entries(standard.armPoses)) if (asset.arms?.[id] || base.from) view.armPoses[id]=decodeArms(standard.n0,asset.arms?.[id],base,view.armPoses);
   refineBase(view);
   setBodyMeasurements(view,asset,SHIFT_Y+vertical);
   return view;
@@ -793,11 +793,13 @@ export function withStance(H, stance) {
 // A layer over any stance: 'down' (the arms hang as the stance has them) or a pose of body.json (H.armPoses, in
 // the page's order). A pose's offsets of a style (level 0, in the frame of the chest) move the arms it names (sides)
 // from the natural stance's hanging arms; the stance's own turn of those forearms is dropped. A hand that rests on
-// the body (rest) is seated on the skin under it as the stance and sliders have it.
-function decodeArms(n0, asset, base = null) {
-  const { label, sides, rest } = base ?? asset;
-  if (typeof label !== 'string' || typeof sides?.left !== 'boolean' || typeof sides?.right !== 'boolean' || typeof rest !== 'boolean') throw new Error('Invalid arm pose in body asset');
-  return { ...decodeOffsets(n0, asset, base), label, sides, rest };
+// the body (rest) is seated on the skin under it as the stance and sliders have it. A one-arm pose may take its arm
+// from a pose of both (from: its id, decoded before it into poses).
+function decodeArms(n0, asset, base, poses) {
+  const { label, sides, rest, from } = base ?? asset;
+  if (typeof label !== 'string' || typeof sides?.left !== 'boolean' || typeof sides?.right !== 'boolean' || typeof rest !== 'boolean' || from && !poses[from]) throw new Error('Invalid arm pose in body asset');
+  const offsets = from ? poses[from] : decodeOffsets(n0, asset, base);
+  return { idx: offsets.idx, d: offsets.d, ints: offsets.ints, landmarks: offsets.landmarks, label, sides, rest, from };
 }
 // How far each level-0 vertex follows an arm pose (0..1): not at all where the breasts' tissue lies (the mobile
 // skin, level 1, and the vertices it is refined from), rising smoothly over six rings of neighbours from there. So the
@@ -924,14 +926,14 @@ export function withArms(H, arms) {
   const src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style), base0 = H.base0.slice(), S = style.base0;
   const moving = { 1: [], [-1]: [] };
   for (let k = 0; k < A.idx.length; k++) {
-    const v = A.idx[k], o = 3 * v, w = keep[v]; if (!w) continue;
+    const v = A.idx[k], o = 3 * v, w = keep[v]; if (!w || !(S[o] > 0 ? A.sides.left : A.sides.right)) continue;
     base0[o] += w * (src.base0[o] + A.d[3 * k] - base0[o]);
     base0[o + 1] += w * (src.base0[o + 1] - drop + A.d[3 * k + 1] - base0[o + 1]);
     base0[o + 2] += w * (src.base0[o + 2] + A.d[3 * k + 2] - base0[o + 2]);
     moving[S[o] > 0 ? 1 : -1].push([v, w * Math.min(1, H.arm0[v] / .9)]);
   }
   const marks = {};
-  for (const [name, d] of Object.entries(A.landmarks)) marks[name] = src.landmarks[name].position.map((x, c) => x + d[c] - (c === 1 ? drop : 0));
+  for (const [name, d] of Object.entries(A.landmarks)) if (name.startsWith('left') ? A.sides.left : A.sides.right) marks[name] = src.landmarks[name].position.map((x, c) => x + d[c] - (c === 1 ? drop : 0));
   if (A.rest) for (const side of [1, -1]) if (side > 0 ? A.sides.left : A.sides.right) seatHand(H, base0, marks, side, moving[side]);
   const landmarks = { ...H.landmarks };
   for (const [name, position] of Object.entries(marks)) landmarks[name] = { vertex: H.landmarks[name].vertex, position };

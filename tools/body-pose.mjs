@@ -295,18 +295,21 @@ export function poseVertices(points, rig, pose) {
 //   rest      the hand rests on the body: the runtime turns the arm at the shoulder until the hand lies a few
 //             millimetres off the skin under it, whatever the stance, style and sliders
 //   left()    the joint rotations of the left arm (a second pass over restPose); a right arm mirrors them
-// lazy: the upper arm stays within about 125 degrees of hanging (MakeHuman's skinning crushes the shoulder
-// beyond); higher needs corrective shapes for the shoulder.
+//   from      a pose of both arms whose one arm this is (its offsets are shared: no left() of its own)
+// lazy: the upper arm stays within about 150 degrees of hanging (MakeHuman's skinning crushes the shoulder beyond
+// 125 degrees: the build smooths the shoulder, tools/build-body.mjs: mushShoulders); overhead needs corrective shapes.
 const along=(x,y,z)=>{const l=Math.hypot(x,y,z);return [x/l,y/l,z/l];}, DEG=Math.PI/180;
-const raised=()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(Math.sin(55*DEG),Math.cos(55*DEG),.08)},
-  {bone:'lowerarm01.L',to:'wrist.L',aim:along(Math.sin(48*DEG),Math.cos(48*DEG),.1)},{bone:'lowerarm01.L',twist:-30}];
+// the arm raised to `from` degrees off vertical (out to the side, a little forward), the forearm 7 degrees nearer it
+const raised=from=>()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(Math.sin(from*DEG),Math.cos(from*DEG),.08)},
+  {bone:'lowerarm01.L',to:'wrist.L',aim:along(Math.sin((from-7)*DEG),Math.cos((from-7)*DEG),.1)},{bone:'lowerarm01.L',twist:-30}];
 const akimbo=()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(.7,-.7,-.15)},{bone:'lowerarm01.L',to:'wrist.L',aim:along(-.82,-.56,.08)},
   {bone:'lowerarm01.L',twist:-60},{bone:'wrist.L',curl:-30}];
 export const ARMS={
-  vee:{label:'斜上举',sides:['L','R'],rest:false,left:raised},
-  raise:{label:'单臂举',sides:['R'],rest:false,left:raised},
+  vee:{label:'斜上举',sides:['L','R'],rest:false,left:raised(55)},
+  up:{label:'上举',sides:['L','R'],rest:false,left:raised(30)},
+  raise:{label:'单臂举',sides:['R'],rest:false,from:'vee'},
   akimbo:{label:'叉腰',sides:['L','R'],rest:true,left:akimbo},
-  hip:{label:'单叉腰',sides:['L'],rest:true,left:akimbo},
+  hip:{label:'单叉腰',sides:['L'],rest:true,from:'akimbo'},
   thigh:{label:'搭腿',sides:['R'],rest:true,left:()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(.22,-.95,.28)},
     {bone:'lowerarm01.L',to:'wrist.L',aim:along(-.1,-.8,.6)},{bone:'lowerarm01.L',twist:60},{bone:'wrist.L',curl:-35}]},
   back:{label:'背手',sides:['L','R'],rest:true,left:()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(.16,-1,-.25)},
