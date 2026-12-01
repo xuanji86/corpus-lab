@@ -135,8 +135,20 @@ for (const [tone, hex] of [['light', '#f4dccb'], ['medium', '#e0b293'], ['dark',
     [`${tone}-full-back`, desktop, 'click("[data-view=back]")']);
   for (const [name, view] of CLOSE) SKIN.push([`${tone}-${name}-key`, desktop, 'light(false); ' + view], [`${tone}-${name}-side`, desktop, 'light(true)']);
 }
+// The overall look (exposure, lights, backdrop):   node tools/shoot.mjs <url> <outDir> look
+// Both interfaces, the default outfit, the side light and strain, three skin tones, the darkest hosiery plain and netted.
+const tone = hex => `click('#skins [data-v="${hex}"]')`;
+const LOOK = [['ui-desktop', desktop, '', 1500], ['ui-phone', phone, 'click("[data-frame=full]"); click("[data-view=front]"); panelToggle.click()'],
+  ['full-front', desktop, 'closePanel.click(); click("[data-frame=full]"); click("[data-view=front]")'], ['lower-front', desktop, 'click("[data-frame=lower]")'],
+  ['detail', desktop, 'click("[data-frame=upper]"); click("[data-view=detail]")'], ['detail-sidelight', desktop, 'sideLight.click()'],
+  ['full-sidelight', desktop, 'click("[data-frame=full]"); click("[data-view=front]")'],
+  ['strain', desktop, 'sideLight.click(); click("[data-frame=upper]"); strainMode.click()'], ['upper-front', desktop, 'surfaceMode.click()']];
+for (const [name, hex] of [['light', '#f4dccb'], ['dark', '#5c3b27']])
+  LOOK.push([`${name}-full-front`, desktop, `${tone(hex)}; click("[data-frame=full]")`, 1500], [`${name}-detail`, desktop, 'click("[data-view=detail]")'], [`${name}-lower-front`, desktop, 'click("[data-frame=lower]"); click("[data-view=front]")']);
+LOOK.push(['black-hose-lower-front', desktop, `${tone('#e0b293')}; ${pick('hoseColors', '#22252a')}`, 1500],
+  ['black-fishnet-lower-front', desktop, pick('hosePattern', 'medium')], ['black-fishnet-thighs', desktop, aim(thighs, 0, -6, .75)]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC, look: LOOK }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]
