@@ -36,7 +36,10 @@ const TONE = {
 export const canvas = document.getElementById('scene');
 export const stageEl = document.getElementById('stage');
 export const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+// For finding what a slow device is slow at (with ?perf, app/loop.js): ?ratio=1.25 caps the pixel ratio lower,
+// ?msaa=0 draws without multisampling, ?ao=0 without ambient occlusion.
+const trial = new URLSearchParams(location.search);
+renderer.setPixelRatio(Math.min(devicePixelRatio, +trial.get('ratio') || 1.75));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = TONE.exposure;
 renderer.shadowMap.enabled = true;
@@ -97,14 +100,14 @@ surfaces.add(handView.group);
 
 const gl = renderer.getContext();
 const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES);
-export const renderTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: Array.from(samples).find(n => n <= 4) ?? 0 });
+export const renderTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: trial.get('msaa') === '0' ? 0 : Array.from(samples).find(n => n <= 4) ?? 0 });
 export const composer = new EffectComposer(renderer, renderTarget);
 composer.addPass(new RenderPass(scene, camera));
 export const gtao = new GTAOPass(surfaces, camera, innerWidth, innerHeight);
 gtao.updateGtaoMaterial({ radius: .026, distanceExponent: 2, thickness: .008, scale: .9, samples: 12 });
 gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 5, rings: 2, samples: 12 });
 gtao.blendIntensity = .52;
-composer.addPass(gtao);
+composer.addPass(gtao); gtao.enabled = trial.get('ao') !== '0';
 composer.addPass(new OutputPass());
 
 export function render() { composer.render(); dirty = false; }
