@@ -118,8 +118,11 @@ try {
     for (let i = 1; i <= 36; i++) { await mouse('mouseMoved', { x: p.x - 16 * i, y: p.y + 3 * i }); await evaluate('__lab.tick(4, 1 / 120); 0'); }
     await evaluate('__lab.tick(60, 1 / 120); 0'); r.hard = await evaluate('feet.tears()');
     await mouse('mouseReleased', { x: p.x - 576, y: p.y + 108 }); await evaluate('__lab.tick(300, 1 / 120); 0');
-    // skin through the hole: the first thing on the line of sight at the run's centre
-    r.hole = await evaluate(`(() => { const g = feet.layer(), run = g.runs.items[0]; if (!run) return null; const w = g.mesh.localToWorld(run.c.clone()), q = feet.pixel(w.toArray()); return __lab.pickAt(q.x, q.y)?.kind; })()`);
+    // skin through the hole: the first thing on the line of sight at the run's centre (the run is placed in the
+    // knit's own rest coordinates, aKnitRest: its centre is drawn where the vertex nearest it in them is drawn)
+    r.hole = await evaluate(`(() => { const g = feet.layer(), run = g.runs.items[0]; if (!run) return null; const G = g.mesh.geometry, K = G.attributes.aKnitRest, v = new feet.T.Vector3();
+      let best = Infinity, at = 0; for (let i = 0; i < K.count; i++) { const d = v.fromBufferAttribute(K, i).distanceToSquared(run.c); if (d < best) { best = d; at = i; } }
+      const w = g.mesh.localToWorld(v.fromBufferAttribute(G.attributes.position, at)), q = feet.pixel(w.toArray()); return __lab.pickAt(q.x, q.y)?.kind; })()`);
     r.wale = await evaluate(`(() => { const run = feet.layer().runs.items[0]; return run ? +Math.abs(run.s.z).toFixed(3) : null; })()`);
     // the hand tools turn the view on the sole
     r.tools = {};
