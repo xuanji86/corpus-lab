@@ -63,7 +63,9 @@ export function measureCoveredCups() {
       let expected=0,exposed=0;
       for(let y=cy-35;y<=cy+35;y++)for(let x=cx-35;x<=cx+35;x++) {
         const i=4*(y*w+x);
-        if(cloth[i+1]-cloth[i]>70){expected++;if(combined[i]-combined[i+1]>70)exposed++;}
+        // Exposed: skin wholly covers the pixel. The output pass tone maps these flat colours too: a pixel skin
+        // covers in three of its four samples leads by red about 70 (68 at exposure .97, 72 at .82), a whole one by 238.
+        if(cloth[i+1]-cloth[i]>70){expected++;if(combined[i]-combined[i+1]>150)exposed++;}
       }
       return {expected,exposed};
     });

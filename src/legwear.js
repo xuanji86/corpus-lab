@@ -7,7 +7,7 @@ import {getLegCollider} from './bra.js';
 import {FINISH,textile} from './braView.js';
 import {splitBriefSeams,refinedSeams} from './legwear-tear.js';
 import {HosieryPressure,BriefPressure,releasePressure} from './hosiery-pressure.js';
-import {makeHosieryMaterial,knitScale} from './hosiery-material.js';
+import {makeHosieryMaterial,knitScale,restretch} from './hosiery-material.js';
 import {fabricShader,fabricDefines} from './fabric-detail.js';
 
 const LOOP=[.001,.0008]; // metres per wale and per course of the briefs' jersey
@@ -187,6 +187,7 @@ function layOver(outer,inner,innerPos) {
   outer.drawSurface(out);return out;
 }
 
+const CLOSED=new Set(); // no seam open (joinSeams)
 // Each edge of a face list once, as vertex pairs.
 function fineEdges(faces){
   const seen=new Set(),out=[];
@@ -195,28 +196,25 @@ function fineEdges(faces){
 }
 export class Legwear {
   constructor(asset,shape,H,skin,normals) {
-    this.H=H;this.skin=skin;this.skinNormals=normals;this.hose=asset.category==='hosiery';this.briefs=asset.category==='briefs';this.lace=asset.alphaMode==='lace';
+    this.H=H;this.skin=skin;this.skinNormals=normals;this.hose=asset.category==='hosiery';this.briefs=asset.category==='briefs';this.belt=asset.category==='belt';this.lace=asset.alphaMode==='lace';
     this.pantyhose=asset.waistband==='pelvis';this.legCuffs=this.hose&&!this.pantyhose;
     const fitted=fitWornGarment(H,asset,shape);
-    const pattern=this.briefs?splitBriefSeams(asset,fitted):{asset,rest:fitted,seams:[]};
-    asset=this.asset=pattern.asset;this.seams=pattern.seams;this.rest=pattern.rest;
+    // The side seams of briefs and of the suspender belt's waistband are cut on this first fit; a refit to
+    // another body keeps the cut (source.src).
+    const pattern=this.briefs||this.belt?splitBriefSeams(asset,fitted):{asset,seams:[],src:null};
+    this.source={asset,src:pattern.src};
+    asset=this.asset=pattern.asset;this.seams=pattern.seams;
     this.state='worn';this.tears=0;this.openSeams=new Set();this.damageFaces=new Set();this.grabVertex=-1;
     this.mid=catmullClark(asset.n,asset.faces,asset.uvs);
     this.fine=catmullClark(this.mid.n,this.mid.faces,this.mid.uvs);
     const F=this.fine,n=asset.n;
-    this.fineSeams=!this.briefs?[]:refinedSeams(refinedSeams(this.seams,asset.faces,this.mid,n),this.mid.faces,F,this.mid.n);
-    this.seed=Uint32Array.from({length:n},(_,i)=>{
-      const j=9*i, b=asset.bind;let best=0;
-      for(let k=1;k<3;k++)if(b[j+3+k]>b[j+3+best])best=k;
-      return b[j+best];
-    });
-    nearestSeeds(H,skin,this.rest,this.seed);
-    this.correctSkin(this.rest,this.seed,Uint32Array.from({length:n},(_,i)=>i));
-    this.fineSeed=strongestParents(F,strongestParents(this.mid,this.seed));
-    this.pos=this.rest.slice();this.prev=this.rest.slice();this.offset=new Float32Array(3*n);
-    this.disp1=new Float32Array(3*this.mid.n);this.disp2=new Float32Array(3*F.n);
-    this.fineRest=applyRows(F,applyRows(this.mid,this.rest,new Float32Array(3*this.mid.n)),new Float32Array(3*F.n));
+    this.fineSeams=!this.seams.length?[]:refinedSeams(refinedSeams(this.seams,asset.faces,this.mid,n),this.mid.faces,F,this.mid.n);
     this.all=Uint32Array.from({length:F.n},(_,i)=>i);
+    const fit=this.fitPattern(fitted);
+    this.rest=fit.rest;this.seed=fit.seed;this.fineSeed=fit.fineSeed;
+    this.pos=this.rest.slice();this.prev=this.rest.slice();this.offset=new Float32Array(3*n);this.shifted=new Float32Array(3*n);
+    this.disp1=new Float32Array(3*this.mid.n);this.disp2=new Float32Array(3*F.n);
+    this.fineRest=fit.draft; // the material measures the knit on the refinement before its own fit
     this.fineNormals=new Float32Array(3*F.n);this.finePos=this.fineRest.slice();
     this.strain=new Float32Array(n);this.strain1=new Float32Array(this.mid.n);this.strain2=new Float32Array(F.n);
     this.accumulator=0;this.strainPeak=0;this.strainUniform={value:0};this.density={value:1};this.elapsed=0;
@@ -288,8 +286,7 @@ export class Legwear {
     if(this.pantyhose)this.mesh.renderOrder=1;
     this.mesh.castShadow=!this.hose;this.mesh.receiveShadow=true;this.mesh.frustumCulled=false;
     this.dir=new THREE.Vector3();this.hand=new THREE.Vector3();this.localStart=new THREE.Vector3();this.worldStart=new THREE.Vector3();this.tmp=new THREE.Vector3();
-    this.setOpacity(.45);nearestSeeds(H,skin,this.fineRest,this.fineSeed);this.correctSkin(this.fineRest,this.fineSeed,this.all);this.finePos.set(this.fineRest);
-    this.joinSeams(this.fineRest);this.finePos.set(this.fineRest);
+    this.setOpacity(.45);this.fineRest=fit.fineRest;this.finePos.set(this.fineRest);
     this.worn=this.rest.slice();this.fineWorn=this.fineRest.slice();
     if(this.hose)this.runs=new StockingRuns(this);
     this.restSeed=this.seed.slice();this.wornSeed=this.seed.slice();this.fineWornSeed=this.fineSeed.slice();this.sections=new Map();
@@ -297,8 +294,58 @@ export class Legwear {
     for(let i=0;i<n;i++){const side=this.legCuffs&&this.worn[3*i]<0?1:0;this.tops[side]=Math.max(this.tops[side],this.worn[3*i+1]);}
     this.rawDrag=new THREE.Vector3();this.surfaceRevision=0;this.dirty=true;this.update();
   }
-  joinSeams(P) {
-    for(const seam of this.fineSeams)if(!this.openSeams.has(seam.side))for(const [a,b] of seam.pairs)for(let k=0;k<3;k++){
+  // The pattern on this.H, fitted: the source garment's fit to it (fitWornGarment), on the cut pattern. Its rest
+  // and the skin seeds under it, then its refinement (draft) fitted the same way (fineRest, fineSeed), every
+  // seam closed. this.skin is the skin of this.H.
+  fitPattern(fitted) {
+    const G=this.asset,n=G.n,b=G.bind,src=this.source.src,rest=new Float32Array(3*n);
+    for(let i=0;i<n;i++){const v=3*(src?src[i]:i);rest[3*i]=fitted[v];rest[3*i+1]=fitted[v+1];rest[3*i+2]=fitted[v+2];}
+    const seed=Uint32Array.from({length:n},(_,i)=>{
+      const j=9*i;let best=0;
+      for(let k=1;k<3;k++)if(b[j+3+k]>b[j+3+best])best=k;
+      return b[j+best];
+    });
+    nearestSeeds(this.H,this.skin,rest,seed);
+    this.correctSkin(rest,seed,Uint32Array.from({length:n},(_,i)=>i));
+    const fineSeed=strongestParents(this.fine,strongestParents(this.mid,seed));
+    const draft=applyRows(this.fine,applyRows(this.mid,rest,new Float32Array(3*this.mid.n)),new Float32Array(3*this.fine.n)),fineRest=draft.slice();
+    nearestSeeds(this.H,this.skin,fineRest,fineSeed);this.correctSkin(fineRest,fineSeed,this.all);this.joinSeams(fineRest,CLOSED);
+    return {rest,seed,draft,fineRest,fineSeed};
+  }
+  // The same garment on a reshaped body H (figure.js: a body style, band or leg change; this.skin now H's
+  // skin, shape its buildBody shape). Its fit is measured again; what was done to it stays: a torn garment keeps
+  // its open seams, missing faces, runs and the shift they gave its pattern, a lowered edge stays as far down
+  // on the new body's charts, a detached garment stays where it lies (only colliding with the new legs). Only
+  // redress() puts it back as fitted. Its pressure on the skin comes off; the next applyCuffPressure presses anew.
+  refit(H,shape) {
+    this.unpress();this.H=H;this.warp=null;
+    const fit=this.fitPattern(fitWornGarment(H,this.source.asset,shape)),n=this.asset.n;
+    this.worn.set(fit.rest);this.wornSeed.set(fit.seed);this.fineWorn.set(fit.fineRest);this.fineWornSeed.set(fit.fineSeed);
+    if(this.hose)restretch(this,fit.draft);
+    this.tops.fill(-Infinity);
+    for(let i=0;i<n;i++){const side=this.legCuffs&&this.worn[3*i]<0?1:0;this.tops[side]=Math.max(this.tops[side],this.worn[3*i+1]);}
+    const slips=[...this.sections].map(([part,s])=>[part,s.slip]);this.sections.clear();
+    if(this.state==='detached'){this.legSurface=getLegCollider(H);this.freeAwake=true;this.quiet=0;return;}
+    this.rest.set(this.worn);this.fineRest.set(this.fineWorn);this.restSeed.set(this.wornSeed);this.fineSeed.set(this.fineWornSeed);
+    for(const [part,slip] of slips){
+      if(!slip.some(Boolean))continue;
+      const s=new BodySections(this,this.legCuffs?(part?-1:1):0,this.tops[part]);this.sections.set(part,s);
+      for(let k=0;k<s.bins;k++)s.slip[k]=Math.min(slip[k],s.maxDrop);
+      s.move(s.coarse,this.worn,this.rest);this.correctSkin(this.rest,this.restSeed,s.coarseIndices=Uint32Array.from(s.coarse,q=>q.o/3));
+      s.move(s.fine,this.fineWorn,this.fineRest);this.correctSkin(this.fineRest,this.fineSeed,s.fineIndices=Uint32Array.from(s.fine,q=>q.o/3));
+    }
+    if(this.shifted.some(Boolean)){ // as shiftPattern, all at once
+      for(let i=0;i<3*n;i++)this.rest[i]+=this.shifted[i];
+      applyRows(this.mid,this.shifted,this.disp1);applyRows(this.fine,this.disp1,this.disp2);
+      for(let i=0;i<this.fineRest.length;i++)this.fineRest[i]+=this.disp2[i];
+      this.correctSkin(this.fineRest,this.fineSeed,this.all);
+    }
+    this.seed.set(this.restSeed);this.lengthsAtRest();this.relink();
+    this.cuff=null;this.changedSection=null;this.reset();
+  }
+  unpress() {releasePressure(this.cuffPressure);this.cuffPressure=null;}
+  joinSeams(P,open=this.openSeams) {
+    for(const seam of this.fineSeams)if(!open.has(seam.side))for(const [a,b] of seam.pairs)for(let k=0;k<3;k++){
       const i=3*a+k,j=3*b+k;P[i]=P[j]=(P[i]+P[j])*.5;
     }
   }
@@ -348,7 +395,7 @@ export class Legwear {
   }
   fitOver(briefs,belt) {
     const under=briefs?.mesh.visible && briefs.state!=='detached' ? briefs:null;
-    const over=belt?.mesh.visible ? belt:null;
+    const over=belt?.mesh.visible && belt.state!=='detached' ? belt:null;
     const last=this.layering;
     if(last && last.under===under && last.over===over && last.a===under?.surfaceRevision &&
        last.b===over?.surfaceRevision && last.c===this.surfaceRevision)return false;
@@ -361,7 +408,7 @@ export class Legwear {
   redress() {
     if(this.layering?.over)this.layering.over.drawSurface(this.layering.over.finePos);
     this.layering=null;
-    this.state='worn';this.grabVertex=-1;this.tears=0;
+    this.state='worn';this.grabVertex=-1;this.tears=0;this.shifted.fill(0);
     this.damageFaces.clear();this.openSeams.clear();this.runs?.reset();this.drawRemainingFaces();
     if(this.mesh.material.side!==THREE.FrontSide){this.mesh.material.side=THREE.FrontSide;this.mesh.material.needsUpdate=true;}
     for(const s of this.sections.values())s.slip.fill(0);
@@ -459,7 +506,7 @@ export class Legwear {
   }
   shiftPattern(delta) {
     const r=this.rest,p=this.pos,q=this.prev;
-    for(let i=0;i<r.length;i++){r[i]+=delta[i];p[i]+=delta[i];q[i]+=delta[i];if(this.grabStart)this.grabStart[i]+=delta[i];}
+    for(let i=0;i<r.length;i++){r[i]+=delta[i];p[i]+=delta[i];q[i]+=delta[i];this.shifted[i]+=delta[i];if(this.grabStart)this.grabStart[i]+=delta[i];}
     applyRows(this.mid,delta,this.disp1);applyRows(this.fine,this.disp1,this.disp2);
     for(let i=0;i<this.fineRest.length;i++){this.fineRest[i]+=this.disp2[i];this.finePos[i]+=this.disp2[i];}
     this.correctSkin(this.fineRest,this.fineSeed,this.all);this.lengthsAtRest();this.dirty=true;
@@ -544,7 +591,7 @@ export class Legwear {
     if(this.hose){
       const limit=this.startedAtRim?.105:.155;
       if(len>limit && (!this.lastTear || len>this.lastTear+.065) && this.tearHose())this.lastTear=len;
-    }else if(this.briefs && this.state!=='detached'){
+    }else if(this.seams.length && this.state!=='detached'){
       if(this.state==='worn' && len>.184)this.openSide(Math.sign(this.worn[3*this.grabVertex])||1);
       if(this.state==='torn' && len>(this.grabState==='torn'?.19:.288))this.detach();
     }
@@ -554,8 +601,9 @@ export class Legwear {
     this.freeHand.set(this.pos[o]-this.grabStart[o],this.pos[o+1]-this.grabStart[o+1],this.pos[o+2]-this.grabStart[o+2]);
     this.freeAwake=true;this.quiet=0;
   }
+  // Briefs stay a loop round a leg until both sides are open; the belt is off its waist with one.
   detach() {
-    for(const seam of this.seams)this.openSide(seam.side);
+    if(this.briefs)for(const seam of this.seams)this.openSide(seam.side);
     this.state='detached';this.cuff=null;this.wearer=this.mesh.parent;this.mesh.material.side=THREE.DoubleSide;this.mesh.material.needsUpdate=true;
     this.mesh.updateWorldMatrix(true,false);this.toWearer=new THREE.Matrix4();this.fromWearer=new THREE.Matrix4();
     this.lastWearerMatrix=this.wearer.matrixWorld.clone();
@@ -782,5 +830,5 @@ export class Legwear {
   }
   // Where coarse vertex i is drawn (mesh-local), into out: the contact marker of a grip.
   drawnPoint(i,out) {return out.fromArray(this.pos,3*i).add(this.warpAt(i,this.tmp2??=new THREE.Vector3()));}
-  dispose() {releasePressure(this.cuffPressure);this.runs?.dispose();this.mesh.geometry.dispose();this.mesh.material.dispose();}
+  dispose() {this.unpress();this.runs?.dispose();this.mesh.geometry.dispose();this.mesh.material.dispose();}
 }

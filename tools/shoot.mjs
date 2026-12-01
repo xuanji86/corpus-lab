@@ -165,8 +165,33 @@ for (const [tone, hex] of [['light', '#f4dccb'], ['medium', '#e0b293'], ['dark',
     [`${tone}-ball-close`, desktop, aim(ball, 10, -72, .16)], [`${tone}-toes-stockings`, desktop, `${hose('sheer-stockings')}; ${view('feet', 'toes')}`, 800]);
 for (const s of ['standard', 'full', 'mature']) SOLE.push([`${s}-bare-sole`, desktop, `${pick('bodyStyles', s)}; ${hose('none')}; ${view('feet', 'sole')}`, 2500]);
 for (const [name, v] of [['short', -1], ['long', 1]]) SOLE.push([`legs-${name}-sole`, desktop, `${pick('bodyStyles', 'standard')}; __lab.setLegs({length:${v}}); ${view('feet', 'sole')}`, 2500]);
+// The navel:   node tools/shoot.mjs <url> <outDir> navel
+// A 20 cm frame (key and side light) on three tones, the three body styles, both ends of the body band,
+// the torso from the neck to the top of the thighs, and the same with briefs and pantyhose.
+const navel = `(()=>{const H=__lab.humanData,{uv,src}=H.render;let b=0,d=1e9;for(let r=0;r<src.length;r++){const e=(uv[2*r]-.3809)**2+(uv[2*r+1]-.5679)**2;if(e<d){d=e;b=src[r];}}return Array.from(H.base3.subarray(3*b,3*b+3));})()`;
+const bare = `${pick('hoseChoices', 'none')}; ${pick('briefChoices', 'none')}; __lab.bra.state!=="off" && __lab.bra.release()`;
+const torso = aim('[0,(L.leftShoulder.position[1]+.13+L.leftHip.position[1]-.1)/2,0]', 0, 0, 1.75);
+const NAVEL = [['setup', desktop, `${surf}; closePanel.click(); light(false); ${pick('bodyStyles', 'standard')}; click('#bands [data-v="32"]'); ${bare}`, 2500]];
+for (const [tone, hex] of [['light', '#f4dccb'], ['medium', '#e0b293'], ['dark', '#5c3b27']])
+  NAVEL.push([`${tone}-key`, desktop, `light(false); click('#skins [data-v="${hex}"]'); ` + aim(navel, 0, 4, .39), 1500], [`${tone}-side`, desktop, 'light(true)']);
+NAVEL.push(['user-view', desktop, `light(false); click('#skins [data-v="#f4dccb"]'); ` + torso, 1500]);
+for (const s of ['standard', 'full', 'mature']) NAVEL.push([`style-${s}`, desktop, `${pick('bodyStyles', s)}; click('#skins [data-v="#e0b293"]')`, 3000], [`style-${s}-close`, desktop, `${bare}; ` + aim(navel, 0, 4, .39)]);
+for (const band of ['32', '36']) NAVEL.push([`band-${band}`, desktop, `${pick('bodyStyles', 'standard')}`, 3000], [`band-${band}-close`, desktop, `click('#bands [data-v="${band}"]'); ${bare}; ` + aim(navel, 0, 4, .39), 2500]);
+NAVEL.push(['dressed-briefs-pantyhose', desktop, `${pick('briefChoices', 'sport-briefs')}; ${pick('hoseChoices', 'pantyhose-01')}; ` + aim(navel, 0, 4, .39), 2500], ['dressed-user-view', desktop, torso]);
+// The overall look (exposure, lights, backdrop):   node tools/shoot.mjs <url> <outDir> look
+// Both interfaces, the default outfit, the side light and strain, three skin tones, the darkest hosiery plain and netted.
+const tone = hex => `click('#skins [data-v="${hex}"]')`;
+const LOOK = [['ui-desktop', desktop, '', 1500], ['ui-phone', phone, 'click("[data-frame=full]"); click("[data-view=front]"); panelToggle.click()'],
+  ['full-front', desktop, 'closePanel.click(); click("[data-frame=full]"); click("[data-view=front]")'], ['lower-front', desktop, 'click("[data-frame=lower]")'],
+  ['detail', desktop, 'click("[data-frame=upper]"); click("[data-view=detail]")'], ['detail-sidelight', desktop, 'sideLight.click()'],
+  ['full-sidelight', desktop, 'click("[data-frame=full]"); click("[data-view=front]")'],
+  ['strain', desktop, 'sideLight.click(); click("[data-frame=upper]"); strainMode.click()'], ['upper-front', desktop, 'surfaceMode.click()']];
+for (const [name, hex] of [['light', '#f4dccb'], ['dark', '#5c3b27']])
+  LOOK.push([`${name}-full-front`, desktop, `${tone(hex)}; click("[data-frame=full]")`, 1500], [`${name}-detail`, desktop, 'click("[data-view=detail]")'], [`${name}-lower-front`, desktop, 'click("[data-frame=lower]"); click("[data-view=front]")']);
+LOOK.push(['black-hose-lower-front', desktop, `${tone('#e0b293')}; ${pick('hoseColors', '#22252a')}`, 1500],
+  ['black-fishnet-lower-front', desktop, pick('hosePattern', 'medium')], ['black-fishnet-thighs', desktop, aim(thighs, 0, -6, .75)]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC, sole: SOLE }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]

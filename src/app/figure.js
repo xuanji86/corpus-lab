@@ -90,7 +90,10 @@ function facesOf(verts) {
   return Uint32Array.from(l);
 }
 
-export function regenerate(newBody = false, preserveLower=false, sameUpper=false) {
+// newBody: H was replaced (a body style, band or leg change); sameUpper: only its legs changed.
+// What is worn changes only by the user's own choice (redress, chooseLower, setGarment, a bra size): a rebuild
+// fits whatever is worn to the new body and leaves a loose, removed, torn or detached garment as it is.
+export function regenerate(newBody = false, sameUpper=false) {
   const first = newBody || !human;
   notify('rebuild');
   invalidate();
@@ -138,8 +141,9 @@ export function regenerate(newBody = false, preserveLower=false, sameUpper=false
   live = { verts: Uint32Array.from(lv) }; live.faces = facesOf(live.verts);
   d3.fill(0);
   const matched=matchBraToBody();
-  if(sameUpper) bra?.useBody(H); // only the legs changed: the garment stays as it is
-  if(!bra || first && !sameUpper && !(preserveLower && bra.state==='off') || matched && bra.state!=='off') dressBra();
+  if(first) bra?.useBody(H); // the garment stays as it is; loose or off, it falls onto this body
+  // worn: on a new upper body, or in the newly measured size, it is put on again
+  if(!bra || bra.state==='on' && (first && !sameUpper || matched)) dressBra();
   else if(bra.state==='off') {
     supDisplay.fill(0);soft.setSupport(0,0,true);soft.place(body.matrixWorld);
   } else {
@@ -152,16 +156,17 @@ export function regenerate(newBody = false, preserveLower=false, sameUpper=false
   if (first) { react.rest = null; reflex.hipY = (H.landmarks.leftHip.position[1] + H.landmarks.rightHip.position[1]) / 2; }
   react.stale = true; // the soft tissue (and with it the picking proxy) and possibly the body were replaced
   notify('sizing');
-  if(first && preserveLower) {
-    for(const layer of legwear.values()) {
-      layer.H=H;
-      if(layer.hose) {layer.cuffRevision=(layer.cuffRevision??0)+1;syncHosePressure(layer);layer.update();}
-      else if(layer.briefs) {syncHosePressure(layer);layer.update();}
+  if (first) {
+    // The chosen lower wear is refitted as it is (Legwear.refit), in the order a first build dresses it; the
+    // pressure of each comes off the old skin before any presses the new one. What is not chosen is dropped.
+    const chosen = Object.values(lowerSelection).filter(id => id && H.lowerGarments[id]);
+    for (const [id, layer] of legwear) if (!chosen.includes(id)) { layer.mesh.removeFromParent(); layer.dispose(); legwear.delete(id); }
+    for (const layer of legwear.values()) layer.unpress();
+    for (const id of chosen) {
+      const layer = legwear.get(id);
+      if (!layer) { fitLower(id); continue; }
+      layer.refit(H, human.sup); syncHosePressure(layer); layer.update();
     }
-  } else if (first) {
-    for (const layer of legwear.values()) { layer.mesh.removeFromParent(); layer.dispose(); }
-    legwear.clear();
-    for (const id of Object.values(lowerSelection)) if (id && H.lowerGarments[id]) fitLower(id);
   }
 }
 
@@ -235,19 +240,17 @@ function applyGarmentSupport() {
 }
 
 // Rebuild the upper body after its rib cage (band) or style changed. The caller reframes the camera.
-function fitUpperBody(keepLower) {
+function fitUpperBody() {
   notify('release');H=withLegs(withBand(rawBody,params.band),params.legs); params.bodyStyle=rawBody.styleId;
   flush1.fill(0); skinGeo.attributes.aFlush.array.fill(0); skinGeo.attributes.aFlush.needsUpdate=true; flushing=0;
-  regenerate(true,keepLower);
+  regenerate(true);
 }
-// The lower body changed shape: the skin, its pull reaction and the lower wear are rebuilt on it. The
+// The lower body changed shape: the skin, its pull reaction and the lower wear are refitted to it. The
 // upper body is the same (or lifted with longer legs): the upper garment refits as for a breast slider.
 // The view hears 'reshaped' once the new body is drawn.
-// lazy: the lower wear is rebuilt from scratch (~150 of ~190 ms per step with stockings, and tears are
-// mended); give Legwear a refit that keeps its mesh, material and stencils if dragging must be smoother.
 function fitLegs() {
   notify('release');H=withLegs(withBand(rawBody,params.band),params.legs);
-  regenerate(true,false,true);notify('reshaped');
+  regenerate(true,true);notify('reshaped');
 }
 
 function dressBra() {
@@ -828,11 +831,11 @@ export function setParam(k, value) {
 }
 export function setShape(name) { Object.assign(params, SHAPES[name]); params.shape = name; rebuildQueued = true; }
 // Body band (rib cage) and body style rebuild the upper body at once.
-export function setBand(band) { params.band = band; fitUpperBody(true); }
+export function setBand(band) { params.band = band; fitUpperBody(); }
 // Lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1): rebuilt at the next frame.
 export function setLegs(values) { Object.assign(params.legs, values); legsQueued = true; }
 export const loadStyle = id => loadBodyStyle(rawBody, id);
-export function useStyle(next) { rawBody = next; fitUpperBody(false); }
+export function useStyle(next) { rawBody = next; fitUpperBody(); }
 
 export function setGarment(id) {
   if (params.garment === id && bra.state === 'on') return;
