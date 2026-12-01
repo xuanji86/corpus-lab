@@ -1040,8 +1040,7 @@ export function footFrame(P, floorY, ankleY, side) {
 // least 12 mm behind the shorter tip: a toe tucked in behind its neighbour hides its web from the outline), and
 // points: the forefoot's skin [along, lat, y].
 // null when the outline does not show five toes.
-// lazy: five toes or none; a foot whose outline shows another count gets no toe detail (skin.js) and no reinforced
-// toe (hosiery-material.js)
+// lazy: five toes or none; a foot whose outline shows another count gets no toe detail (skin.js)
 export function footToes(P, floorY, frame, side) {
   const [ox, oz] = frame.origin, [ax, az] = frame.axis, BIN = .001, LO = -.07, NB = 140, points = [];
   for (let i = 0; i < P.length; i += 3) if (side * P[i] > 0 && P[i + 1] < floorY + .045) {
