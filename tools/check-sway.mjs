@@ -6,7 +6,13 @@
 //     measured size in both stances;
 //   - each lower garment lies on the stance's skin: no fine vertex more than 1 mm under it, and as close to it as in
 //     the natural stance (median within 2× or 1 mm, p95 within 3 mm);
-//   - the skin's rest-space detail is the natural stance's.
+//   - the skin's rest-space detail is the natural stance's;
+//   - every stance of the page: the default outfit, pantyhose and the suspender belt refit to it as closely as to the
+//     natural stance; switching changes nothing worn; through all and back gives back the same figure; ?stance=<id>;
+//   - every arm pose (#arms): the arms hang by default; through all and back gives back the same figure, nothing worn
+//     changes; each upper garment fits the chest as with the arms hanging (band, support, size), no cloth deeper under the
+//     skin than 1.5 mm or than with the arms hanging, the straps as near the shoulders (p95 within 3 mm); each pose over
+//     the natural, S-shaped and crossed stances keeps the default outfit on the skin; ?arms=<id> with ?stance=.
 // Prints the switch and slider timings. Requires Node 22+ and a local Chrome.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -71,6 +77,20 @@ try {
         return { ...(where ? { where } : {}), under, median: +(1000 * gaps[gaps.length >> 1]).toFixed(2), p95: +(1000 * gaps[Math.floor(.95 * gaps.length)]).toFixed(2) };
       },
       bra: () => { const m = l.humanData; return { state: l.bra.state, band: l.bra.bandFit ?? null, support: Array.from(l.bra.support).map(v => +v.toFixed(6)), size: l.params.braBand + l.params.braCup }; },
+      // the upper garment's cloth on the drawn skin (the cloth is simulated in the world): how many of its vertices lie
+      // more than 1 mm under the skin, the deepest (mm), and how far the straps (the shoulder cloth) stand off it (median, p95, mm)
+      braOnSkin() {
+        const b = l.bra, H = l.humanData, S = l.lowerTissue.P3, N = l.lowerTissue.N3, B = b.G.bind, inv = new l.THREE.Matrix4().copy(l.body.matrixWorld).invert(), p = new l.THREE.Vector3(), straps = [];
+        let under = 0, deepest = 0;
+        for (let k = 0; k < b.n; k++) {
+          p.fromArray(b.pos, 3 * k).applyMatrix4(inv);
+          const v = closestSkinVertex(H, S, p.x, p.y, p.z, B[9 * k]), j = 3 * v, gap = (p.x - S[j]) * N[j] + (p.y - S[j + 1]) * N[j + 1] + (p.z - S[j + 2]) * N[j + 2];
+          if (gap < -.001) under++; deepest = Math.min(deepest, gap);
+          if (b.shoulder[k]) straps.push(gap);
+        }
+        straps.sort((x, y) => x - y);
+        return { under, deepest: +(1000 * deepest).toFixed(2), strapMedian: straps.length ? +(1000 * straps[straps.length >> 1]).toFixed(2) : 0, strapP95: straps.length ? +(1000 * straps[Math.floor(.95 * straps.length)]).toFixed(2) : 0 };
+      },
     };
   })(); 0`);
   await evaluate('sway.ready');
@@ -174,6 +194,62 @@ try {
       console.log(g.padEnd(16), id.padEnd(8), JSON.stringify(f));
       assert.ok(near(f, natural), `${id}: ${g} passes under the skin or stands off it (${JSON.stringify(f)}, natural ${JSON.stringify(natural)})`);
     }
+  }
+  // ---- the arm poses, a layer over every stance ---------------------------------------------------------------
+  const arms = await evaluate(`[...document.querySelectorAll('#arms [data-v]')].map(b => b.dataset.v)`);
+  assert.equal(arms[0], 'down', 'the arm chips must start with 垂手');
+  assert.equal(await evaluate('__lab.params.arms + "/" + document.querySelector("#arms [aria-pressed=true]")?.dataset.v'), 'down/down', 'the arms must hang by default');
+  // through every pose and back, the outfit as it is: the same figure, bit for bit; nothing worn changes. A new arm pose
+  // puts the worn bra on again: the figure is compared with one that came back from a pose before (the bra dressed at
+  // page load, before the tissue settled, lies within 5 µm of it)
+  await evaluate(`sway.stance('sway'); __lab.setArms('down'); 0`); await outfit('sport-briefs', 'sheer-stockings', 'none');
+  await evaluate(`__lab.setArms(${JSON.stringify(arms[1])}); sway.settle(); __lab.setArms('down'); 0`);
+  const armsHome = await evaluate('sway.settle(), JSON.stringify(sway.snap())'), armsWorn = await worn();
+  for (const id of arms) {
+    await pick('arms', id); await evaluate('sway.settle(); 0');
+    assert.equal(await evaluate('__lab.params.arms + "/" + document.querySelector("#arms [aria-pressed=true]")?.dataset.v'), id + '/' + id, id + ': the arm chip must switch to it');
+    assert.equal(await worn(), armsWorn, id + ': switching the arms must leave what is worn as it was');
+  }
+  await pick('arms', 'down'); await evaluate('sway.settle(); 0');
+  const armsBack = await evaluate(`sway.compare(JSON.parse(${JSON.stringify(armsHome)}), sway.snap())`);
+  console.log('through every arm pose and back:', JSON.stringify(armsBack));
+  assert.ok(armsBack.skin && armsBack.base0 && armsBack.support && armsBack.state && armsBack.bra < 1e-5 && Object.values(armsBack.lower).every(Boolean), 'every arm pose and back must give back the same figure. ' + JSON.stringify(armsBack));
+  // every upper garment on every pose: fitted to the same chest (band, support, size) as with the arms hanging, no cloth
+  // deeper under the skin than 1.5 mm (or than with the arms hanging: the sport top's band has one vertex 2.6 mm in either
+  // way), the straps on the shoulders (as near them as with the arms hanging, 3 mm to spare)
+  for (const g of ['triangle', 'bandeau', 'sport', 'classic', 'french', 'transparent', 'cotton-top']) {
+    let hanging = null, fit0 = null;
+    for (const id of arms) {
+      await evaluate(`__lab.setArms(${JSON.stringify(id)}); click('#garments [data-v="${g}"]'); __lab.tick(400, 1/120); 0`);
+      const fit = await evaluate('sway.braOnSkin()'), bra = await evaluate('sway.bra()');
+      hanging ??= bra; fit0 ??= fit;
+      console.log(g.padEnd(12), id.padEnd(7), JSON.stringify(fit), JSON.stringify(bra.support));
+      assert.deepEqual(bra, hanging, `${g} ${id}: the upper garment must fit the chest as with the arms hanging`);
+      assert.ok(fit.deepest >= Math.min(fit0.deepest, -1.5), `${g} ${id}: cloth under the skin (${JSON.stringify(fit)}, hanging ${JSON.stringify(fit0)})`);
+      assert.ok(fit.strapP95 <= fit0.strapP95 + 3, `${g} ${id}: the straps stand off the shoulders (${JSON.stringify(fit)}, hanging ${JSON.stringify(fit0)})`);
+    }
+  }
+  // each pose over three stances: the default outfit on the skin (as near it as with the arms hanging), the bra on it
+  await evaluate(`__lab.setArms('down'); click('#garments [data-v="triangle"]'); 0`); await outfit('sport-briefs', 'sheer-stockings', 'none');
+  for (const stance of ['natural', 'sway', 'cross']) {
+    await evaluate(`sway.stance(${JSON.stringify(stance)}); __lab.setArms('down'); __lab.tick(200, 1/120); 0`);
+    const hanging = {}; for (const g of ['sport-briefs', 'sheer-stockings']) hanging[g] = await evaluate(`sway.fit(${JSON.stringify(g)})`);
+    for (const id of arms.slice(1)) {
+      await evaluate(`__lab.setArms(${JSON.stringify(id)}); __lab.tick(200, 1/120); 0`);
+      const fits = {}; for (const g of ['sport-briefs', 'sheer-stockings']) fits[g] = await evaluate(`sway.fit(${JSON.stringify(g)})`);
+      const top = await evaluate('sway.braOnSkin()');
+      console.log(stance.padEnd(8), id.padEnd(7), JSON.stringify(fits), 'bra', JSON.stringify(top));
+      for (const [g, f] of Object.entries(fits)) assert.ok(near(f, hanging[g]), `${stance} ${id}: ${g} passes under the skin or stands off it`);
+      assert.ok(top.deepest >= -1.5, `${stance} ${id}: bra cloth under the skin (${JSON.stringify(top)})`);
+    }
+  }
+  await evaluate(`__lab.setArms('down'); 0`);
+  // ?arms=<id> opens in it, with ?stance= too
+  for (const id of arms) {
+    await call('Page.navigate', { url: url + (url.includes('?') ? '&' : '?') + 'arms=' + id + '&stance=cross' });
+    for (const end = Date.now() + 45000; !await evaluate('Boolean(window.__lab)');) { assert.ok(Date.now() < end, id + ': the page did not load'); await pause(100); }
+    await evaluate('stepScreen(); 0');
+    assert.equal(await evaluate(`__lab.params.arms + "/" + (__lab.humanData.arms ?? "down") + "/" + document.querySelector('#arms [aria-pressed=true]')?.dataset.v + "/" + __lab.params.stance`), `${id}/${id}/${id}/cross`, '?arms=' + id + '&stance=cross must open in them');
   }
   // ?stance=<id> opens in each
   for (const id of ids) {

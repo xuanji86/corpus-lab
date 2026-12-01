@@ -167,6 +167,7 @@ export function prepareHuman(j) {
   H.skinSeeds = new Map(j.pelvis?.skinSeeds);
   H.styleId = 'standard';
   H.stances = j.stances && j.reaction ? Object.fromEntries(Object.entries(j.stances).map(([id, a]) => [id, decodeStance(n0, a)])) : {};
+  H.armPoses = {}; for (const [id, a] of Object.entries(j.arms ?? {})) H.armPoses[id] = decodeArms(n0, a, null, H.armPoses);
   H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
   H.fullBody = Number.isFinite(j.feetY);
   H.floorY = H.fullBody ? j.feetY + SHIFT_Y : -.5;
@@ -392,6 +393,7 @@ export function applyBodyStyle(H, id, asset) {
       right:spreadPull(standard.reaction.idx.length,standard.reaction.rightAt,standard.reaction.right0,asset.reaction.pullRight)} : null;
   view.legAsset=view.reaction && standard.legAsset && asset.legShapes ? asset.legShapes.ends : null;
   view.stances=Object.fromEntries(Object.entries(standard.stances).filter(([id])=>asset.stances?.[id]).map(([id,base])=>[id,decodeStance(standard.n0,asset.stances[id],base)]));
+  view.armPoses={}; for (const [id,base] of Object.entries(standard.armPoses)) if (asset.arms?.[id] || base.from) view.armPoses[id]=decodeArms(standard.n0,asset.arms?.[id],base,view.armPoses);
   refineBase(view);
   setBodyMeasurements(view,asset,SHIFT_Y+vertical);
   return view;
@@ -563,16 +565,21 @@ export function withLegs(H, legs) {
 // the origin and moved by `shift` (x) and `lift` (y) (figure.js: the body transform). Each stance names its
 // feet ({left, right}: 'flat' on the floor or on the 'ball' of the foot) and the leg whose inner flesh gives
 // way where the legs come too near (give: 1 left, -1 right, 0 none).
-function decodeStance(n0, asset, base = null) {
+// Sparse level-0 offsets (tools/build-body.mjs: sparseFields) -> { idx, d (metres), ints, landmarks }; a style's
+// are differences from base's.
+function decodeOffsets(n0, asset, base) {
   const m = base ? base.idx.length : asset.idx.length, idx = base ? base.idx : new Uint32Array(m);
   if (!base) for (let k = 0, v = 0; k < m; k++) idx[k] = v += asset.idx[k];
-  const { label, feet, give } = base ?? asset;
-  if (asset.d.length !== 3 * m || idx[m - 1] >= n0 || !asset.d.every(Number.isFinite) || !Number.isFinite(asset.roll + asset.shift + asset.lift) ||
-      ![feet?.left, feet?.right].every(f => f === 'flat' || f === 'ball') || ![1, -1, 0].includes(give)) throw new Error('Invalid stance in body asset');
+  if (asset.d.length !== 3 * m || idx[m - 1] >= n0 || !asset.d.every(Number.isFinite)) throw new Error('Invalid offsets in body asset');
   const d = new Float32Array(3 * m);
   for (let o = 0; o < d.length; o++) d[o] = (asset.d[o] + (base ? base.ints[o] : 0)) * 1e-5;
   const landmarks = Object.fromEntries(Object.entries(asset.landmarks).map(([k, v]) => [k, v.map(x => x * 1e-5)]));
-  return { idx, d, ints: base ? null : asset.d, roll: asset.roll, shift: asset.shift, lift: asset.lift, landmarks, label, feet, give };
+  return { idx, d, ints: base ? null : asset.d, landmarks };
+}
+function decodeStance(n0, asset, base = null) {
+  const { label, feet, give } = base ?? asset;
+  if (!Number.isFinite(asset.roll + asset.shift + asset.lift) || ![feet?.left, feet?.right].every(f => f === 'flat' || f === 'ball') || ![1, -1, 0].includes(give)) throw new Error('Invalid stance in body asset');
+  return { ...decodeOffsets(n0, asset, base), roll: asset.roll, shift: asset.shift, lift: asset.lift, label, feet, give };
 }
 // The natural-stance body a view was derived from (itself for a natural view): sides and the rest frame of
 // the skin's detail are read from it.
@@ -782,6 +789,65 @@ export function withStance(H, stance) {
   return view;
 }
 
+// ---- the arm poses (tools/body-pose.mjs: ARMS; built by tools/build-body.mjs: armField) ------------------
+// A layer over any stance: 'down' (the arms hang as the stance has them) or a pose of body.json (H.armPoses, in
+// the page's order). A pose's offsets of a style (level 0, in the frame of the chest) move the arms it names (sides)
+// from the natural stance's hanging arms; the stance's own turn of those forearms is dropped. A one-arm pose may take
+// its arm from a pose of both (from: its id, decoded before it into poses).
+function decodeArms(n0, asset, base, poses) {
+  const { label, sides, from } = base ?? asset;
+  if (typeof label !== 'string' || typeof sides?.left !== 'boolean' || typeof sides?.right !== 'boolean' || from && !poses[from]) throw new Error('Invalid arm pose in body asset');
+  const offsets = from ? poses[from] : decodeOffsets(n0, asset, base);
+  return { idx: offsets.idx, d: offsets.d, ints: offsets.ints, landmarks: offsets.landmarks, label, sides, from };
+}
+// How far each level-0 vertex follows an arm pose (0..1): not at all where the breasts' tissue lies (the mobile
+// skin, level 1, and the vertices it is refined from), rising smoothly over six rings of neighbours from there. So the
+// tissue, its cup fit and the bra cups sit on the skin of the hanging arms, bit for bit (the tapes are read with
+// the arms hanging: buildBody).
+const armKeeps = new WeakMap(), ARM_RINGS = 6;
+function armKeep(style) {
+  if (armKeeps.has(style)) return armKeeps.get(style);
+  const { n0, n1, S1, mob1 } = style, m0 = new Uint8Array(n0), keep = new Float32Array(n0).fill(1);
+  for (let v = 0; v < n1; v++) if (mob1[v] > 0) for (let q = S1.rowStart[v]; q < S1.rowStart[v + 1]; q++) m0[S1.col[q]] = 1;
+  let ring = []; for (let v = 0; v < n0; v++) if (m0[v]) { keep[v] = 0; ring.push(v); }
+  for (let r = 1; r < ARM_RINGS; r++) {
+    const next = [];
+    for (const v of ring) for (let q = S1.rowStart[v]; q < S1.rowStart[v + 1]; q++) { const j = S1.col[q]; if (keep[j] === 1) { keep[j] = smooth(0, ARM_RINGS, r); next.push(j); } }
+    ring = next;
+  }
+  armKeeps.set(style, keep);
+  return keep;
+}
+// The body H (any stance, band and lower-body sliders) with the given arm pose; 'down' and a body without arm
+// poses give H itself. Cached per H and pose; shares the topology, bindings and caches keyed on them.
+const armViews = new WeakMap();
+export function withArms(H, arms) {
+  if (arms === 'down') return H;
+  const X = restOf(H), style = styleOf(X), A = style.armPoses?.[arms];
+  if (!A) { if (!Object.keys(style.armPoses ?? {}).length) return H; throw new Error('Unknown arm pose: ' + arms); }
+  let views = armViews.get(H); if (!views) armViews.set(H, views = new Map());
+  if (views.has(arms)) return views.get(arms);
+  // from the hanging arms of the body without the stance and the leg sliders, the uniform drop of a longer leg kept
+  const src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style), base0 = H.base0.slice(), S = style.base0;
+  for (let k = 0; k < A.idx.length; k++) {
+    const v = A.idx[k], o = 3 * v, w = keep[v]; if (!w || !(S[o] > 0 ? A.sides.left : A.sides.right)) continue;
+    base0[o] += w * (src.base0[o] + A.d[3 * k] - base0[o]);
+    base0[o + 1] += w * (src.base0[o + 1] - drop + A.d[3 * k + 1] - base0[o + 1]);
+    base0[o + 2] += w * (src.base0[o + 2] + A.d[3 * k + 2] - base0[o + 2]);
+  }
+  const marks = {};
+  for (const [name, d] of Object.entries(A.landmarks)) if (name.startsWith('left') ? A.sides.left : A.sides.right) marks[name] = src.landmarks[name].position.map((x, c) => x + d[c] - (c === 1 ? drop : 0));
+  const landmarks = { ...H.landmarks };
+  for (const [name, position] of Object.entries(marks)) landmarks[name] = { vertex: H.landmarks[name].vertex, position };
+  const view = { ...H, base0, natural: X, arms, armsDown: H, landmarks };
+  refineBase(view);
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
+  view.bounds = { min, max, height: max[1] - min[1] };
+  views.set(arms, view);
+  return view;
+}
+
 export async function loadBodyStyle(H, id) {
   const standard=H.standard;
   if (id==='standard') return standard;
@@ -962,13 +1028,16 @@ function glandRoots(H) {
   rootFrames.set(H,frames);return frames;
 }
 
-// Everything the simulation and the renderer need for one set of slider values.
+// Everything the simulation and the renderer need for one set of slider values. A body with an arm pose
+// (withArms) is sized and measured with its arms hanging (H.armsDown), as a tape is read: the cup's scale, the
+// chest wall and the measurements are that body's; its breasts are the same skin (withArms holds them).
 export function buildBody(H, p) {
-  const ref=cupReference(H,()=>shape0(H,weights(p,'flat')),refine);
+  const M=H.armsDown??H, down=M===H?null:buildBody(M,p);
+  const ref=cupReference(M,()=>shape0(M,weights(p,'flat')),refine);
   const rawN=shape0(H,weights(p,'natural')),rawS=shape0(H,weights(p,'supported'));
   const active0=H.cupVertices0;
   const roundness=smooth(.40,.80,p.upper)*(1-smooth(.15,.50,p.sag));
-  const frames=roundness?glandRoots(H):null;
+  const frames=roundness?glandRoots(M):null;
   const bake=(raw,scale,turn)=>{
     const P=raw.slice();applyCupScale(P,ref.wall0,scale,active0);
     if(frames){
@@ -997,7 +1066,7 @@ export function buildBody(H, p) {
     return P;
   };
   const key=[p.size,p.spacing,p.turn,p.sag,p.upper,p.point].join('/');
-  let fit=ref.known.get(key),nat;
+  let fit=down?{scale:down.scale,measurements:down.measurements}:ref.known.get(key),nat;
   if(!fit){
     const solve=solveCup(H,ref,p.size,scale=>refine(H,bake(rawN,scale,p.turn),false).p1);
     let scale=solve.scale,slope=solve.slope,lastScale,lastDiff,measurements;
@@ -1022,7 +1091,7 @@ export function buildBody(H, p) {
   // lax: how loose the envelope is. Tissue that has dropped and emptied its upper pole hangs from stretched skin.
   const lax = clamp(.75 * p.sag + .25 * (1 - p.upper), 0, 1);
   const sim = { n: n1, restN: nat.p1, restS: sup.p1, base: flat.p1, baseN, mob, side, lax, edges, tris, origin, tip: H.tip, areola: p.areola === undefined ? 0 : areolaRadius(p) };
-  return { sim, nat, sup, flat, measurements };
+  return { sim, nat, sup, flat, measurements, scale: fit.scale };
 }
 
 // The chest wall, its normals and the simulation topology are shared by every

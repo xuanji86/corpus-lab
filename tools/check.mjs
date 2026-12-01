@@ -9,15 +9,16 @@
 import { spawn } from 'node:child_process';
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { STANCES } from './body-pose.mjs';
+import { STANCES, ARMS } from './body-pose.mjs';
 
 const U = process.env.LAB_URL ?? 'http://localhost:5178/', N = U + '?stance=natural';
 // name → what runs; the name is what a word on the command line is matched against. Long ones first.
 const each = (flags, url, tag) => flags.map(f => [`interaction --${f} ${tag}`, `check-interaction.mjs ${url} --${f}`]);
 const SETS = {
   node: [
-    // a stance each: together they take longer than all the rest
-    ...Object.keys(STANCES).map(s => [`stance ${s}`, `check-stance.mjs ${s}`]), ['legs', 'check-legs.mjs'], ['body-styles', 'check-body-styles.mjs'],
+    // a stance and an arm pose each: together they take longer than all the rest
+    ...Object.keys(STANCES).map(s => [`stance ${s}`, `check-stance.mjs ${s}`]), ...Object.keys(ARMS).map(a => [`arms ${a}`, `check-arms.mjs ${a}`]),
+    ['legs', 'check-legs.mjs'], ['body-styles', 'check-body-styles.mjs'],
     ['lower-tissue', 'check-lower-tissue.mjs'], ['cup-sizes', 'check-cup-sizes.mjs'], ['cup-contact', 'check-cup-contact.mjs'],
     ['physics', 'check-physics.mjs'], ['cloth', 'check-cloth.mjs'], ['areola', 'check-areola.mjs'],
     ['geometry', 'check-geometry.mjs'], ['shared-hand', 'check-shared-hand.mjs'], ['hand-contact', 'check-hand-contact.mjs'],

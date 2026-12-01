@@ -5,7 +5,7 @@
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { execFileSync } from 'node:child_process'; import os from 'node:os';
 import { graftPelvis } from './build-pelvis.mjs';
-import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES } from './body-pose.mjs';
+import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES, ARMS, armPose, armOf } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
 import { catmullClark, applyRows } from '../src/subdiv.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
@@ -666,6 +666,7 @@ const fits=new Map(), fitRest=new Map(); // the stance's leg fits (endFit, below
 let surface1=null;
 export const SWAY_TAPER=[.08,.18]; // the lowest cage vertex the mobile breast skin is refined from lies at .1826
 let swaySurface=null, packedAdjacency=null;
+const packedNeighbours=()=>packedAdjacency??=(()=>{const a=Array.from({length:P.length},()=>[]);for(const f of faces)f.forEach((u,k)=>{const v=f[(k+1)%f.length];if(!a[u].includes(v)){a[u].push(v);a[v].push(u);}});return a;})();
 const solveRoot=(f,a,b,tol,steps=24)=>{ // Illinois regula falsi on a bracket; returns the last x tried
   let fa=f(a),fb=f(b),side=0,x=a;
   if(fa*fb>0)return Math.abs(fa)<Math.abs(fb)?(f(a),a):(f(b),b);
@@ -705,8 +706,7 @@ function stanceField(id,def) {
     }
     if(p.press){ // the giving thigh's flesh flattens against the other one
       const rows=Array.from({length:n},(_,i)=>[L[3*i],L[3*i+1],L[3*i+2]]);
-      packedAdjacency??=(()=>{const a=Array.from({length:P.length},()=>[]);for(const f of faces)f.forEach((u,k)=>{const v=f[(k+1)%f.length];if(!a[u].includes(v)){a[u].push(v);a[v].push(u);}});return a;})();
-      pressOut(rows,faces,i=>give*leg[i]>.6?1:0,i=>give*leg[i]< -.6,{clear:p.press,reach:.03,adjacency:packedAdjacency});
+      pressOut(rows,faces,i=>give*leg[i]>.6?1:0,i=>give*leg[i]< -.6,{clear:p.press,reach:.03,adjacency:packedNeighbours()});
       rows.forEach((r,i)=>{L[3*i]=r[0];L[3*i+1]=r[1];L[3*i+2]=r[2];});
     }
     for(let i=0;i<n;i++){const x=L[3*i],y=L[3*i+1]-feet;W[3*i]=c*x-s*y;W[3*i+1]=s*x+c*y+feet;W[3*i+2]=L[3*i+2];}
@@ -770,17 +770,71 @@ function stanceField(id,def) {
     lowMm:{L:1000*(e.low.L-ground),R:1000*(e.low.R-ground)}};
   return {d:Float64Array.from(e.L,(v,i)=>fade[Math.floor(i/3)]?v-N[i]:0),roll,shift,lift,landmarks,solved:{...p},metrics};
 }
-// Shipped sparse: the vertices the stance moves (any style), standard offsets, a style's as differences; with
-// the feet and the giving leg the runtime needs (src/human.js: withStance). fields: {style id: stanceField}.
-function stanceAsset(stance,fields) {
-  const def=STANCES[stance], q=v=>Math.round(v*1e5), n=P.length, used=[];
+// Offsets shipped sparse (integers, 10 µm): the vertices they move on any style (gaps between vertex numbers),
+// per style its marker offsets and its offsets (a style's as differences from the standard ones).
+// fields: {style id: {d, landmarks}}.
+function sparseFields(fields) {
+  const q=v=>Math.round(v*1e5), n=P.length, used=[];
   for(let i=0;i<n;i++)if(bodyStyleIds.some(id=>[0,1,2].some(k=>q(fields[id].d[3*i+k]))))used.push(i);
   const ints=id=>used.flatMap(i=>[0,1,2].map(k=>q(fields[id].d[3*i+k])));
   const standard=ints('standard');
+  return {idx:used.map((v,k)=>k?v-used[k-1]:v),landmarks:id=>Object.fromEntries(Object.entries(fields[id].landmarks).map(([k,v])=>[k,v.map(x=>q(x))])),
+    d:id=>id==='standard'?standard:ints(id).map((v,j)=>v-standard[j])};
+}
+// A stance, with the feet and the giving leg the runtime needs (src/human.js: withStance). fields: {style id: stanceField}.
+function stanceAsset(stance,fields) {
+  const def=STANCES[stance], sparse=sparseFields(fields);
   const of=id=>{const s=fields[id];return {roll:+s.roll.toFixed(6),shift:+s.shift.toFixed(5),lift:+s.lift.toFixed(5),
-    landmarks:Object.fromEntries(Object.entries(s.landmarks).map(([k,v])=>[k,v.map(x=>q(x))])),solved:s.solved,
-    d:id==='standard'?standard:ints(id).map((v,j)=>v-standard[j])};};
-  return {idx:used.map((v,k)=>k?v-used[k-1]:v),feet:{left:def.feet.L,right:def.feet.R},give:def.give==='L'?1:def.give==='R'?-1:0,of};
+    landmarks:sparse.landmarks(id),solved:s.solved,d:sparse.d(id)};};
+  return {idx:sparse.idx,feet:{left:def.feet.L,right:def.feet.R},give:def.give==='L'?1:def.give==='R'?-1:0,of};
+}
+// Delta mush (Mancewicz et al. 2014) of the shoulder: where the arm's weight blends into the trunk (and three rings
+// round it), the skinned pose is smoothed and the rest's own relief laid back on in the smoothed surface's frame. Linear
+// blend skinning folds the neck root, the armpit and the deltoid as the arm rises; this keeps their volume. R, Q: packed
+// rest and posed positions (metres); returns Q mushed.
+// lazy: uniform Laplacian, MUSH_STEPS halvings toward the ring mean, the frame's tangent from the first neighbour.
+const MUSH_STEPS=12;
+function mushShoulders(R,Q) {
+  const n=R.length/3, adj=packedNeighbours(), region=Uint8Array.from(arm,w=>w>.02&&w<.98?1:0);
+  for(let r=0;r<3;r++){const grown=region.slice();for(let i=0;i<n;i++)if(!region[i]&&adj[i].some(j=>region[j]))grown[i]=1;region.set(grown);}
+  const smoothed=X=>{let A=X.slice();for(let k=0;k<MUSH_STEPS;k++){const B=A.slice();for(let i=0;i<n;i++){if(!region[i])continue;const o=3*i,a=adj[i];for(let c=0;c<3;c++){let s=0;for(const j of a)s+=A[3*j+c];B[o+c]=.5*A[o+c]+.5*s/a.length;}}A=B;}return A;};
+  const normals=X=>{const N=new Float64Array(3*n);for(const f of faces)for(let k=1;k+1<f.length;k++){const a=3*f[0],b=3*f[k],c=3*f[k+1];
+    const u=[X[b]-X[a],X[b+1]-X[a+1],X[b+2]-X[a+2]],v=[X[c]-X[a],X[c+1]-X[a+1],X[c+2]-X[a+2]],m=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+    for(const o of [a,b,c])for(let q=0;q<3;q++)N[o+q]+=m[q];}return N;};
+  const frame=(X,N,i)=>{ // tangent, bitangent, normal at vertex i
+    const o=3*i,l=Math.hypot(N[o],N[o+1],N[o+2])||1,nn=[N[o]/l,N[o+1]/l,N[o+2]/l],j=3*adj[i][0];
+    let t=[X[j]-X[o],X[j+1]-X[o+1],X[j+2]-X[o+2]];const d=t[0]*nn[0]+t[1]*nn[1]+t[2]*nn[2];t=t.map((x,q)=>x-d*nn[q]);const lt=Math.hypot(...t)||1;t=t.map(x=>x/lt);
+    return [t,[nn[1]*t[2]-nn[2]*t[1],nn[2]*t[0]-nn[0]*t[2],nn[0]*t[1]-nn[1]*t[0]],nn];
+  };
+  const Rs=smoothed(R),Qs=smoothed(Q),NR=normals(Rs),NQ=normals(Qs),out=Q.slice();
+  for(let i=0;i<n;i++){
+    if(!region[i])continue;
+    const o=3*i,F=frame(Rs,NR,i),G=frame(Qs,NQ,i),local=F.map(e=>e[0]*(R[o]-Rs[o])+e[1]*(R[o+1]-Rs[o+1])+e[2]*(R[o+2]-Rs[o+2]));
+    for(let c=0;c<3;c++)out[o+c]=Qs[o+c]+local[0]*G[0][c]+local[1]*G[1][c]+local[2]*G[2][c];
+  }
+  return out;
+}
+// One arm pose of the table (body-pose.mjs: ARMS) on one body style: the offsets of what it moves from the style's
+// natural stance (metres; the shoulder mushed) and of the elbow and wrist markers.
+function armField(id,def) {
+  const profile=profiles[id], N=bodyPositions(id), n=N.length/3, pts=adult(profile,armPose(def)), Q=pack(pts,morph(profile)), natural=adult(profile);
+  const M=mushShoulders(N,Float64Array.from({length:3*n},(_,o)=>Q[Math.floor(o/3)][o%3]*SCALE));
+  const d=new Float64Array(3*n);for(let o=0;o<3*n;o++)d[o]=M[o]-N[o];
+  const landmarks={};
+  for(const [name,bone] of Object.entries(LANDMARK_BONES)){
+    const v=joint(pts,bone+'____head').map((x,k)=>(x-joint(natural,bone+'____head')[k])*SCALE);
+    if(v.some(x=>Math.abs(x)>=5e-6))landmarks[name]=v;
+  }
+  return {d,landmarks};
+}
+// What the runtime needs of a pose besides its offsets (src/human.js: decodeArms): per arm whether it moves.
+function armMeta(arms) {
+  const def=ARMS[arms];
+  return {label:def.label,sides:{left:Boolean(armOf(def,'L')),right:Boolean(armOf(def,'R'))},...(def.from?{from:def.from}:{})};
+}
+function armAsset(arms,fields) {
+  const sparse=sparseFields(fields);
+  return {...armMeta(arms),idx:sparse.idx,of:id=>({landmarks:sparse.landmarks(id),d:sparse.d(id)})};
 }
 for(const [id,profile]of Object.entries(profiles)) {
   if(id==='standard')continue;
@@ -878,10 +932,10 @@ const file = path.join(here, '..', 'public', 'body.json');
   const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
-export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset };
+export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset, armField };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
-  // The stances (body-pose.mjs: STANCES, in the page's order): body.json carries each one's support, labels and
+  // The stances and the arm poses (body-pose.mjs: STANCES, ARMS, in the page's order): body.json carries each one's support, labels and
   // standard offsets, a style file its own as differences.
   // lazy: every stance ships in body.json and the style files (about 0.26 MB a stance); load the ones not
   // chosen on demand if the list grows.
@@ -893,6 +947,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
     out.stances[stance]={label:def.label,idx:asset.idx,feet:asset.feet,give:asset.give,...asset.of('standard')};
     for (const [,data] of styleFiles) data.stances[stance]=asset.of(data.id);
     stanceLog.push(`${stance} support ${asset.idx.length} vertices, ${(JSON.stringify(out.stances[stance]).length/1024).toFixed(0)} KB + styles ${styleFiles.map(([,data])=>(JSON.stringify(data.stances[stance]).length/1024).toFixed(0)).join(' / ')} KB`);
+  }
+  // The arm poses (body-pose.mjs: ARMS, in the page's order), shipped as the stances are; a one-arm pose that takes its
+  // arm from a pose of both ships no offsets of its own.
+  // lazy: every arm pose ships in body.json and the style files (about 0.95 MB in all); load the ones not chosen on
+  // demand if the list grows.
+  out.arms={}; for (const [,data] of styleFiles) data.arms={};
+  for (const [arms,def] of Object.entries(ARMS)) {
+    if (def.from) { out.arms[arms]=armMeta(arms); continue; }
+    const asset=armAsset(arms,Object.fromEntries(bodyStyleIds.map(id=>[id,armField(id,def)])));
+    out.arms[arms]={label:asset.label,sides:asset.sides,idx:asset.idx,...asset.of('standard')};
+    for (const [,data] of styleFiles) data.arms[arms]=asset.of(data.id);
+    stanceLog.push(`arms ${arms} support ${asset.idx.length} vertices, ${(JSON.stringify(out.arms[arms]).length/1024).toFixed(0)} KB + styles ${styleFiles.map(([,data])=>(JSON.stringify(data.arms[arms]).length/1024).toFixed(0)).join(' / ')} KB`);
   }
   // The standard ends ship in body.json; a style file stores its own as differences from them
   // (they differ mainly where the stance makes room differently).

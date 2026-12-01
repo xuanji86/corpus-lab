@@ -65,7 +65,7 @@ function updateSizing() {
 }
 export function syncUI(sliders = true) {
   updateSizing();
-  for (const [group,value] of [['bodyStyles',figure.H.styleId],['stances',params.stance],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
+  for (const [group,value] of [['bodyStyles',figure.H.styleId],['stances',params.stance],['arms',params.arms],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
     for (const b of document.querySelectorAll('#'+group+' [data-v]')) b.setAttribute('aria-pressed',b.dataset.v===value);
   }
   for (const b of document.querySelectorAll('#garments .chip')) b.setAttribute('aria-pressed', b.dataset.v === params.garment);
@@ -139,6 +139,7 @@ async function switchBody(id) {
 }
 chips($('bodyStyles'), Object.fromEntries(Object.entries(figure.H.bodyStyles).map(([id,s])=>[id,s.label])), switchBody);
 chips($('stances'), Object.fromEntries(figure.stanceIds.map(id => [id, id === 'natural' ? '自然' : figure.rawBody.stances[id].label])), k => figure.setStance(k));
+chips($('arms'), Object.fromEntries(figure.armIds.map(id => [id, id === 'down' ? '垂手' : figure.rawBody.armPoses[id].label])), k => figure.setArms(k));
 chips($('legPresets'), LEG_NAMES, k => figure.setLegs(LEG_PRESETS[k]));
 for (const input of document.querySelectorAll('#panel input[type=range][data-leg]')) {
   input.oninput = () => { figure.setLegs({ [input.dataset.leg]: +input.value }); syncUI(false); };

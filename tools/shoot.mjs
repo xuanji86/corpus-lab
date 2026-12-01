@@ -263,8 +263,26 @@ for (const s of ['natural', 'sway', 'wide', 'tiptoe', 'cross', 'stride']) STANCE
   [`${s}-lower`, desktop, aimAt(lowerCentre, 25, 2, 2.3)], [`${s}-lower-back`, desktop, aimAt(lowerCentre, 200, 2, 2.3)],
   [`${s}-fullest-front`, desktop, `__lab.setLegs(${fullest}); ` + later(aimAt(centre, 0, 2, 3.9), 1000), 1500], [`${s}-fullest-lower`, desktop, aimAt(lowerCentre, 25, 2, 2.3)]);
 STANCES.push(['ui-phone-stances', phone, `__lab.setLegs(${plain}); document.body.classList.contains("panel-closed") && panelToggle.click(); click("[data-tab=build]"); document.getElementById("stances").scrollIntoView()`, 1500]);
+// Every arm pose:   node tools/shoot.mjs <url> <outDir> arms [prefix...]
+// Each in the default outfit and the S-shaped stance from four sides, the upper body and the hand it moves up close (from
+// two sides), then over the natural stance and the crossed legs (front and three-quarter); the panel on a phone.
+const ARM_SHOTS = [];
+const upperCentre = '[0,L.leftShoulder.position[1]-.12,0]';
+// the hand each pose moves: [wrist, metres up to the hand's middle, the two yaws of its close-ups]
+const HANDS = { down: ['leftWrist', -.07, [0, 90]], vee: ['leftWrist', .06, [0, 90]], up: ['leftWrist', .06, [0, 90]], raise: ['rightWrist', .06, [0, -90]] };
+const handAt = a => `L.${HANDS[a][0]}.position.map((v,i)=>v+(i===1?${HANDS[a][1]}:0))`;
+// the whole figure, the raised hands too
+const figure = '[0,(Math.max(L.leftWrist.position[1],L.rightWrist.position[1],L.leftShoulder.position[1])+.1+__lab.humanData.floorY)/2,0]';
+const whole = (yaw, pitch) => aimAt(figure, yaw, pitch, 4.6);
+for (const a of Object.keys(HANDS)) ARM_SHOTS.push(
+  [`${a}-front`, desktop, `${pick('bodyStyles', 'standard')}; __lab.setLegs(${plain}); ${stanceOf('sway')}; click('#arms [data-v="${a}"]'); __lab.tick(2, 1/120); ${outfit0}; document.body.classList.contains("panel-closed") || closePanel.click(); click("[data-frame=full]"); ` + later(whole(0, 2), 1500), 2000],
+  [`${a}-side`, desktop, whole(90, 2)], [`${a}-back`, desktop, whole(180, 2)], [`${a}-three-quarter`, desktop, whole(35, 4)],
+  [`${a}-upper`, desktop, aimAt(upperCentre, 30, 4, 1.5)],
+  ...HANDS[a][2].map((yaw, k) => [`${a}-hand-${k + 1}`, desktop, aimAt(handAt(a), yaw, 5, .45)]),
+  ...['natural', 'cross'].flatMap(s => [[`${a}-${s}-front`, desktop, `${stanceOf(s)}; ` + later(whole(0, 2), 1000), 1500], [`${a}-${s}-three-quarter`, desktop, whole(35, 4)]]));
+ARM_SHOTS.push(['ui-phone-arms', phone, `document.body.classList.contains("panel-closed") && panelToggle.click(); click("[data-tab=build]"); document.getElementById("arms").scrollIntoView({block:"center"})`, 1500]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, stance: STANCE, stances: STANCES, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, stance: STANCE, stances: STANCES, arms: ARM_SHOTS, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]

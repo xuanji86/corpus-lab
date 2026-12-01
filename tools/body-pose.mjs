@@ -285,3 +285,31 @@ export function poseVertices(points, rig, pose) {
   if(hasPose('root'))visit(points,'root',IDENTITY);
   return heads;
 }
+
+// The arm poses besides the hanging arms (the runtime's 'down'), in the order the page offers them: a layer of
+// their own over any stance (src/human.js: withArms), posed in the frame of the chest. The build bakes each per
+// body style (tools/build-body.mjs: armField); the runtime holds the breasts' skin still, so the tapes, the cup fit
+// and the sizes stay those of the hanging arms. Each entry has a label (the name on the page) and, per arm it moves
+// (L, R; an arm it leaves hangs as the stance has it), {raise: {off, fwd, bend, bfwd, tw, droop}}: the arm raised
+// (raisedArm), the elbow soft, the wrist dropped. The right arm's angles are those of a left arm, mirrored. Or `from`:
+// a pose of both arms whose arms `sides` this one takes (its offsets are shared).
+// lazy: the upper arm stays within about 150 degrees of hanging (MakeHuman's skinning crushes the shoulder beyond
+// 125 degrees: the build smooths the shoulder, tools/build-body.mjs: mushShoulders); overhead needs corrective shapes.
+const DEG=Math.PI/180;
+// the upper arm `off` degrees from hanging, the elbow `back` degrees behind the coronal plane (out to the side)
+const upperArm=(off,back)=>[Math.sin(off*DEG)*Math.cos(back*DEG),-Math.cos(off*DEG),-Math.sin(off*DEG)*Math.sin(back*DEG)];
+// off, fwd: the upper arm from hanging and turned forward about the vertical (its angle to the coronal plane is
+// asin(sin off sin fwd)); bend, bfwd: the forearm turned that much further up and forward (the elbow soft); tw: the
+// forearm's twist; droop: the wrist's flexion; the fingers keep the hanging hand's curl
+const raisedArm=p=>[
+  {bone:'upperarm01.L',to:'lowerarm01.L',aim:upperArm(p.off,-p.fwd)},{bone:'lowerarm01.L',to:'wrist.L',aim:upperArm(p.off+p.bend,-p.fwd-p.bfwd)},
+  {bone:'lowerarm01.L',twist:p.tw/2},{bone:'lowerarm02.L',twist:p.tw/2},{bone:'wrist.L',curl:p.droop}];
+const VEE={off:125,fwd:14.5,bend:16,bfwd:14,tw:-30,droop:16}, UP={off:150,fwd:22.4,bend:20,bfwd:14,tw:-30,droop:16};
+export const ARMS={
+  vee:{label:'斜上举',L:{raise:VEE},R:{raise:VEE}},
+  up:{label:'上举',L:{raise:UP},R:{raise:UP}},
+  raise:{label:'单臂举',from:'vee',sides:['R']},
+};
+// one arm of a pose (its own, or the one it takes `from`), null if it hangs
+export const armOf=(def,side)=>def.from?(def.sides.includes(side)?ARMS[def.from][side]:null):def[side]??null;
+export const armPose=def=>['L','R'].flatMap(side=>{const arm=armOf(def,side);if(!arm)return [];const e=raisedArm(arm.raise);return side==='L'?e:e.map(mirror);});
