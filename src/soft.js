@@ -431,14 +431,23 @@ export class Soft {
         for (let j = 0; j < list.length; j++) { const o = 3 * list[j]; if (w[j] === 1) press = Math.min(press, (F[o] - P[o]) * n.x + (F[o + 1] - P[o + 1]) * n.y + (F[o + 2] - P[o + 2]) * n.z); }
         for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = press * w[j]; P[o] += k * n.x; P[o + 1] += k * n.y; P[o + 2] += k * n.z; }
       }
-      // The chest wall and the midline move it as one too, by the largest correction they make on it (they push
-      // one way, so the piece does not hop between vertices); the fingertips then keep their room one by one.
+      // The chest wall and the midline move it as one too: by the smallest shift that gives every vertex of it
+      // the room they would give it one by one (Dykstra's projections onto those half-spaces). That shift
+      // changes smoothly as the tissue does; taking the largest single push instead lets the piece hop between
+      // two vertices step after step. The fingertips then keep their room one by one.
+      // lazy: 50 sweeps (check-areola reads the same at 200; 20 is short in the medial pulls); a small exact QP if a grip needs more
       for (const i of list) { const o = 3 * i; F[o] = P[o]; F[o + 1] = P[o + 1]; F[o + 2] = P[o + 2]; }
       this.contacts(e, this.pressureMobility, false, false);
-      let most = 0, cx = 0, cy = 0, cz = 0;
-      for (let j = 0; j < list.length; j++) { if (w[j] < 1) continue; const o = 3 * list[j], x = P[o] - F[o], y = P[o + 1] - F[o + 1], z = P[o + 2] - F[o + 2], d = x * x + y * y + z * z; if (d > most) { most = d; cx = x; cy = y; cz = z; } }
-      if (most > 0) {
-        for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = w[j]; P[o] = F[o] + k * cx; P[o + 1] = F[o + 1] + k * cy; P[o + 2] = F[o + 2] + k * cz; }
+      let tx = 0, ty = 0, tz = 0; const Q = new Float64Array(3 * list.length);
+      for (let sweep = 0; sweep < 50; sweep++) for (let j = 0; j < list.length; j++) {
+        if (w[j] < 1) continue;
+        const o = 3 * list[j], x = P[o] - F[o], y = P[o + 1] - F[o + 1], z = P[o + 2] - F[o + 2], l = Math.hypot(x, y, z);
+        if (l < 1e-7) continue;
+        const q = 3 * j, yx = tx + Q[q], yy = ty + Q[q + 1], yz = tz + Q[q + 2], short = Math.max(0, l - (yx * x + yy * y + yz * z) / l);
+        tx = yx + short * x / l; ty = yy + short * y / l; tz = yz + short * z / l; Q[q] = yx - tx; Q[q + 1] = yy - ty; Q[q + 2] = yz - tz;
+      }
+      if (tx || ty || tz) {
+        for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = w[j]; P[o] = F[o] + k * tx; P[o + 1] = F[o + 1] + k * ty; P[o + 2] = F[o + 2] + k * tz; }
         this.contacts(e, this.pressureMobility, false);
       }
       // what that moved of the tissue's volume comes back over the free surface; the piece rises on it as one
