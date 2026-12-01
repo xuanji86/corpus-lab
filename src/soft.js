@@ -37,6 +37,12 @@ export class Soft {
     this.lists = { 1: this.active.filter(i => g.side[i] === 1), [-1]: this.active.filter(i => g.side[i] === -1) }; this.knot = null;
     if (g.areola) { this.knot = {}; for (const sd of [1, -1]) { const t = 3 * g.tip[sd], R = g.restN;
       this.knot[sd] = this.lists[sd].filter(i => Math.hypot(R[3 * i] - R[t], R[3 * i + 1] - R[t + 1], R[3 * i + 2] - R[t + 2]) < g.areola); } }
+    // Under a hand the nipple and areola stay one firm piece: carried and tilted, barely stretched (step).
+    // nac[side]: the areola and a rim around it, weight 1 within NAC_CORE radii fading out by NAC_RIM.
+    this.nac = null; this.nacW = null; // nacW: the same weight per vertex
+    if (g.areola) { this.nac = {}; this.nacW = new Float32Array(n); for (const sd of [1, -1]) { const t = 3 * g.tip[sd], R = g.restN, list = [], w = [];
+      for (const i of this.lists[sd]) { const d = Math.hypot(R[3 * i] - R[t], R[3 * i + 1] - R[t + 1], R[3 * i + 2] - R[t + 2]); if (d < NAC_RIM * g.areola) { list.push(i); w.push(this.nacW[i] = 1 - smoothstep(NAC_CORE * g.areola, NAC_RIM * g.areola, d)); } }
+      this.nac[sd] = { list: Uint32Array.from(list), w: Float32Array.from(w) }; } }
     this.grip = new Float32Array(n);
     this.pressureMobility = new Float32Array(n);
     // skin between each point and where it is fixed to the chest (shortest way over the surface): what there is to stretch
@@ -143,8 +149,11 @@ export class Soft {
           if (Math.abs(along) < .2*span || facing < -.25 || .76*facing + sign*.65*lateral < .12) continue;
           const depth = x*n.x + y*n.y + z*n.z;
           const across2 = Math.max(0, x*x+y*y+z*z - along*along - depth*depth);
-          const score = (Math.hypot(along,depth)-span)**2 + 2*across2 + .16*depth*depth;
-          if (score >= best[j] || score > (.9*span)**2) continue;
+          let score = (Math.hypot(along,depth)-span)**2 + 2*across2 + .16*depth*depth;
+          if (score > (.9*span)**2) continue;
+          // A fingertip takes the skin beside the firm nipple and areola rather than pressing onto them.
+          if (this.nacW) score += (.9*span*Math.max(0, 2*this.nacW[v]-1))**2;
+          if (score >= best[j]) continue;
           const r = j ? .010 : .012;
           best[j] = score;
           pads[j] = { role: j ? 'index' : 'thumb', vertex: v, r, x0: P[o]+r*face.x, y0: P[o+1]+r*face.y, z0: P[o+2]+r*face.z,
@@ -194,7 +203,19 @@ export class Soft {
       this.take(point.x,point.y,point.z,at);
       carry=this.pins;
     }
-    this.squeeze = { contacts: pads, normal: n, tangent: t, bitangent: grasp.up ?? {x:n.y*t.z-n.z*t.y, y:n.z*t.x-n.x*t.z, z:n.x*t.y-n.y*t.x}, center: point, wholeHand, pressure, side, pins, carry,
+    // The firm nipple and areola under this grip (step): no further out than the nearest fingertip, so skin is
+    // left between them to gather. gloved: what the glove surface pushes vertex by vertex (not that piece).
+    let nac = null, gloved = this.active;
+    if (this.nac) {
+      const { list } = this.nac[side], k = 3 * this.g.tip[side], R = P;
+      let near = Infinity, across = 1; for (const pad of pads) { const o = 3 * pad.vertex; near = Math.min(near, Math.hypot(R[o] - R[k], R[o + 1] - R[k + 1], R[o + 2] - R[k + 2])); across *= (R[o] - R[k]) * t.x + (R[o + 1] - R[k + 1]) * t.y + (R[o + 2] - R[k + 2]) * t.z; }
+      // two fingertips closing across the nipple leave the skin between them and it free to gather
+      const rim = !tipRadius && !hand && across < 0 ? Math.min(NAC_RIM * this.g.areola, near) : NAC_RIM * this.g.areola, core = Math.min(NAC_CORE * this.g.areola, .8 * rim);
+      const w = Float32Array.from(list, i => 1 - smoothstep(core, rim, Math.hypot(R[3 * i] - R[k], R[3 * i + 1] - R[k + 1], R[3 * i + 2] - R[k + 2])));
+      nac = { list, w, core, rim };
+      const whole = new Set(list.filter((i, j) => w[j] === 1)); gloved = this.active.filter(i => !whole.has(i));
+    }
+    this.squeeze = { nac, gloved, contacts: pads, normal: n, tangent: t, bitangent: grasp.up ?? {x:n.y*t.z-n.z*t.y, y:n.z*t.x-n.x*t.z, z:n.x*t.y-n.y*t.x}, center: point, wholeHand, pressure, side, pins, carry,
       travel: tipRadius ? .007 : hand ? Math.min(.018, .24*gap, .55*reach) : Math.min(.40*gap, .50*this.reach(at))/support,
       indent: tipRadius ? 0 : Math.min(.008, .22*this.depth[anchor])/support, reach };
     this.pusher = null;
@@ -397,6 +418,54 @@ export class Soft {
         }
       }
     }
+    // Held by a hand, the nipple and areola take the shape the pads, pins and pressure left them as one firm
+    // piece (moved and turned, not stretched). The glove lying on part of it presses the whole piece in (by
+    // the deepest push it would make there); the pads, the chest wall and the midline then keep their room.
+    if (this.squeeze?.nac) {
+      const { list, w } = this.squeeze.nac, n = this.squeeze.normal, F = this.grad, glove = this.squeeze.surfaceContact; // grad: free scratch here
+      this.shapeMatch(list, 4 * this.squeeze.side, NAC_FIRM, 0, null, w);
+      const pressGlove = () => {
+        if (!glove) return;
+        for (const i of list) { const o = 3 * i; F[o] = P[o]; F[o + 1] = P[o + 1]; F[o + 2] = P[o + 2]; }
+        glove.project(F, list, null, 0);
+        let press = 0;
+        for (let j = 0; j < list.length; j++) { const o = 3 * list[j]; if (w[j] === 1) press = Math.min(press, (F[o] - P[o]) * n.x + (F[o + 1] - P[o + 1]) * n.y + (F[o + 2] - P[o + 2]) * n.z); }
+        for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = press * w[j]; P[o] += k * n.x; P[o + 1] += k * n.y; P[o + 2] += k * n.z; }
+      };
+      pressGlove();
+      // The chest wall and the midline move it as one too: by the smallest shift that gives every vertex of it
+      // the room they would give it one by one (Dykstra's projections onto those half-spaces). That shift
+      // changes smoothly as the tissue does; taking the largest single push instead lets the piece hop between
+      // two vertices step after step. The fingertips then keep their room one by one.
+      // lazy: 50 sweeps (check-areola reads the same at 200; 20 is short in the medial pulls); a small exact QP if a grip needs more
+      for (const i of list) { const o = 3 * i; F[o] = P[o]; F[o + 1] = P[o + 1]; F[o + 2] = P[o + 2]; }
+      this.contacts(e, this.pressureMobility, false, false);
+      let tx = 0, ty = 0, tz = 0; const Q = new Float64Array(3 * list.length);
+      for (let sweep = 0; sweep < 50; sweep++) for (let j = 0; j < list.length; j++) {
+        if (w[j] < 1) continue;
+        const o = 3 * list[j], x = P[o] - F[o], y = P[o + 1] - F[o + 1], z = P[o + 2] - F[o + 2], l = Math.hypot(x, y, z);
+        if (l < 1e-7) continue;
+        const q = 3 * j, yx = tx + Q[q], yy = ty + Q[q + 1], yz = tz + Q[q + 2], short = Math.max(0, l - (yx * x + yy * y + yz * z) / l);
+        tx = yx + short * x / l; ty = yy + short * y / l; tz = yz + short * z / l; Q[q] = yx - tx; Q[q + 1] = yy - ty; Q[q + 2] = yz - tz;
+      }
+      if (tx || ty || tz) {
+        for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = w[j]; P[o] = F[o] + k * tx; P[o + 1] = F[o + 1] + k * ty; P[o + 2] = F[o + 2] + k * tz; }
+        this.contacts(e, this.pressureMobility, false);
+      }
+      // what that moved of the tissue's volume comes back over the free surface (a few rounds: under a cup
+      // the contacts take part of it back each time); the piece rises on it as one
+      // lazy: 4 rounds; a covered D pinch keeps 0.5% short (the hand-surface gate is 1%), more rounds or a
+      // volume-aware piece match if that ever matters
+      const free = this.pressureMobility, sd = this.squeeze.side;
+      for (let pass = 0, rounds = this.squeeze.wholeHand ? 1 : 4; pass < rounds; pass++) {
+        if (pass) this.contacts(e, free);
+        free.set(this.squeeze.pressure); this.contacts(e, free);
+        const remaining = this.solveVolume(sd, origins[sd], this.restVolume[sd], 1, free);
+        if (remaining < .0000004) break;
+      }
+      this.shapeMatch(list, 4 * sd, NAC_FIRM, 0, null, w);
+      this.contacts(e, free);
+    }
     // back to body space for rendering
     const inv = this.inv || (this.inv = new Float64Array(16));
     invertRigid(e, inv);
@@ -418,7 +487,8 @@ export class Soft {
   // drop: tissue hangs. At rest its weight is already in the shape; once a hand has carried the breast off the
   // line it hangs on, the skin above the line of pull is taut and whatever lies under it, held neither by
   // the ribs nor by the fingers, pools downward by a share (drop.k) of its give.
-  shapeMatch(L, key, alpha, beta, drop) {
+  // weight (optional, per entry of L): a share of alpha, for a set that fades into the tissue around it.
+  shapeMatch(L, key, alpha, beta, drop, weight = null) {
     const P = this.pos, W = this.restT, mob = this.g.mob, mass = this.mass;
     if (L.length < 4) return;
     let m = 0, cx = 0, cy = 0, cz = 0, rx = 0, ry = 0, rz = 0;
@@ -434,8 +504,8 @@ export class Soft {
     const Lin = beta > 0 ? mat3mul(A, mat3inv(Q)) : R; // affine share keeps some squash and stretch
     const G = R.map((v, k) => v * (1 - beta) + Lin[k] * beta);
     const give = this.give, grip = this.grip;
-    for (const i of L) {
-      const o = 3 * i, q0 = W[o] - rx, q1 = W[o + 1] - ry, q2 = W[o + 2] - rz, k = alpha * mob[i];
+    for (let j = 0; j < L.length; j++) {
+      const i = L[j], o = 3 * i, q0 = W[o] - rx, q1 = W[o + 1] - ry, q2 = W[o + 2] - rz, k = alpha * mob[i] * (weight ? weight[j] : 1);
       P[o] += (cx + G[0] * q0 + G[1] * q1 + G[2] * q2 - P[o]) * k;
       let gy = cy + G[3] * q0 + G[4] * q1 + G[5] * q2;
       if (drop) { const O = drop.O, t = Math.min(1, Math.max(0, ((P[o] - O[0]) * drop.ax + (P[o + 1] - O[1]) * drop.ay + (P[o + 2] - O[2]) * drop.az) * drop.inv));
@@ -446,11 +516,12 @@ export class Soft {
   }
   // the chest wall and the midline: tissue may be pressed flat but never through the
   // ribcage or into the other breast
-  contacts(e, free) {
+  // glove: false leaves the glove surface out; fingers: false the fingertip pads.
+  contacts(e, free, glove = true, fingers = true) {
     const P = this.pos, B = this.g.base, N = this.g.baseN, side = this.g.side;
     const surfaceContact=this.squeeze?.surfaceContact;
-    if (surfaceContact) surfaceContact.project(P,this.active,null,0,free);
-    const pads = this.squeeze?.contacts, count = this.pusher ? 1 : pads?.length ?? 0;
+    if (surfaceContact && glove) surfaceContact.project(P,this.squeeze.gloved,null,0,free);
+    const pads = fingers ? this.squeeze?.contacts : null, count = this.pusher ? 1 : pads?.length ?? 0;
     const xX = e[0], xY = e[1], xZ = e[2], ox = e[12], oy = e[13], oz = e[14];
     for (const i of this.active) {
       const o = 3 * i, bx = B[o], by = B[o + 1], bz = B[o + 2], nx = N[o], ny = N[o + 1], nz = N[o + 2];
@@ -635,6 +706,9 @@ function unit(x, y, z) {
   return length > 1e-10 ? { x: x/length, y: y/length, z: z/length } : null;
 }
 
+const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const NAC_CORE = 1.15, NAC_RIM = 1.8; // the firm nipple-areola piece: whole within NAC_CORE areola radii, fading out by NAC_RIM
+const NAC_FIRM = .75; // how fully it takes its rigid best fit each step while held
 const KMAX = 2600; // stiffness of skin that lies on the ribs
 const GIVE = [.2, .7, .5]; // give per metre of tissue depth: base, + softness, + laxity
 const STRETCH = .7; // how far skin stretches before it is taut, as a share of its length
