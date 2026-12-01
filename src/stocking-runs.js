@@ -16,7 +16,9 @@ function coords(r,p) {
 export class StockingRuns {
   constructor(layer) {
     this.items=[];this.current=null;this.count={value:0};this.data={value:null};this.aim=new Vector3();
-    this.rest=new BufferAttribute(new Float32Array(3*layer.src.length),3);
+    // The knit's own frame: the stocking as first fitted. Runs stay put in it when the stocking is refitted to
+    // another body (Legwear.refit), so their holes and ladders keep their faces and yarn.
+    this.rest=new BufferAttribute(new Float32Array(3*layer.src.length),3);this.worn=layer.worn.slice();
     layer.src.forEach((v,i)=>{const k=3*v;this.rest.setXYZ(i,...layer.fineWorn.subarray(k,k+3));});
     layer.mesh.geometry.setAttribute('aKnitRest',this.rest);
     this.sync();
@@ -36,7 +38,7 @@ export class StockingRuns {
     return Triangle.getInterpolatedAttribute(this.rest,f.a,f.b,f.c,hit.barycoord,out);
   }
   grab(layer,center,hit) {
-    if(hit)this.hitPoint(hit,this.aim);else this.aim.fromArray(layer.worn,3*center);
+    if(hit)this.hitPoint(hit,this.aim);else this.aim.fromArray(this.worn,3*center);
     let best=.011;this.current=null;
     for(const r of this.items) {
       const xy=coords(r,this.aim);if(!xy)continue;

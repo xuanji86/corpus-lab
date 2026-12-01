@@ -17,13 +17,27 @@ const listeners = [];
 export function onChange(fn) { listeners.push(fn); }
 export function notify(what) { for (const fn of listeners) fn(what); }
 
+// ---- the studio's tone --------------------------------------------------------
+// The whole picture is set here: exposure, the balance of key, rim, fill and ambient light,
+// and the backdrop (a radial glow on the 1024 × 768 sweep, colour stops from its centre outward).
+// The backdrop is tone mapped with the figure: at this exposure the stops show as #667e88 in the glow
+// down to #253a45 in the far corner, the colours studio.css repeats for the moment before the first frame.
+const TONE = {
+  exposure: .82,
+  environment: .30, sky: .22, // image-based and hemisphere ambient: how far the shadow side lifts
+  key: 1.85, rim: 1.6, fill: .30,
+  side: { rim: 1.8, fill: .18 }, // with the side light on (setSideLight)
+  glow: [260, 610, 10, 330, 520, 860],
+  backdrop: [[0, '#6e848d'], [.3, '#586f76'], [.55, '#4d6069'], [.72, '#475a64'], [.88, '#3a4d56'], [1, '#34454e']],
+};
+
 // ---- renderer / scene ----------------------------------------------------
 export const canvas = document.getElementById('scene');
 export const stageEl = document.getElementById('stage');
 export const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = .97;
+renderer.toneMappingExposure = TONE.exposure;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.BasicShadowMap;
 renderer.shadowMap.autoUpdate = false;
@@ -39,14 +53,14 @@ scene.add(surfaces);
 const sweep = document.createElement('canvas');
 sweep.width = 1024; sweep.height = 768;
 const ctx = sweep.getContext('2d');
-const wash = ctx.createRadialGradient(403, 326, 12, 470, 348, 690);
-wash.addColorStop(0, '#849a98'); wash.addColorStop(.44, '#607e80'); wash.addColorStop(.82, '#3b565d'); wash.addColorStop(1, '#293e47');
+const wash = ctx.createRadialGradient(...TONE.glow);
+for (const [at, color] of TONE.backdrop) wash.addColorStop(at, color);
 ctx.fillStyle = wash; ctx.fillRect(0, 0, sweep.width, sweep.height);
 scene.background = new THREE.CanvasTexture(sweep); scene.background.colorSpace = THREE.SRGBColorSpace;
 const pmrem = new THREE.PMREMGenerator(renderer), room = new RoomEnvironment();
 const fallback = pmrem.fromScene(room, .04);
 room.dispose();
-scene.environment = fallback.texture; scene.environmentIntensity = .38;
+scene.environment = fallback.texture; scene.environmentIntensity = TONE.environment;
 new RGBELoader().load('./public/env/studio_small_09_1k.hdr', hdr => {
   hdr.mapping = THREE.EquirectangularReflectionMapping;
   scene.environment = pmrem.fromEquirectangular(hdr).texture;
@@ -56,15 +70,15 @@ new RGBELoader().load('./public/env/studio_small_09_1k.hdr', hdr => {
 
 export const camera = new THREE.PerspectiveCamera(29, 1, .05, 15);
 scene.add(camera);
-scene.add(new THREE.HemisphereLight('#e9f3ef', '#586566', .34));
-export const key = new THREE.DirectionalLight('#ffefd9', 2.05);
+scene.add(new THREE.HemisphereLight('#e9f3ef', '#586566', TONE.sky));
+export const key = new THREE.DirectionalLight('#ffefd9', TONE.key);
 key.position.set(-.85, 1.25, .95); key.target.position.set(0, .18, 0); key.castShadow = true;
 key.shadow.mapSize.set(1024, 1024);
 Object.assign(key.shadow.camera, { left: -.58, right: .58, top: .58, bottom: -.58, near: .25, far: 3.4 });
 key.shadow.bias = -.00024; key.shadow.normalBias = .0012;
 scene.add(key, key.target);
-const rim = new THREE.DirectionalLight('#daecff', 1.35); rim.position.set(.72, .86, -.95); scene.add(rim);
-const fill = new THREE.DirectionalLight('#e7ece8', .65); fill.position.set(.85, .34, .85); scene.add(fill);
+const rim = new THREE.DirectionalLight('#daecff', TONE.rim); rim.position.set(.72, .86, -.95); scene.add(rim);
+const fill = new THREE.DirectionalLight('#e7ece8', TONE.fill); fill.position.set(.85, .34, .85); scene.add(fill);
 
 // The legged mesh stands directly on the shadow-catching floor.
 export const floor = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.ShadowMaterial({ opacity:.18 }));
@@ -111,7 +125,8 @@ export function fitStageTo(H) {
 
 export function setSideLight(side) {
   key.position.set(side ? -1.42 : -.85, key.target.position.y+(side ? .37 : 1.07), side ? .20 : .95);
-  fill.intensity = side ? .34 : .65; rim.intensity = side ? 1.65 : 1.35; renderer.shadowMap.needsUpdate = true; invalidate();
+  const tone = side ? TONE.side : TONE;
+  fill.intensity = tone.fill; rim.intensity = tone.rim; renderer.shadowMap.needsUpdate = true; invalidate();
 }
 
 export function setStageSize(w, h) {

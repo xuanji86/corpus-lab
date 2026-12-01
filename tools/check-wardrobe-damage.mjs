@@ -92,7 +92,7 @@ try {
   if(!argv.includes('--hand')) {
     // only the pull takes hold of the lower wear (app/input.js); the other tools reach the tissue under it
     await evaluate('document.querySelector("#toolPinch").click(); document.querySelector("[data-frame=lower]").click(); __lab.tick(3,1/120)');
-    for(const id of ['sheer-stockings','sport-briefs','french-briefs','french-thong','cotton-briefs','string-2','string-4','pantyhose-01']) {
+    for(const id of ['sheer-stockings','sport-briefs','french-briefs','french-thong','cotton-briefs','string-2','string-4','pantyhose-01','suspender-belt']) {
       const touch=id==='sheer-stockings'||id==='pantyhose-01';
       await redress(id);
       await call('Emulation.setTouchEmulationEnabled',{enabled:touch,maxTouchPoints:2});
@@ -117,7 +117,7 @@ try {
         const yarn=await evaluate('damageProbe.yarn('+JSON.stringify(id)+')');
         assert.ok(yarn.open>225 && yarn.warpRange>45 && yarn.thread+35<yarn.open && yarn.near>yarn.far*1.45,
           'A run needs an open centre, surviving cross-yarns and a narrowing ladder of longitudinal yarn. '+JSON.stringify(yarn));
-      }else assert.ok(torn.openSeams>0,'The briefs must open a real side seam');
+      }else assert.ok(torn.openSeams>0,id+' must open a real side seam');
       const difference=await evaluate('damageProbe.changed('+JSON.stringify(id)+')');
       assert.ok(difference.holePixels>=8,id+': rendered material did not leave a persistent visible opening. '+JSON.stringify(difference));
       await evaluate('damageProbe.inspect('+JSON.stringify(id)+',true)');await shot(id+'-torn-settled');await evaluate('damageProbe.inspect('+JSON.stringify(id)+',false)');
@@ -136,17 +136,13 @@ try {
       if(!touch){
         pt=await startPull(id,false);end=await pull(pt,.38,.035,false,24);await action('up',end);await advance(360);
         const dropped=await read(id);
-        assert.ok(dropped.state==='detached'&&dropped.lowY<__groundThreshold(intact.floorY), 'Hard pull must free the briefs and let them reach the floor. '+JSON.stringify(dropped));
+        assert.ok(dropped.state==='detached'&&dropped.lowY<__groundThreshold(intact.floorY), 'Hard pull must free '+id+' and let it reach the floor. '+JSON.stringify(dropped));
         assert.ok(dropped.lowY>=intact.floorY-.003,'Detached briefs passed through the floor');
-        assert.ok(dropped.detachedWorld,id+': loose briefs must be free of the body transform.');
-        await shot(id+'-detached');await redress(id);assert.equal((await read(id)).state,'worn');
+        assert.ok(dropped.detachedWorld,id+': a loose garment must be free of the body transform.');
+        await shot(id+'-detached');await redress(id);assert.equal((await read(id)).state,'worn');await advance(4);await shot(id+'-redressed');
       }
       console.log(id,JSON.stringify({gentleTravelMm:gentle.peak,tears:torn.tears,removedFaces:torn.damageFaces,openSeams:torn.openSeams,exposedPixels:difference.holePixels,redressed:repaired.state}));
     }
-    const belt='suspender-belt';await redress(belt);
-    const pt=await startPull(belt,false),end=await pull(pt,.29,.012,false);await action('up',end);await advance(280);
-    const intactBelt=await read(belt);assert.ok(intactBelt.state==='worn'&&!intactBelt.tears,'The suspender belt must stretch and recover without activating brief seams.');
-    console.log(belt,'strong pull retained its elastic structure');
   }
   if(!argv.includes('--cloth')) {
     await call('Emulation.setTouchEmulationEnabled',{enabled:false});
@@ -246,7 +242,7 @@ function setupDamageProbe(){
     },
     remember(id){
       const g=layer(id),record=saved[id],camera=view.clone();camera.matrixAutoUpdate=true;
-      if(g.briefs){
+      if(g.fineSeams.length){ // briefs and the suspender belt open a side seam
         const seam=g.fineSeams.find(s=>s.side===record.side),c=V(),v=V();
         for(const [a,b] of seam.pairs)c.add(v.fromArray(g.finePos,3*a)).add(v.fromArray(g.finePos,3*b));
         c.divideScalar(2*seam.pairs.length);g.mesh.localToWorld(c);
