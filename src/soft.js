@@ -431,9 +431,10 @@ export class Soft {
         for (let j = 0; j < list.length; j++) { const o = 3 * list[j]; if (w[j] === 1) press = Math.min(press, (F[o] - P[o]) * n.x + (F[o + 1] - P[o + 1]) * n.y + (F[o + 2] - P[o + 2]) * n.z); }
         for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = press * w[j]; P[o] += k * n.x; P[o + 1] += k * n.y; P[o + 2] += k * n.z; }
       }
-      // The pads, the chest wall and the midline move it as one too: by the largest correction they make on it.
+      // The chest wall and the midline move it as one too, by the largest correction they make on it (they push
+      // one way, so the piece does not hop between vertices); the fingertips then keep their room one by one.
       for (const i of list) { const o = 3 * i; F[o] = P[o]; F[o + 1] = P[o + 1]; F[o + 2] = P[o + 2]; }
-      this.contacts(e, this.pressureMobility, false);
+      this.contacts(e, this.pressureMobility, false, false);
       let most = 0, cx = 0, cy = 0, cz = 0;
       for (let j = 0; j < list.length; j++) { if (w[j] < 1) continue; const o = 3 * list[j], x = P[o] - F[o], y = P[o + 1] - F[o + 1], z = P[o + 2] - F[o + 2], d = x * x + y * y + z * z; if (d > most) { most = d; cx = x; cy = y; cz = z; } }
       if (most > 0) {
@@ -497,12 +498,12 @@ export class Soft {
   }
   // the chest wall and the midline: tissue may be pressed flat but never through the
   // ribcage or into the other breast
-  // glove: false leaves the glove surface out (the pads, the chest wall and the midline only).
-  contacts(e, free, glove = true) {
+  // glove: false leaves the glove surface out; fingers: false the fingertip pads.
+  contacts(e, free, glove = true, fingers = true) {
     const P = this.pos, B = this.g.base, N = this.g.baseN, side = this.g.side;
     const surfaceContact=this.squeeze?.surfaceContact;
     if (surfaceContact && glove) surfaceContact.project(P,this.squeeze.gloved,null,0,free);
-    const pads = this.squeeze?.contacts, count = this.pusher ? 1 : pads?.length ?? 0;
+    const pads = fingers ? this.squeeze?.contacts : null, count = this.pusher ? 1 : pads?.length ?? 0;
     const xX = e[0], xY = e[1], xZ = e[2], ox = e[12], oy = e[13], oz = e[14];
     for (const i of this.active) {
       const o = 3 * i, bx = B[o], by = B[o + 1], bz = B[o + 2], nx = N[o], ny = N[o + 1], nz = N[o + 2];

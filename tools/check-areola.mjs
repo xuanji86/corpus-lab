@@ -19,7 +19,7 @@ import { HandContact } from '../src/hand-contact.js';
 import { nippleParams } from '../src/paint.js';
 
 // The bounds: a firm areola may be carried, turned and pressed, but stays within these of its rest shape.
-const LIMIT = { stretch: 1.8, squash: .4, area: [.9, 1.15], tilt: 8, height: [.8, 1.3], moved: .008 };
+const LIMIT = { stretch: 1.8, squash: .4, area: [.9, 1.15], tilt: 8, height: [.8, 1.3], moved: .008, still: .0005 };
 
 const read = f => JSON.parse(readFileSync(new URL('../public/' + f, import.meta.url)));
 const H0 = prepareHuman(read('body.json')), styles = { standard: H0 };
@@ -50,13 +50,16 @@ function grip({ style = 'standard', band = 32, cup = 'D', side = -1, offset = [-
     s.setHandPose(view.solvedPads, contact);
   };
   const held = [...(s.squeeze.carry ?? s.squeeze.pins)].sort((a, b) => b.f - a.f)[0].i, g0 = s.pos.slice(3 * held, 3 * held + 3);
-  let closure = 0, ms = 0; const dt = 1 / 120, frames = 300;
+  let closure = 0, ms = 0, still = 0; const dt = 1 / 120, frames = 300, before = new Float32Array(s.pos.length);
   for (let f = 0; f < frames; f++) {
+    before.set(s.pos);
     closure = Math.min(1, closure + (whole ? 1.8 : 2.4) * dt); const k = Math.min(1, Math.max(0, (f * dt - .5) / 1));
     pose(pull[0] * k, pull[1] * k, pull[2] * k, smooth(0, 1, closure));
     const a = performance.now(); s.wake(); s.step(dt, I); ms += performance.now() - a;
+    // held still for the last half second: nothing may keep hopping from step to step
+    if (f >= frames - 60) for (const v of s.active) { const i = 3 * v; still = Math.max(still, Math.hypot(s.pos[i] - before[i], s.pos[i + 1] - before[i + 1], s.pos[i + 2] - before[i + 2])); }
   }
-  return { ...areola(H, body, s, side, np), moved: Math.hypot(s.pos[3 * held] - g0[0], s.pos[3 * held + 1] - g0[1], s.pos[3 * held + 2] - g0[2]), ms: ms / frames, onTip };
+  return { ...areola(H, body, s, side, np), moved: Math.hypot(s.pos[3 * held] - g0[0], s.pos[3 * held + 1] - g0[1], s.pos[3 * held + 2] - g0[2]), still, ms: ms / frames, onTip };
 }
 
 // The refined surface within one areola radius of the nipple, against rest.
@@ -105,7 +108,7 @@ const CASES = [
   ['a whole hand, drawn out', { whole: true, offset: [0, -.01], pull: [-.05, .01, 0] }],
 ];
 const fail = [];
-console.log('grip'.padEnd(70) + 'stretch  squash  area  flipped  tilt   height  carried  ms/step');
+console.log('grip'.padEnd(70) + 'stretch  squash  area  flipped  tilt   height  carried  still mm  ms/step');
 for (const [name, o] of CASES) {
   const r = grip(o), bad = [];
   if (r.stretch > LIMIT.stretch) bad.push('stretch ' + r.stretch.toFixed(2) + ' > ' + LIMIT.stretch);
@@ -115,9 +118,10 @@ for (const [name, o] of CASES) {
   if (Math.abs(r.tilt) > LIMIT.tilt) bad.push('nipple tilted ' + r.tilt.toFixed(1) + '° off the areola');
   if (r.height < LIMIT.height[0] || r.height > LIMIT.height[1]) bad.push('nipple height ' + r.height.toFixed(2) + ' of rest');
   if (r.moved < LIMIT.moved) bad.push('the breast came only ' + (1000 * r.moved).toFixed(1) + ' mm with the hand');
+  if (r.still > LIMIT.still) bad.push('held still, the tissue still moves ' + (1000 * r.still).toFixed(2) + ' mm per step');
   if (bad.length) fail.push(name + ': ' + bad.join(', '));
   console.log(name.padEnd(70) + r.stretch.toFixed(2).padStart(7) + r.squash.toFixed(2).padStart(8) + r.area.toFixed(2).padStart(6) + String(r.flipped).padStart(9) +
-    (r.tilt.toFixed(1) + '°').padStart(7) + r.height.toFixed(2).padStart(8) + ((1000 * r.moved).toFixed(0) + ' mm').padStart(9) + r.ms.toFixed(2).padStart(9));
+    (r.tilt.toFixed(1) + '°').padStart(7) + r.height.toFixed(2).padStart(8) + ((1000 * r.moved).toFixed(0) + ' mm').padStart(9) + (1000 * r.still).toFixed(3).padStart(10) + r.ms.toFixed(2).padStart(9));
 }
 assert.deepEqual(fail, [], 'The areola under the hand:\n  ' + fail.join('\n  '));
 console.log('ok: ' + CASES.length + ' grips; the areola stays within stretch ' + LIMIT.stretch + ', squash ' + LIMIT.squash + ', area ' + LIMIT.area.join('-') + ', no triangle turned over, the nipple within ' + LIMIT.tilt + '° and height ' + LIMIT.height.join('-') + ', the breast carried at least ' + LIMIT.moved * 1000 + ' mm');

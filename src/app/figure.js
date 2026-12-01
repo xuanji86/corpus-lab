@@ -321,7 +321,7 @@ function writeSkin(scope, fitLayers = false) {
 // rest of a vertex list (outside, for the facet pass, which moves vertices one by one).
 const pieces = new WeakMap(), pieceNormal = new THREE.Vector3();
 function pieceOf(squeeze) {
-  if (!squeeze?.nac) return null;
+  if (!squeeze?.nac || squeeze.wholeHand) return null; // lazy: two fingers only; a palm over the nipple still presses it vertex by vertex (its pads must keep 0.1 mm clear, check-interaction)
   let piece = pieces.get(squeeze);
   if (piece) return piece;
   const { core, rim } = squeeze.nac, R = human.nat.p3, t = 3 * H.tip[squeeze.side], list = [], w = [], whole = new Uint8Array(H.n3);
