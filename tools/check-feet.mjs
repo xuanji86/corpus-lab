@@ -67,7 +67,37 @@ try {
     const layer = () => [...l.legwear.values()].find(g => g.hose && g.mesh.visible);
     const tears = () => [...l.legwear.values()].reduce((n, g) => n + g.tears, 0);
     const toe = v => { hoseToe.value = v; hoseToe.oninput(); };
-    return { l, T, click, pixel, world, parts, seen, grab, at, pick, layer, tears, toe, extreme, H };
+    // The reinforced toe against the toes of the body it is worn on now (hosiery-material.js, human.js toeRoot):
+    // along its edge where the edge faces the camera (on the top of the toes, or under them), how far behind the
+    // root of the toes it reaches (metres; negative: in front of it, onto the toes), and whether each toe tip is
+    // inside it.
+    const toeLine = async (under) => {
+      const { footFrame, footToes, toeRoot } = await import(new URL('src/human.js', location.href)), h = H(), L = h.landmarks, g = layer();
+      const G = g.mesh.geometry, F = G.attributes.aFoot, P = G.attributes.position, N = G.attributes.normal, n = new T.Vector3(), q = new T.Vector3();
+      const ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), out = { behind: -1, ahead: 1, edge: 0, tips: [] };
+      [1, -1].forEach((side, fi) => {
+        const f = footFrame(h.base3, h.floorY, ankle, side), toes = footToes(h.base3, h.floorY, f, side), [ox, oz] = f.origin, [ax, az] = f.axis;
+        if (!toes) { out.tips.push(null); return; }
+        const frame = (x, z) => [(x - ox) * ax + (z - oz) * az, side * ((x - ox) * az - (z - oz) * ax)];
+        for (let i = 0; i < F.count; i++) {
+          if (side * P.getX(i) <= 0 || Math.abs(F.getX(i)) > .0012) continue;
+          // the top of the toes or the underside (the knit's own normal, as hosiery-material.js tells them apart)
+          if (under ? N.getY(i) > -.5 : N.getY(i) < .5) continue;
+          q.fromBufferAttribute(P, i); g.mesh.localToWorld(q); n.fromBufferAttribute(N, i).transformDirection(g.mesh.matrixWorld);
+          if (n.dot(l.camera.position.clone().sub(q)) <= 0) continue;
+          const [along, lat] = frame(P.getX(i), P.getZ(i)), d = toeRoot(toes, lat, under) - along;
+          out.behind = Math.max(out.behind, d); out.ahead = Math.min(out.ahead, d); out.edge++;
+        }
+        for (const tip of toes.tips) {
+          let best = Infinity, at = -1;
+          for (let i = 0; i < F.count; i++) { if (side * P.getX(i) <= 0 || P.getY(i) > h.floorY + .05) continue; const [a, b] = frame(P.getX(i), P.getZ(i)), d = (a - tip.along) ** 2 + (b - tip.lat) ** 2; if (d < best) { best = d; at = i; } }
+          out.tips.push(at >= 0 && F.getX(at) < 0);
+        }
+      });
+      out.behind = +(out.behind * 1000).toFixed(1); out.ahead = +(out.ahead * 1000).toFixed(1); // millimetres
+      return out;
+    };
+    return { l, T, click, pixel, world, parts, seen, grab, at, pick, layer, tears, toe, extreme, H, toeLine };
   })(); 0`);
   const views = [['feet', 'front'], ['feet', 'side'], ['feet', 'heel'], ['feet', 'toes'], ['feet', 'sole'], ['lower', 'knee']];
   const AIM = { front: 'feet', side: 'feet-side', heel: 'heel', toes: 'toes', sole: 'sole', knee: 'knee' };
@@ -75,7 +105,8 @@ try {
     const out = {};
     for (const [frame, view] of views) {
       await evaluate(`feet.click('[data-frame=${frame}]'); feet.click('[data-view=${view}]'); __lab.tick(20, 1 / 120); 0`);
-      out[view] = await evaluate(`({ seen: feet.seen('${AIM[view]}'), camera: __lab.camera.position.toArray(), up: __lab.camera.getWorldDirection(new feet.T.Vector3()).y, floor: feet.H().floorY })`);
+      out[view] = await evaluate(`(async () => ({ seen: feet.seen('${AIM[view]}'), camera: __lab.camera.position.toArray(), up: __lab.camera.getWorldDirection(new feet.T.Vector3()).y, floor: feet.H().floorY,
+        toeLine: ${view === 'front' || view === 'sole' ? `await feet.toeLine(${view === 'sole'})` : 'null'} }))()`);
     }
     return out;
   };
@@ -164,6 +195,14 @@ try {
       assert.ok(q.sight !== null && Math.abs(q.sight) < .025, `${name} / ${view}: point ${k} must be the first surface on its line of sight. ` + JSON.stringify(r));
     }
     if (view === 'sole') assert.ok(r.camera[1] < r.floor && r.up > .7, `${name}: the sole view looks up from under the floor. ` + JSON.stringify(r));
+    // the reinforced toe covers the toes and ends at their root: over them a few millimetres behind the clefts, under them at the crease
+    if (r.toeLine) {
+      const t = r.toeLine;
+      assert.ok(t.edge > 20, `${name} / ${view}: the edge of the reinforced toe must be in sight. ` + JSON.stringify(t));
+      assert.ok(t.behind <= 12, `${name} / ${view}: the reinforced toe reaches ${t.behind} mm past the root of the toes (at most 12). ` + JSON.stringify(t));
+      assert.ok(t.ahead >= -5, `${name} / ${view}: the reinforced toe stops ${-t.ahead} mm short of the root of the toes, on the toes (at most 5). ` + JSON.stringify(t));
+      assert.ok(t.tips.length === 10 && t.tips.every(Boolean), `${name} / ${view}: all ten toes must be inside the reinforced toe. ` + JSON.stringify(t));
+    }
   }
   for (const rgb of report.sole.soleRGB) assert.ok(rgb[0] > rgb[2] + 15, 'The sole view must show skin at the soles (not the floor or the backdrop): ' + JSON.stringify(report.sole));
   assert.equal(report.sole.angles, '正面侧面后跟脚趾脚底', 'The feet framing has its own angles');
