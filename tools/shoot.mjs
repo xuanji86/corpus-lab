@@ -197,8 +197,63 @@ for (const [outfit, id] of [['stockings', 'sheer-stockings'], ['pantyhose', 'pan
 }
 for (const p of ['medium', 'lace']) NO_REINFORCE.push([`${p}-sole`, desktop, `${hose('sheer-stockings')}; ${pick('hosePattern', p)}; ${view('feet', 'sole')}`, 1200]);
 NO_REINFORCE.push(['panel-lower-wear', desktop, `${pick('hosePattern', 'none')}; panelToggle.click(); click("[data-tab=lowerWear]")`, 800]);
+// The S-shaped stance:   node tools/shoot.mjs <url> <outDir> stance [prefix...]
+// Every style from four sides; bare; each upper and lower garment; two lower-body presets; the bent knee, the
+// raised foot, the standing foot, hip and hand up close; the four gestures; the natural stance beside it (its
+// own files, natural-* and sway-*: tools/shoot.mjs does not compose them); the panel on a desktop and a phone.
+// Targets are body points and yaw is from the body's front (the stance turns the figure, the view buttons turn
+// the body: aimAt carries both to the world).
+const aimAt = (target, yaw, pitch, dist) => `(()=>{const L=__lab.humanData.landmarks,c=__lab.camera,t=new __lab.THREE.Vector3(...${target}).applyMatrix4(__lab.body.matrixWorld).toArray(),y=${yaw}*Math.PI/180+__lab.motion.yaw,p=${pitch}*Math.PI/180;
+  c.position.set(t[0]+${dist}*Math.sin(y)*Math.cos(p),t[1]+${dist}*Math.sin(p),t[2]+${dist}*Math.cos(y)*Math.cos(p));c.lookAt(...t);c.updateMatrixWorld();})()`;
+const stanceOf = s => `click('#stances [data-v="${s}"]'); __lab.tick(2, 1/120)`;
+// after a change that rebuilds the body the view reframes itself on a later frame: aim once that is done
+const later = (script, ms) => `setTimeout(() => { ${script} }, ${ms})`;
+const centre = '[0,(L.leftShoulder.position[1]+__lab.humanData.floorY)/2+.02,0]', lowerCentre = '[0,(L.leftHip.position[1]+__lab.humanData.floorY)/2+.05,0]';
+const outfit0 = `${pick('briefChoices', 'sport-briefs')}; ${pick('hoseChoices', 'sheer-stockings')}; ${pick('beltChoices', 'none')}; ${pick('garments', 'triangle')}; __lab.bra.state!=="on" && click("#dress")`;
+const freeKnee = 'L.leftKnee.position', freeFoot = 'L.leftAnkle.position.map((v,i)=>v+[0,-.03,.06][i])', standFoot = 'L.rightAnkle.position.map((v,i)=>v+[0,-.03,.05][i])';
+const rightHand = 'L.rightWrist.position.map((v,i)=>v+(i===1?-.06:0))';
+// a pointer gesture in the page: down at a body point (pixel of its world position), moved by dx, dy pixels
+const gesture = `window.gesture=(tool,point,dx,dy,frames)=>{const l=__lab,c=document.querySelector('#scene'),r=c.getBoundingClientRect(),v=new l.THREE.Vector3(...point).applyMatrix4(l.body.matrixWorld).project(l.camera);
+  const x=r.x+(1+v.x)*r.width/2,y=r.y+(1-v.y)*r.height/2,ev=(t,X,Y)=>c.dispatchEvent(new PointerEvent(t,{clientX:X,clientY:Y,pointerId:7,button:0,buttons:t==='pointerup'?0:1,bubbles:true}));
+  document.querySelector(tool).click();ev('pointerdown',x,y);for(let i=1;i<=frames;i++){ev('pointermove',x+dx*i/frames,y+dy*i/frames);l.tick(2,1/120);}window.endGesture=()=>ev('pointerup',x+dx,y+dy);}`;
+const tipPoint = side => `Array.from(__lab.humanData.base0.subarray(3*__lab.humanData.tip[${side}],3*__lab.humanData.tip[${side}]+3)).map((v,i)=>v+[${-side * .012},-.012,0][i])`;
+const crown = '(()=>{const P=__lab.humanData.base0,L=__lab.humanData.landmarks;let b=0,z=1;for(let i=0;i<P.length;i+=3)if(P[i]>.04&&P[i]<.1&&Math.abs(P[i+1]-L.pelvis.position[1]+.08)<.02&&P[i+2]<z){z=P[i+2];b=i;}return [P[b],P[b+1],P[b+2]];})()';
+const cuffTop = `(()=>{const g=__lab.legwear.get('sheer-stockings'),W=g.worn;let b=0,y=-1;for(let i=0;i<g.asset.n;i++)if(W[3*i]>.03&&W[3*i+2]>0&&W[3*i+1]>y-.002&&W[3*i+2]>W[3*b+2]-.01){if(W[3*i+1]>y){y=W[3*i+1];b=i;}}return [W[3*b],W[3*b+1]-.012,W[3*b+2]];})()`;
+const STANCE = [['ui-desktop-build', desktop, `${gesture}; ${pick('bodyStyles', 'standard')}; ${outfit0}; click("[data-tab=build]"); document.body.classList.contains("panel-closed") && panelToggle.click()`, 2500],
+  ['ui-phone-build', phone, 'click("[data-frame=full]"); click("[data-view=front]"); click("[data-tab=build]"); document.body.classList.contains("panel-closed") && panelToggle.click()', 1200]];
+for (const s of ['standard', 'full', 'mature']) STANCE.push(
+  [`${s}-front`, desktop, `${pick('bodyStyles', s)}; ${outfit0}; closePanel.click(); click("[data-frame=full]"); ` + later(aimAt(centre, 0, 2, 3.9), 2000), 2500],
+  [`${s}-three-quarter`, desktop, aimAt(centre, 35, 4, 3.9)], [`${s}-side`, desktop, aimAt(centre, 90, 2, 3.9)], [`${s}-back`, desktop, aimAt(centre, 180, 2, 3.9)]);
+STANCE.push(['bare-front', desktop, `${pick('bodyStyles', 'standard')}; ${pick('hoseChoices', 'none')}; ${pick('briefChoices', 'none')}; __lab.bra.state!=="off" && __lab.bra.release(); __lab.tick(600, 1/120); ` + later(aimAt(centre, 0, 2, 3.9), 2000), 2500],
+  ['bare-three-quarter', desktop, aimAt(centre, 35, 4, 3.9)], ['bare-back', desktop, aimAt(centre, 180, 2, 3.9)], ['bare-side', desktop, aimAt(centre, 90, 2, 3.9)]);
+for (const id of ['triangle', 'bandeau', 'sport', 'classic', 'french', 'transparent', 'cotton-top'])
+  STANCE.push([`bra-${id}`, desktop, `${pick('garments', id)}; ${pick('braColors', 'print')}; __lab.tick(200, 1/120); ` + aimAt('[0,L.leftUnderbust.position[1]+.03,0]', 20, 3, 1.1), 800]);
+for (const [id, briefs, hose, belt] of [['sport-briefs', 'sport-briefs', 'none', 'none'], ['french-briefs', 'french-briefs', 'none', 'none'], ['french-thong', 'french-thong', 'none', 'none'],
+  ['cotton-briefs', 'cotton-briefs', 'none', 'none'], ['string-2', 'string-2', 'none', 'none'], ['string-4', 'string-4', 'none', 'none'], ['suspender-belt', 'french-briefs', 'sheer-stockings', 'suspender-belt'],
+  ['sheer-stockings', 'sport-briefs', 'sheer-stockings', 'none'], ['pantyhose-01', 'sport-briefs', 'pantyhose-01', 'none']])
+  STANCE.push([`lower-${id}`, desktop, `${pick('briefChoices', briefs)}; ${pick('hoseChoices', hose)}; ${pick('beltChoices', belt)}; ` + aimAt(lowerCentre, 25, 2, 2.3), 1200],
+    [`lower-${id}-back`, desktop, aimAt(lowerCentre, 200, 2, 2.3)]);
+for (const preset of ['pear', 'slim']) STANCE.push([`preset-${preset}-front`, desktop, `${pick('briefChoices', 'sport-briefs')}; ${pick('hoseChoices', 'sheer-stockings')}; ${pick('beltChoices', 'none')}; click('#legPresets [data-v="${preset}"]'); ` + later(aimAt(centre, 0, 2, 3.9), 1000), 1500],
+  [`preset-${preset}-three-quarter`, desktop, aimAt(centre, 35, 4, 3.9)], [`preset-${preset}-back`, desktop, aimAt(centre, 180, 2, 3.9)]);
+STANCE.push(['knee-free-side', desktop, `click('#legPresets [data-v="standard"]'); ` + later(aimAt(freeKnee, 90, 0, .7), 1000), 1500], ['knee-free-front', desktop, aimAt(freeKnee, 10, 0, .7)], ['knee-back', desktop, aimAt(freeKnee, 180, 0, .8)],
+  ['foot-free-side', desktop, aimAt(freeFoot, 80, 5, .5)], ['foot-free-three-quarter', desktop, aimAt(freeFoot, 35, 15, .5)], ['foot-standing', desktop, aimAt(standFoot, -40, 15, .5)],
+  ['feet-bare-side', desktop, `${pick('hoseChoices', 'none')}; ` + aimAt('L.leftAnkle.position.map((v,i)=>(v+L.rightAnkle.position[i])/2)', 90, 3, .7), 800],
+  ['view-feet', desktop, `${pick('hoseChoices', 'sheer-stockings')}; click("[data-frame=feet]"); click("[data-view=front]")`, 1200], ['view-feet-side', desktop, 'click("[data-view=side]")'],
+  ['view-heel', desktop, 'click("[data-view=heel]")'], ['view-toes', desktop, 'click("[data-view=toes]")'], ['view-sole', desktop, 'click("[data-view=sole]")'],
+  ['view-knee', desktop, 'click("[data-frame=lower]"); click("[data-view=knee]")', 800],
+  ['hip-hand-right', desktop, `click("[data-frame=full]"); ` + aimAt(rightHand, -60, 0, .55), 800], ['hip-hand-right-front', desktop, aimAt(rightHand, -10, 0, .55)], ['hip-hand-left', desktop, aimAt('L.leftWrist.position.map((v,i)=>v+(i===1?-.06:0))', 70, 0, .55)]);
+// the four gestures (the pull last: it can tear)
+STANCE.push(['gesture-hold', desktop, `${pick('hoseChoices', 'sheer-stockings')}; ` + aimAt(tipPoint(1), 20, 4, .55) + `; gesture('#toolHold',${tipPoint(1)},0,0,40)`, 600],
+  ['gesture-hold-end', desktop, 'endGesture(); __lab.tick(200, 1/120)'],
+  ['gesture-squeeze', desktop, aimAt(tipPoint(-1), -15, 4, .45) + `; gesture('#toolSqueeze',${tipPoint(-1)},0,0,40)`, 600], ['gesture-squeeze-end', desktop, 'endGesture(); __lab.tick(200, 1/120)'],
+  ['gesture-push', desktop, aimAt(crown, 200, 0, .7) + `; gesture('#toolPush',${crown},0,0,40)`, 600], ['gesture-push-end', desktop, 'endGesture(); __lab.tick(200, 1/120)'],
+  ['gesture-pull', desktop, aimAt(cuffTop, 20, 0, .7) + `; gesture('#toolPinch',${cuffTop},0,70,40)`, 600], ['gesture-pull-end', desktop, 'endGesture(); __lab.tick(400, 1/120)']);
+// the two stances side by side, same cameras
+for (const s of ['natural', 'sway']) STANCE.push([`${s}-front`, desktop, `${stanceOf(s)}; ${outfit0}; click("[data-frame=full]"); ` + later(aimAt(centre, 0, 2, 3.9), 1500), 2000],
+  [`${s}-three-quarter`, desktop, aimAt(centre, 35, 4, 3.9)], [`${s}-side`, desktop, aimAt(centre, 90, 2, 3.9)], [`${s}-back`, desktop, aimAt(centre, 180, 2, 3.9)]);
+STANCE.push(['ui-phone-sway', phone, `${stanceOf('sway')}; click("[data-frame=full]"); click("[data-view=front]"); document.body.classList.contains("panel-closed") || closePanel.click()`, 1500]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, stance: STANCE, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]
@@ -297,6 +352,9 @@ const profile = await mkdtemp(path.join(tmpdir(), 'corpus-shoot-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const browser = spawn(exe, ['--headless', '--no-first-run', '--hide-scrollbars', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
+// the headless Chrome goes with this process however it ends (an interrupt, a kill, a hang on the way out)
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { browser.kill('SIGKILL'); process.exit(128 + (signal === 'SIGINT' ? 2 : signal === 'SIGTERM' ? 15 : 1)); });
+process.on('exit', () => { if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL'); });
 try {
   let port;
   for (let attempt = 0; attempt < 100 && !port; attempt++) {
@@ -339,5 +397,5 @@ try {
     console.log(path.join(out, name + '.png'));
   }
 } finally {
-  browser.kill(); await exited; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  browser.kill(); await Promise.race([exited, pause(3000).then(() => browser.kill('SIGKILL'))]); await rm(profile, { recursive: true, force: true, maxRetries: 3 });
 }

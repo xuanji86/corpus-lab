@@ -1,7 +1,7 @@
 import {StockingRuns} from './stocking-runs.js';
 import * as THREE from 'three';
 import {catmullClark,applyRows} from './subdiv.js';
-import {accumulateNormals,closestSkinVertex,fitWornGarment,reach} from './human.js';
+import {accumulateNormals,closestSkinVertex,fitWornGarment,reach,restOf} from './human.js';
 import {applyStrainShader,measureStrain,patchShader} from './strain.js';
 import {getLegCollider} from './bra.js';
 import {FINISH,textile} from './braView.js';
@@ -51,6 +51,15 @@ function nearestSeeds(H,skin,P,seeds) {
   }
 }
 
+// Which side of the body each fabric vertex lies on, and how far below its top edge, are read in the natural stance
+// (human.js: restOf): its x (c 0) or y (c 1) moved by as much as the skin under it (seed, level 3) moves between the
+// stances. The coordinate of P itself in the natural stance.
+function naturalX(H,P,seeds,c=0) {
+  const X=new Float32Array(seeds.length),N=restOf(H).base3,S=H.base3;
+  for(let i=0;i<seeds.length;i++){const j=3*seeds[i]+c;X[i]=P[3*i+c]+(N[j]-S[j]);}
+  return X;
+}
+
 // Cross sections of the actual leg/hips. A sliding cuff follows these measured
 // circumferences; a free pull never changes the wearer's fitted coordinates.
 class BodySections {
@@ -66,7 +75,7 @@ class BodySections {
     this.rows=Math.ceil((top+.015-this.low)/.004)+1;this.step=(top+.015-this.low)/(this.rows-1);
     this.bins=96;this.radius=new Float32Array(this.bins*this.rows).fill(Infinity);
     this.slip=new Float32Array(this.bins);
-    const P=layer.skin,center=new THREE.Vector2(),tau=2*Math.PI;
+    const P=layer.skin,X=restOf(layer.H).base3,center=new THREE.Vector2(),tau=2*Math.PI;
     const cos=Array.from({length:this.bins},(_,i)=>Math.cos(tau*i/this.bins)),sin=cos.map((_,i)=>Math.sin(tau*i/this.bins));
     const add=(row,ax,az,bx,bz)=>{
       let a=Math.atan2(az,ax),span=Math.atan2(bz,bx)-a;
@@ -84,7 +93,7 @@ class BodySections {
       const a=3*face[0];
       for(let k=1;k<face.length-1;k++){
         const b=3*face[k],c=3*face[k+1];
-        if(side && side*(P[a]+P[b]+P[c])<0)continue;
+        if(side && side*(X[a]+X[b]+X[c])<0)continue;
         const lo=Math.max(0,Math.ceil((Math.min(P[a+1],P[b+1],P[c+1])-this.low)/this.step));
         const hi=Math.min(this.rows-1,Math.floor((Math.max(P[a+1],P[b+1],P[c+1])-this.low)/this.step));
         for(let row=lo;row<=hi;row++){
@@ -107,7 +116,7 @@ class BodySections {
         if(near!==undefined){this.radius[k]=near;break;}
       }
     }
-    this.coarse=this.coordinates(layer.worn);this.fine=this.coordinates(layer.fineWorn);
+    this.coarse=this.coordinates(layer.worn,layer.wornX,layer.below);this.fine=this.coordinates(layer.fineWorn,layer.fineWornX,layer.fineBelow);
   }
   center(y,out) {
     if(!this.side)return out.set(this.pelvis[0],this.pelvis[2]);
@@ -118,14 +127,14 @@ class BodySections {
     const row=THREE.MathUtils.clamp((y-this.low)/this.step,0,this.rows-1.0001),i=Math.floor(row)*this.bins+k,n=(k+1)%this.bins-k,t=row-Math.floor(row);
     return (1-t)*(this.radius[i]*(1-frac)+this.radius[i+n]*frac)+t*(this.radius[i+this.bins]*(1-frac)+this.radius[i+this.bins+n]*frac);
   }
-  coordinates(P) {
+  coordinates(P,X,B) {
     const info=[],center=new THREE.Vector2(),tau=2*Math.PI;
     for(let i=0;i<P.length;i+=3){
-      const y=P[i+1];if(y<this.low || this.side*P[i]<0)continue;
+      const y=P[i+1];if(y<this.low || this.side*X[i/3]<0)continue;
       this.center(y,center);const x=P[i]-center.x,z=P[i+2]-center.y,r=Math.hypot(x,z);if(r<.005)continue;
       const u=((Math.atan2(z,x)/tau+1)%1)*this.bins,k=Math.floor(u),f=u-k;
       const surface=this.sample(y,k,f);if(!Number.isFinite(surface))continue;
-      info.push({o:i,y,r,x:x/r,z:z/r,k,f,surface});
+      info.push({o:i,y,r,x:x/r,z:z/r,k,f,surface,below:B[i/3]});
     }
     return info;
   }
@@ -133,7 +142,7 @@ class BodySections {
     const center=this.tmp ??= new THREE.Vector2();
     for(const q of data){
       const o=q.o, drop=this.slip[q.k]*(1-q.f)+this.slip[(q.k+1)%this.bins]*q.f;
-      const dist=this.top-q.y,zone=(this.leg?.095:.045)+1.9*drop;
+      const dist=q.below,zone=(this.leg?.095:.045)+1.9*drop; // below the top edge (a stance can tilt it)
       const t=THREE.MathUtils.clamp(1-dist/zone,0,1),y=q.y-drop*t*t*(3-2*t);
       if(t===0 && out[o]===canonical[o] && out[o+1]===q.y && out[o+2]===canonical[o+2])continue;
       this.center(y,center);
@@ -290,8 +299,7 @@ export class Legwear {
     this.worn=this.rest.slice();this.fineWorn=this.fineRest.slice();
     if(this.hose)this.runs=new StockingRuns(this);
     this.restSeed=this.seed.slice();this.wornSeed=this.seed.slice();this.fineWornSeed=this.fineSeed.slice();this.sections=new Map();
-    this.tops=this.legCuffs?[-Infinity,-Infinity]:[-Infinity];
-    for(let i=0;i<n;i++){const side=this.legCuffs&&this.worn[3*i]<0?1:0;this.tops[side]=Math.max(this.tops[side],this.worn[3*i+1]);}
+    this.tops=this.legCuffs?[-Infinity,-Infinity]:[-Infinity];this.measureTops();
     this.rawDrag=new THREE.Vector3();this.surfaceRevision=0;this.dirty=true;this.update();
   }
   // The pattern on this.H, fitted: the source garment's fit to it (fitWornGarment), on the cut pattern. Its rest
@@ -309,7 +317,9 @@ export class Legwear {
     this.correctSkin(rest,seed,Uint32Array.from({length:n},(_,i)=>i));
     const fineSeed=strongestParents(this.fine,strongestParents(this.mid,seed));
     const draft=applyRows(this.fine,applyRows(this.mid,rest,new Float32Array(3*this.mid.n)),new Float32Array(3*this.fine.n)),fineRest=draft.slice();
-    nearestSeeds(this.H,this.skin,fineRest,fineSeed);this.correctSkin(fineRest,fineSeed,this.all);this.joinSeams(fineRest,CLOSED);
+    // twice: in a deep crease (the groin of a leg turned in under the pelvis) the first push out from one side can
+    // leave the vertex nearer the other side, under its skin; the second pass sees that side
+    nearestSeeds(this.H,this.skin,fineRest,fineSeed);this.correctSkin(fineRest,fineSeed,this.all);this.correctSkin(fineRest,fineSeed,this.all);this.joinSeams(fineRest,CLOSED);
     return {rest,seed,draft,fineRest,fineSeed};
   }
   // The same garment on a reshaped body H (figure.js: a body style, band or leg change; this.skin now H's
@@ -322,8 +332,7 @@ export class Legwear {
     const fit=this.fitPattern(fitWornGarment(H,this.source.asset,shape)),n=this.asset.n;
     this.worn.set(fit.rest);this.wornSeed.set(fit.seed);this.fineWorn.set(fit.fineRest);this.fineWornSeed.set(fit.fineSeed);
     if(this.hose)restretch(this,fit.draft);
-    this.tops.fill(-Infinity);
-    for(let i=0;i<n;i++){const side=this.legCuffs&&this.worn[3*i]<0?1:0;this.tops[side]=Math.max(this.tops[side],this.worn[3*i+1]);}
+    this.measureTops();
     const slips=[...this.sections].map(([part,s])=>[part,s.slip]);this.sections.clear();
     if(this.state==='detached'){this.legSurface=getLegCollider(H);this.freeAwake=true;this.quiet=0;return;}
     this.rest.set(this.worn);this.fineRest.set(this.fineWorn);this.restSeed.set(this.wornSeed);this.fineSeed.set(this.fineWornSeed);
@@ -344,6 +353,16 @@ export class Legwear {
     this.cuff=null;this.changedSection=null;this.reset();
   }
   unpress() {releasePressure(this.cuffPressure);this.cuffPressure=null;}
+  // Each part's top edge as worn (tops: highest point), each vertex's side (wornX, fineWornX) and its depth below
+  // its part's top edge (below, fineBelow), these and the tops there (restTops) in the natural stance (naturalX).
+  measureTops() {
+    const H=this.H,part=x=>this.legCuffs&&x<0?1:0,W=this.worn,F=this.fineWorn;
+    this.wornX=naturalX(H,W,this.wornSeed);this.fineWornX=naturalX(H,F,this.fineWornSeed);
+    const Y=naturalX(H,W,this.wornSeed,1),FY=naturalX(H,F,this.fineWornSeed,1),top=this.tops.map(()=>-Infinity);
+    this.tops.fill(-Infinity);
+    for(let i=0;i<W.length/3;i++){const p=part(this.wornX[i]);this.tops[p]=Math.max(this.tops[p],W[3*i+1]);top[p]=Math.max(top[p],Y[i]);}
+    this.below=Float32Array.from(Y,(y,i)=>top[part(this.wornX[i])]-y);this.fineBelow=Float32Array.from(FY,(y,i)=>top[part(this.fineWornX[i])]-y);this.restTops=top;
+  }
   joinSeams(P,open=this.openSeams) {
     for(const seam of this.fineSeams)if(!open.has(seam.side))for(const [a,b] of seam.pairs)for(let k=0;k<3;k++){
       const i=3*a+k,j=3*b+k;P[i]=P[j]=(P[i]+P[j])*.5;
@@ -437,8 +456,8 @@ export class Legwear {
     this.pickPatch(center);this.leadAt(center,this.gripWarp??=new THREE.Vector3());
     this.grabState=this.state;this.startedAtRim=this.runs?this.runs.grab(this,center,hit):Boolean(this.rim[center]);this.lastTear=0;
     if(this.state==='detached')this.wakeFreeGrip();
-    const part=this.legCuffs&&this.worn[3*center]<0?1:0;
-    const high=this.tops[part]-this.worn[3*center+1] < (this.legCuffs?.078:.034);
+    const part=this.legCuffs&&this.wornX[center]<0?1:0;
+    const high=this.below[center] < (this.legCuffs?.078:.034);
     this.cuff=high && (this.hose||this.briefs) && this.state!=='detached'?{part,center,top:this.tops[part],side:this.legCuffs?(part?-1:1):0}:null;
     this.rawDrag.set(0,0,0);this.holdAge=0;this.gripped=true;this.elapsed=0;return true;
   }
@@ -633,14 +652,21 @@ export class Legwear {
         }
       }
     }
-    if(P[o+1]<floor){P[o+1]=floor;Q[o+1]=floor;Q[o]+=.65*(P[o]-Q[o]);Q[o+2]+=.65*(P[o+2]-Q[o+2]);}
+    // the floor (floor: [world up in this mesh's frame, its height]; the figure's stance can turn that frame)
+    const [ux,uy,uz,h0]=floor,h=ux*P[o]+uy*P[o+1]+uz*P[o+2]-h0;
+    if(h<0){
+      for(let k=0;k<3;k++)P[o+k]-=h*floor[k];
+      const dx=P[o]-Q[o],dy=P[o+1]-Q[o+1],dz=P[o+2]-Q[o+2],n=dx*ux+dy*uy+dz*uz; // no normal motion, 35 % of the sliding
+      Q[o]=P[o]-.35*(dx-n*ux);Q[o+1]=P[o+1]-.35*(dy-n*uy);Q[o+2]=P[o+2]-.35*(dz-n*uz);
+    }
   }
   advanceFree(dt) {
-    const P=this.pos,Q=this.prev,loss=Math.exp(-2.6*dt);
-    for(let o=0;o<P.length;o++){const x=P[o],velocity=(x-Q[o])*loss;Q[o]=x;P[o]=x+velocity-(o%3===1?9.81*dt*dt:0);}
+    const P=this.pos,Q=this.prev,loss=Math.exp(-2.6*dt),e=this.mesh.matrixWorld.elements,fall=9.81*dt*dt;
+    // world down in this mesh's frame (it keeps the figure's turn from when it came off)
+    for(let o=0;o<P.length;o++){const x=P[o],velocity=(x-Q[o])*loss;Q[o]=x;P[o]=x+velocity-fall*e[1+4*(o%3)];}
     this.lastWearerMatrix.copy(this.wearer.matrixWorld);
     this.toWearer.copy(this.wearer.matrixWorld).invert().multiply(this.mesh.matrixWorld);this.fromWearer.copy(this.toWearer).invert();
-    const floor=this.H.floorY-this.mesh.matrixWorld.elements[13]+.0014;
+    const floor=[e[1],e[5],e[9],this.H.floorY-e[13]+.0014];
     if(this.gripped)this.freeHand.lerp(this.rawDrag,1-Math.exp(-19*dt));
     const solve=edges=>{for(const e of edges){
       const i=3*e.a,j=3*e.b,dx=P[j]-P[i],dy=P[j+1]-P[i+1],dz=P[j+2]-P[i+2],length=Math.sqrt(dx*dx+dy*dy+dz*dz);

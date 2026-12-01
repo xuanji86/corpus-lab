@@ -166,6 +166,7 @@ export function prepareHuman(j) {
   refineBase(H);
   H.skinSeeds = new Map(j.pelvis?.skinSeeds);
   H.styleId = 'standard';
+  H.sway = j.pose && j.reaction ? decodeSway(n0, j.pose) : null;
   H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
   H.fullBody = Number.isFinite(j.feetY);
   H.floorY = H.fullBody ? j.feetY + SHIFT_Y : -.5;
@@ -390,6 +391,7 @@ export function applyBodyStyle(H, id, asset) {
     {...standard.reaction,pull:spreadPull(standard.reaction.idx.length,standard.reaction.pullAt,standard.reaction.pull0,own),
       right:spreadPull(standard.reaction.idx.length,standard.reaction.rightAt,standard.reaction.right0,asset.reaction.pullRight)} : null;
   view.legAsset=view.reaction && standard.legAsset && asset.legShapes ? asset.legShapes.ends : null;
+  view.sway=standard.sway && asset.pose ? decodeSway(standard.n0,asset.pose,standard.sway) : null;
   refineBase(view);
   setBodyMeasurements(view,asset,SHIFT_Y+vertical);
   return view;
@@ -452,6 +454,59 @@ function handClearance(H) {
   clearances.set(H, out);
   return out;
 }
+// A hand hangs beside its hip and thigh: as far as any point of them (base0) comes nearer than on src, the
+// forearm swings away at the elbow (as under the pull reaction, figure.js), so the hand keeps its clearance.
+// base0 and the wrist offsets in marks (from src's landmarks) in place.
+function swingHands(src, base0, marks) {
+  for (const side of handClearance(src)) {
+    let turn = 0, ux = 0, uz = 0;
+    for (const [p, dx, dz, r] of side.near) {
+      const o = 3 * p, t = ((base0[o] - src.base0[o]) * dx + (base0[o + 2] - src.base0[o + 2]) * dz) / r;
+      if (t > turn) { turn = t; ux = dx; uz = dz; }
+    }
+    if (!turn) continue;
+    // toward the hand (ux, uz): about the horizontal axis (-uz, 0, ux) through the elbow
+    const c = side.elbow, ax = -uz, az = ux, swing = (P, o, w) => {
+      const a = w * turn, cs = Math.cos(a), sn = Math.sin(a), x = P[o] - c[0], y = P[o + 1] - c[1], z = P[o + 2] - c[2], d = (ax * x + az * z) * (1 - cs);
+      P[o] = c[0] + x * cs - az * y * sn + ax * d; P[o + 1] = c[1] + y * cs + (az * x - ax * z) * sn; P[o + 2] = c[2] + z * cs + ax * y * sn + az * d;
+    };
+    for (let j = 0; j < side.arm.length; j++) swing(base0, 3 * side.arm[j], side.share[j]);
+    const at = src.landmarks[side.wrist].position, wrist = marks[side.wrist] ??= [0, 0, 0], q = at.map((x, k) => x + wrist[k]);
+    swing(q, 0, 1); for (let k = 0; k < 3; k++) wrist[k] = q[k] - at[k];
+  }
+}
+// In the S-shaped stance a hand hangs off the hip beside it by design: each forearm turns sideways at the elbow
+// until its hand is exactly as near the hip and thigh (level 0, the skin within 4 cm of it on src) as on src,
+// whether they came nearer or drew back. base0 and the wrist offsets in marks in place.
+function matchHands(src, base0, marks) {
+  // the skin as a surface: refined (cage vertices keep their numbers) with its normals
+  const surface = P => { const P1 = applyRows(src.S1, P, new Float32Array(3 * src.n1)), N1 = new Float32Array(3 * src.n1); accumulateNormals(src.faces1, null, P1, N1, Uint32Array.from({ length: src.n1 }, (_, i) => i)); return { P1, N1 }; };
+  const was = surface(src.base0), now = surface(base0);
+  for (const [s, side] of handClearance(src).entries()) {
+    const sign = s ? -1 : 1, hand = [], near = side.near.map(n => n[0]);
+    for (let j = 0; j < side.arm.length; j++) if (side.share[j] > .95 && src.base0[3 * side.arm[j] + 1] < src.landmarks[side.wrist].position[1] + .01) hand.push(side.arm[j]);
+    if (!hand.length || !near.length) continue;
+    const gap = ({ P1, N1 }, Q, a) => { // nearest hand point off the skin, along the skin's normal, with the hand turned by a (rad, outward)
+      const c = side.elbow, cs = Math.cos(sign * a), sn = Math.sin(sign * a); let best = Infinity;
+      for (const h of hand) {
+        const x = Q[3 * h] - c[0], y = Q[3 * h + 1] - c[1], hx = c[0] + x * cs - y * sn, hy = c[1] + x * sn + y * cs, hz = Q[3 * h + 2];
+        for (const v of near) {
+          const o = 3 * v, dx = hx - P1[o], dy = hy - P1[o + 1], dz = hz - P1[o + 2], d = dx * N1[o] + dy * N1[o + 1] + dz * N1[o + 2];
+          if (dx * dx + dy * dy + dz * dz - d * d < .025 ** 2) best = Math.min(best, d);
+        }
+      }
+      return best;
+    };
+    const want = gap(was, src.base0, 0);
+    let lo = -.25, hi = .25;
+    for (let it = 0; it < 24; it++) { const m = (lo + hi) / 2; if (gap(now, base0, m) < want) lo = m; else hi = m; }
+    const a = sign * (lo + hi) / 2, c = side.elbow, cs = Math.cos(a), sn = Math.sin(a);
+    const turn = (P, o, w) => { const x = P[o] - c[0], y = P[o + 1] - c[1], ca = Math.cos(w * a), sa = Math.sin(w * a); P[o] = c[0] + x * ca - y * sa; P[o + 1] = c[1] + x * sa + y * ca; };
+    for (let j = 0; j < side.arm.length; j++) turn(base0, 3 * side.arm[j], side.share[j]);
+    const at = src.landmarks[side.wrist].position, wrist = marks[side.wrist] ??= [0, 0, 0], q = at.map((x, k) => x + wrist[k]);
+    turn(q, 0, 1); for (let k = 0; k < 3; k++) wrist[k] = q[k] - at[k];
+  }
+}
 // The decoded slider ends of a body (any view of a style; null without them).
 const decodedEnds = new WeakMap();
 export function legShapes(H) {
@@ -486,26 +541,9 @@ export function withLegs(H, legs) {
     const gap = Math.min(.006, .35 * Math.abs(x0)), d = side * base0[o];
     if (d < gap) base0[o] = side * gap * Math.exp(d / gap - 1);
   }
-  // A hand hangs beside its hip and thigh: as far as any point of them comes nearer, the forearm swings
-  // away at the elbow (as under the pull reaction, figure.js), so the hand keeps its clearance.
-  for (const side of handClearance(src)) {
-    let turn = 0, ux = 0, uz = 0;
-    for (const [p, dx, dz, r] of side.near) {
-      const o = 3 * p, t = ((base0[o] - src.base0[o]) * dx + (base0[o + 2] - src.base0[o + 2]) * dz) / r;
-      if (t > turn) { turn = t; ux = dx; uz = dz; }
-    }
-    if (!turn) continue;
-    // toward the hand (ux, uz): about the horizontal axis (-uz, 0, ux) through the elbow
-    const c = side.elbow, ax = -uz, az = ux, swing = (P, o, w) => {
-      const a = w * turn, cs = Math.cos(a), sn = Math.sin(a), x = P[o] - c[0], y = P[o + 1] - c[1], z = P[o + 2] - c[2], d = (ax * x + az * z) * (1 - cs);
-      P[o] = c[0] + x * cs - az * y * sn + ax * d; P[o + 1] = c[1] + y * cs + (az * x - ax * z) * sn; P[o + 2] = c[2] + z * cs + ax * y * sn + az * d;
-    };
-    for (let j = 0; j < side.arm.length; j++) swing(base0, 3 * side.arm[j], side.share[j]);
-    const at = src.landmarks[side.wrist].position, wrist = marks[side.wrist] ??= [0, 0, 0], q = at.map((x, k) => x + wrist[k]);
-    swing(q, 0, 1); for (let k = 0; k < 3; k++) wrist[k] = q[k] - at[k];
-  }
+  swingHands(src, base0, marks);
   for (let o = 1; o < base0.length; o += 3) base0[o] -= feet;
-  const view = { ...src, base0, legs: Object.fromEntries(LEG_KEYS.map(k => [k, legs[k] || 0])), legSource: src, reaction: { ...R, pull, right } };
+  const view = { ...src, base0, legs: Object.fromEntries(LEG_KEYS.map(k => [k, legs[k] || 0])), legSource: src, legDrop: feet, reaction: { ...R, pull, right } };
   refineBase(view);
   view.landmarks = Object.fromEntries(Object.entries(src.landmarks).map(([name, { vertex, position }]) =>
     [name, { vertex, position: position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? feet : 0)) }]));
@@ -514,6 +552,223 @@ export function withLegs(H, legs) {
   view.bounds = { min, max, height: max[1] - min[1] };
   view.pelvisY = view.landmarks.pelvis?.position[1] ?? src.pelvisY;
   legViews.set(src, { tag, view });
+  return view;
+}
+
+// ---- the S-shaped stance (tools/build-body.mjs: swayField) -------------------------------------------
+// Two stances: 'sway' (weight on the right leg, the default) and 'natural' (the symmetric stance the asset
+// is built in). The sway offsets of a style (level 0, in the frame of the chest) move the pelvis, the legs
+// and the forearms; from under the breasts up nothing moves, so the cup fit, the tape measures and the
+// upper garment are the same body's. The figure is drawn turned by `roll` about the floor point under the
+// origin and moved by `shift` (x) and `lift` (y) (figure.js: the body transform).
+// lazy: one stance besides the natural one; a pose library would need its own asset per pose.
+export const STANCES = ['sway', 'natural'];
+function decodeSway(n0, asset, base = null) {
+  const m = base ? base.idx.length : asset.idx.length, idx = base ? base.idx : new Uint32Array(m);
+  if (!base) for (let k = 0, v = 0; k < m; k++) idx[k] = v += asset.idx[k];
+  if (asset.d.length !== 3 * m || idx[m - 1] >= n0 || !asset.d.every(Number.isFinite) || !Number.isFinite(asset.roll + asset.shift + asset.lift)) throw new Error('Invalid stance in body asset');
+  const d = new Float32Array(3 * m);
+  for (let o = 0; o < d.length; o++) d[o] = (asset.d[o] + (base ? base.ints[o] : 0)) * 1e-5;
+  const landmarks = Object.fromEntries(Object.entries(asset.landmarks).map(([k, v]) => [k, v.map(x => x * 1e-5)]));
+  return { idx, d, ints: base ? null : asset.d, roll: asset.roll, shift: asset.shift, lift: asset.lift, landmarks };
+}
+// The natural-stance body a view was derived from (itself for a natural view): sides and the rest frame of
+// the skin's detail are read from it.
+export const restOf = H => H.natural ?? H;
+const styleOf = H => { let s = H; while (s.legSource || s.bandSource) s = s.legSource ?? s.bandSource; return s; };
+// Per stance offset entry, the turn the stance gives the skin there (row-major 3 × 3): the rotation of
+// its ring of neighbours (polar part of their cross-covariance), from the style's natural rest to its stance.
+const swayTurns = new WeakMap();
+function stanceTurns(style) {
+  if (swayTurns.has(style)) return swayTurns.get(style);
+  const A = style.sway, P = style.base0, S = style.S1, R = new Float64Array(9 * A.idx.length), at = new Int32Array(style.n0).fill(-1);
+  A.idx.forEach((v, k) => { at[v] = k; });
+  const off = (v, c) => { const k = at[v]; return k < 0 ? 0 : A.d[3 * k + c]; };
+  // a ring of neighbours is nearly flat: the surface normals (level 1, where the cage vertices keep their
+  // numbers) pin the turn about the surface
+  const posed0 = P.slice(); A.idx.forEach((v, k) => { for (let c = 0; c < 3; c++) posed0[3 * v + c] += A.d[3 * k + c]; });
+  const all1 = Uint32Array.from({ length: style.n1 }, (_, i) => i), n0 = new Float32Array(3 * style.n1), n1 = new Float32Array(3 * style.n1);
+  accumulateNormals(style.faces1, null, style.base1, n0, all1);
+  accumulateNormals(style.faces1, null, applyRows(S, posed0, new Float32Array(3 * style.n1)), n1, all1);
+  const M = new Float64Array(9), X = new Float64Array(9), Y = new Float64Array(9);
+  for (let k = 0; k < A.idx.length; k++) {
+    const v = A.idx[k]; M.fill(0); let size = 0;
+    for (let q = S.rowStart[v]; q < S.rowStart[v + 1]; q++) {
+      const j = S.col[q]; if (j === v) continue;
+      for (let r = 0; r < 3; r++) { const e1 = P[3 * j + r] + off(j, r) - P[3 * v + r] - off(v, r); size += e1 * e1; for (let c = 0; c < 3; c++) M[3 * r + c] += e1 * (P[3 * j + c] - P[3 * v + c]); }
+    }
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) M[3 * r + c] += size * n1[3 * v + r] * n0[3 * v + c];
+    // Higham's iteration X <- (X + X^-T) / 2 converges to the polar rotation
+    let norm = 0; for (let i = 0; i < 9; i++) norm += M[i] * M[i]; norm = Math.sqrt(norm);
+    if (!(norm > 1e-12)) { R[9 * k] = NaN; continue; } // not on the surface (a garment anchor): below
+    for (let i = 0; i < 9; i++) X[i] = M[i] / norm * Math.sqrt(3);
+    for (let it = 0; it < 30; it++) {
+      const [a, b, c, d, e, f, g, h, i] = X, det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+      if (!(Math.abs(det) > 1e-12)) break;
+      // inverse transpose = cofactor matrix / det
+      Y[0] = (e * i - f * h) / det; Y[1] = -(d * i - f * g) / det; Y[2] = (d * h - e * g) / det;
+      Y[3] = -(b * i - c * h) / det; Y[4] = (a * i - c * g) / det; Y[5] = -(a * h - b * g) / det;
+      Y[6] = (b * f - c * e) / det; Y[7] = -(a * f - c * d) / det; Y[8] = (a * e - b * d) / det;
+      let change = 0; for (let q = 0; q < 9; q++) { const x = .5 * (X[q] + Y[q]); change += Math.abs(x - X[q]); X[q] = x; }
+      if (change < 1e-12) break;
+    }
+    // a degenerate ring (a garment anchor off the surface, a fan centre) gives no rotation
+    let skew = 0; for (let r = 0; r < 3; r++) for (let q = 0; q < 3; q++) skew += Math.abs(X[r] * X[q] + X[3 + r] * X[3 + q] + X[6 + r] * X[6 + q] - (r === q ? 1 : 0));
+    const det = X[0] * (X[4] * X[8] - X[5] * X[7]) - X[1] * (X[3] * X[8] - X[5] * X[6]) + X[2] * (X[3] * X[7] - X[4] * X[6]);
+    if (!(skew < 1e-6 && det > 0)) { R[9 * k] = NaN; continue; }
+    R.set(X, 9 * k);
+  }
+  // a vertex off the surface turns with the nearest one on it
+  for (let k = 0; k < A.idx.length; k++) if (Number.isNaN(R[9 * k])) {
+    const o = 3 * A.idx[k]; let best = Infinity, q = -1;
+    for (let j = 0; j < A.idx.length; j++) if (!Number.isNaN(R[9 * j])) { const u = 3 * A.idx[j], e = (P[u] - P[o]) ** 2 + (P[u + 1] - P[o + 1]) ** 2 + (P[u + 2] - P[o + 2]) ** 2; if (e < best) { best = e; q = j; } }
+    R.copyWithin(9 * k, 9 * q, 9 * q + 9);
+  }
+  swayTurns.set(style, R);
+  return R;
+}
+// The two thighs of the stance keep THIGH_ROOM between them on the simulated surface (level 1: two hosiery
+// layers and their cuffs), as the build keeps them in the stance itself (tools/build-body.mjs: swayField): where
+// a fuller thigh comes nearer, the free thigh's inner flesh gives way along the standing thigh's normal, the
+// give fading into the skin around it. In place on base0 (level 0; a cage vertex keeps its number at level 1).
+// lazy: the free thigh's skin within 5 cm of the other thigh in the style's stance, four passes; widen both if
+// a slider ever brings the thighs together elsewhere.
+const THIGH_ROOM = .0092, thighPairs = new WeakMap();
+function closestOnTriangle(p, a, b, c, out) { // Ericson, Real-Time Collision Detection 5.1.5
+  const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2], acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+  const apx = p[0] - a[0], apy = p[1] - a[1], apz = p[2] - a[2], set = (s, t) => { for (let k = 0; k < 3; k++) out[k] = a[k] + s * (b[k] - a[k]) + t * (c[k] - a[k]); };
+  const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz; if (d1 <= 0 && d2 <= 0) return set(0, 0);
+  const bpx = p[0] - b[0], bpy = p[1] - b[1], bpz = p[2] - b[2], d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz; if (d3 >= 0 && d4 <= d3) return set(1, 0);
+  const vc = d1 * d4 - d3 * d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) return set(d1 / (d1 - d3), 0);
+  const cpx = p[0] - c[0], cpy = p[1] - c[1], cpz = p[2] - c[2], d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz; if (d6 >= 0 && d5 <= d6) return set(0, 1);
+  const vb = d5 * d2 - d1 * d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) return set(0, d2 / (d2 - d6));
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); for (let k = 0; k < 3; k++) out[k] = b[k] + w * (c[k] - b[k]); return; }
+  const den = 1 / (va + vb + vc); set(vb * den, vc * den);
+}
+function keepThighRoom(style, base0) {
+  const S = style.S1, l1 = style.leg1;
+  let pairs = thighPairs.get(style);
+  if (!pairs) { // the candidates: free (left) thigh cage vertices near the standing thigh's faces, in the style's stance
+    const P = withStance(style, 'sway').base1, faces = style.faces1, near = new Set(), tris = [];
+    const right = []; for (let i = 0; i < style.n1; i++) if (l1[i] < -.6) right.push(i);
+    for (let v = 0; v < style.n1; v++) {
+      if (!(l1[v] > .6)) continue;
+      for (const j of right) if ((P[3 * v] - P[3 * j]) ** 2 + (P[3 * v + 1] - P[3 * j + 1]) ** 2 + (P[3 * v + 2] - P[3 * j + 2]) ** 2 < .05 ** 2) { near.add(v); break; }
+    }
+    const list = [...near];
+    for (const f of faces) if (f.every(i => l1[i] < -.6) && f.some(i => list.some(v => (P[3 * v] - P[3 * i]) ** 2 + (P[3 * v + 1] - P[3 * i + 1]) ** 2 + (P[3 * v + 2] - P[3 * i + 2]) ** 2 < .07 ** 2))) tris.push(f);
+    thighPairs.set(style, pairs = { free: Uint32Array.from(near), tris });
+  }
+  if (!pairs.free.length) return;
+  const n1 = style.n1, P1 = new Float32Array(3 * n1), q = [0, 0, 0], p = [0, 0, 0], at = i => [P1[3 * i], P1[3 * i + 1], P1[3 * i + 2]];
+  const push = new Float32Array(3 * style.n0);
+  for (let pass = 0; pass < 4; pass++) {
+    applyRows(S, base0, P1, 3);
+    push.fill(0); let any = false;
+    for (const v of pairs.free) {
+      p[0] = P1[3 * v]; p[1] = P1[3 * v + 1]; p[2] = P1[3 * v + 2];
+      let best = Infinity, gap = 0, nx = 0, ny = 0, nz = 0;
+      for (const f of pairs.tris) for (let k = 1; k + 1 < f.length; k++) {
+        const a = at(f[0]), b = at(f[k]), c = at(f[k + 1]); closestOnTriangle(p, a, b, c, q);
+        const d = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2; if (d >= best) continue;
+        let ux = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]), uy = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]), uz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        const l = Math.hypot(ux, uy, uz) || 1; ux /= l; uy /= l; uz /= l;
+        best = d; nx = ux; ny = uy; nz = uz; gap = (p[0] - q[0]) * ux + (p[1] - q[1]) * uy + (p[2] - q[2]) * uz;
+      }
+      const need = THIGH_ROOM + .0004 - gap; if (!(need > 0) || best > .03 ** 2) continue;
+      // the cage vertices this refined one is drawn from give way by as much (the most any of theirs needs)
+      for (let r = S.rowStart[v]; r < S.rowStart[v + 1]; r++) {
+        const j = 3 * S.col[r]; if (S.w[r] < .1) continue;
+        if (need > Math.hypot(push[j], push[j + 1], push[j + 2])) { push[j] = need * nx; push[j + 1] = need * ny; push[j + 2] = need * nz; }
+      }
+      any = true;
+    }
+    if (!any) return;
+    // fade into the thigh around: each neighbour takes half the mean of the pushed cage vertices it borders
+    const fade = push.slice();
+    for (let v = 0; v < style.n0; v++) {
+      if (push[3 * v] || push[3 * v + 1] || push[3 * v + 2] || !(l1[v] > .6)) continue;
+      let k = 0; const m = [0, 0, 0];
+      for (let r = S.rowStart[v]; r < S.rowStart[v + 1]; r++) { const j = S.col[r]; if (j === v || j >= style.n0) continue; k++; for (let c = 0; c < 3; c++) m[c] += push[3 * j + c]; }
+      if (k) for (let c = 0; c < 3; c++) fade[3 * v + c] = .5 * m[c] / k;
+    }
+    for (let o = 0; o < fade.length; o++) base0[o] += fade[o];
+  }
+}
+// The body H (any band, lower-body sliders) in the given stance. What H differs by from its style's natural
+// rest (the graded rib cage, the lower-body sliders) is carried into the stance turned with the skin it lies
+// on; the uniform drop of a longer leg is not turned. Exactly H from under the breasts up. 'natural' and a
+// body without a stance give H itself. Cached per H; shares the topology, bindings and caches keyed on them.
+const stanceViews = new WeakMap();
+export function withStance(H, stance) {
+  if (stance !== 'sway' || H.natural) return H;
+  const style = styleOf(H), A = style.sway;
+  if (!A) return H;
+  if (stanceViews.has(H)) return stanceViews.get(H);
+  const R = stanceTurns(style), S = style.base0, base0 = H.base0.slice(), drop = H.legDrop ?? 0;
+  // the hands swing clear of the legs in the stance itself (swingHands below), not as in the natural one
+  const arms = new Uint8Array(H.n0); if (H.legSource) for (const side of handClearance(H.legSource)) for (const v of side.arm) arms[v] = 1;
+  for (let k = 0; k < A.idx.length; k++) {
+    const v = A.idx[k], o = 3 * v, r = 9 * k;
+    const dx = arms[v] ? 0 : H.base0[o] - S[o], dy = arms[v] ? 0 : H.base0[o + 1] + drop - S[o + 1], dz = arms[v] ? 0 : H.base0[o + 2] - S[o + 2];
+    base0[o] = S[o] + A.d[3 * k] + R[r] * dx + R[r + 1] * dy + R[r + 2] * dz;
+    base0[o + 1] = S[o + 1] + A.d[3 * k + 1] + R[r + 3] * dx + R[r + 4] * dy + R[r + 5] * dz - drop;
+    base0[o + 2] = S[o + 2] + A.d[3 * k + 2] + R[r + 6] * dx + R[r + 7] * dy + R[r + 8] * dz;
+  }
+  if (H !== style) keepThighRoom(style, base0);
+  let reference = null, marks = {};
+  if (H.legSource) { reference = withStance(H.legSource, 'sway'); matchHands(reference, base0, marks); }
+  const at = new Int32Array(H.n0).fill(-1); A.idx.forEach((v, k) => { at[v] = k; });
+  const landmarks = Object.fromEntries(Object.entries(H.landmarks).map(([name, { vertex, position }]) => {
+    const s = style.landmarks[name].position, d = A.landmarks[name] ?? [0, 0, 0], k = at[vertex];
+    const dev = [position[0] - s[0], position[1] + drop - s[1], position[2] - s[2]];
+    const turned = k < 0 ? dev : [0, 1, 2].map(r => R[9 * k + 3 * r] * dev[0] + R[9 * k + 3 * r + 1] * dev[1] + R[9 * k + 3 * r + 2] * dev[2]);
+    return [name, { vertex, position: [0, 1, 2].map(c => s[c] + d[c] + turned[c] - (c === 1 ? drop : 0)) }];
+  }));
+  // The carried offsets put the free forefoot within millimetres of the floor; the ankle turns it onto the
+  // floor exactly as the standing sole lies (as the build solves it), by the foot's share of each vertex.
+  const c = Math.cos(A.roll), s = Math.sin(A.roll), F = H.floorY, worldY = o => s * base0[o] + c * (base0[o + 1] - F) + F;
+  const Rr = H.reaction;
+  if (Rr && (H.legSource || H.bandSource)) {
+    const free = [], stand = [], X = S;
+    for (let k = 0; k < Rr.idx.length; k++) {
+      const v = Rr.idx[k], o = 3 * v; if (X[o + 1] > H.floorY + .09) continue;
+      if (X[o] > 0 && Rr.foot[k] > 0) free.push(k); else if (X[o] < 0) stand.push(k);
+    }
+    const ankle = landmarks.leftAnkle.position, start = free.map(k => base0.slice(3 * Rr.idx[k], 3 * Rr.idx[k] + 3));
+    let low = Infinity; for (const k of stand) low = Math.min(low, worldY(3 * Rr.idx[k]));
+    // the toe-down turn (rad) at which the lowest point of the free foot meets the standing sole's level
+    const turnTo = a => {
+      let toe = Infinity;
+      free.forEach((k, j) => {
+        const o = 3 * Rr.idx[k], w = a * Rr.foot[k], ca = Math.cos(w), sa = Math.sin(w), q = start[j], y = q[1] - ankle[1], z = q[2] - ankle[2];
+        base0[o] = q[0]; base0[o + 1] = ankle[1] + y * ca - z * sa; base0[o + 2] = ankle[2] + y * sa + z * ca;
+        toe = Math.min(toe, worldY(o));
+      });
+      return toe - low;
+    };
+    let a0 = -.35, a1 = .35;
+    if (turnTo(a0) > 0 && turnTo(a1) < 0) for (let it = 0; it < 40; it++) { const m = (a0 + a1) / 2; if (turnTo(m) > 0) a0 = m; else a1 = m; }
+    turnTo((a0 + a1) / 2);
+  }
+  for (const name of ['leftSole', 'rightSole']) if (landmarks[name]) landmarks[name].position = Array.from(base0.subarray(3 * landmarks[name].vertex, 3 * landmarks[name].vertex + 3));
+  if (reference) for (const name of ['leftWrist', 'rightWrist']) landmarks[name].position = reference.landmarks[name].position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? drop - (reference.legDrop ?? 0) : 0));
+  const view = { ...H, base0, natural: H, stance: 'sway', landmarks, roll: A.roll, poseShift: A.shift };
+  refineBase(view);
+  // the soles as drawn (turned by roll about the floor point): the figure is lifted onto the floor by the
+  // lowest, and the pull reaction keeps that one there
+  let low = Infinity; for (let o = 0; o < base0.length; o += 3) if (base0[o + 1] < F + .1) low = Math.min(low, worldY(o));
+  view.poseLift = F - low;
+  if (Rr) {
+    const soles = []; for (let k = 0; k < Rr.idx.length; k++) if (worldY(3 * Rr.idx[k]) < low + .012) soles.push(k);
+    view.reaction = { ...Rr, soles: Uint32Array.from(soles) };
+  }
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
+  view.bounds = { min, max, height: max[1] - min[1] };
+  view.pelvisY = landmarks.pelvis?.position[1] ?? H.pelvisY;
+  stanceViews.set(H, view);
   return view;
 }
 
@@ -804,7 +1059,8 @@ export function lowerBody(H) {
   if (lowerFrames.has(H)) return lowerFrames.get(H);
   const shapes = H.reaction ? legShapes(H) : null;
   if (!shapes) { lowerFrames.set(H, null); return null; }
-  const n0 = H.n0, n1 = H.n1, P1 = H.base1, L = H.landmarks, legs = H.legs ?? {};
+  // sides and the distance from the mirror plane are read on the natural stance (restOf)
+  const n0 = H.n0, n1 = H.n1, P1 = H.base1, X1 = restOf(H).base1, L = H.landmarks, legs = H.legs ?? {};
   // how much each lean end takes away, 0..1 (level 0), refined to the simulated level
   const share = key => {
     const d = shapes[key][0].d, f = new Float32Array(n0); let most = 0;
@@ -818,15 +1074,17 @@ export function lowerBody(H) {
   const breast2 = new Uint8Array(H.n2);
   for (const v of H.wide3.list) for (let k = H.S3.rowStart[v]; k < H.S3.rowStart[v + 1]; k++) breast2[H.S3.col[k]] = 1;
   for (let v = 0; v < H.n2; v++) if (breast2[v]) for (let k = H.S2.rowStart[v]; k < H.S2.rowStart[v + 1]; k++) inside[H.S2.col[k]] = 0;
-  const knee = Math.max(L.leftKnee.position[1], L.rightKnee.position[1]), hip = .5 * (L.leftHip.position[1] + L.rightHip.position[1]);
+  const Ln = restOf(H).landmarks, knee = Math.max(Ln.leftKnee.position[1], Ln.rightKnee.position[1]), hip = .5 * (Ln.leftHip.position[1] + Ln.rightHip.position[1]);
   const style = LOWER_STYLE[H.styleId] ?? LOWER_STYLE.standard, mob = new Float32Array(n1), depth = new Float32Array(n1);
   const full = (key, w) => w * (1 + .35 * clamp(legs[key] || 0, -1, 1));
   // the hands hang 6-8 mm off the thighs: the skin within 4 cm of them (handClearance), and a little around
   // it, stays put
-  const near0 = new Float32Array(n0); for (const side of handClearance(H.legSource ?? H)) for (const [v] of side.near) near0[v] = 1;
+  const near0 = new Float32Array(n0); for (const side of handClearance(restOf(H).legSource ?? restOf(H))) for (const [v] of side.near) near0[v] = 1;
+  // in the S-shaped stance the hands hang by other skin: that too, and its mirror image (the region stays symmetric)
+  if (H.natural) for (const side of handClearance(H)) for (const [v] of side.near) { near0[v] = 1; const k = H.reaction.at[v]; if (k >= 0) near0[H.reaction.idx[H.reaction.mirror[k]]] = 1; }
   const near = applyRows(H.S1, near0, new Float32Array(n1), 1);
   for (let i = 0; i < n1; i++) {
-    const o = 3 * i, x = P1[o], y = P1[o + 1];
+    const o = 3 * i, x = X1[o], y = X1[o + 1];
     if (!inside[i] || H.arm1[i] > .02) continue;
     const f = Math.max(b[i], t[i], .8 * h[i]);
     const m = smooth(.1, .45, f) * smooth(.006, .035, Math.abs(x)) * smooth(knee + .05, knee + .15, y) * (1 - smooth(hip + .03, hip + .11, y)) * (1 - smooth(0, .25, near[i]));
@@ -838,8 +1096,8 @@ export function lowerBody(H) {
   const all1 = Uint32Array.from({ length: n1 }, (_, i) => i), baseN = new Float32Array(3 * n1);
   accumulateNormals(H.faces1, null, P1, baseN, all1);
   const base = P1.slice(), side = new Int8Array(n1);
-  for (let i = 0; i < n1; i++) { const o = 3 * i; side[i] = P1[o] >= 0 ? 1 : -1; for (let c = 0; c < 3; c++) base[o + c] -= depth[i] * baseN[o + c]; }
-  const { edges, tris } = simTopology(H, P1, mob);
+  for (let i = 0; i < n1; i++) { const o = 3 * i; side[i] = X1[o] >= 0 ? 1 : -1; for (let c = 0; c < 3; c++) base[o + c] -= depth[i] * baseN[o + c]; }
+  const { edges, tris } = simTopology(H, X1, mob);
   const origin = { 1: L.leftHip.position.slice(), [-1]: L.rightHip.position.slice() };
   // bulge: what a hand presses in comes up within about 6 cm of it (soft.js), not over the whole region;
   // match: a weak whole-region shape match, so a press stays local

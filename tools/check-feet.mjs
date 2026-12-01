@@ -49,15 +49,18 @@ try {
     // body points (rest, level 0) in the world
     const world = p => l.body.localToWorld(new T.Vector3(...p)).toArray();
     const H = () => l.humanData, P = () => H().base0;
-    const extreme = (test, score) => { let best = null, s = -Infinity; const p = P(); for (let i = 0; i < p.length; i += 3) if (test(p[i], p[i + 1], p[i + 2]) && score(p[i], p[i + 1], p[i + 2]) > s) { s = score(p[i], p[i + 1], p[i + 2]); best = [p[i], p[i + 1], p[i + 2]]; } return best; };
+    // chosen on the natural stance (the same skin in either stance), placed as drawn
+    const N = () => H().natural ?? H();
+    const extreme = (test, score, natural = false) => { let best = null, s = -Infinity; const p = N().base0, q = natural ? p : P(); for (let i = 0; i < p.length; i += 3) if (test(p[i], p[i + 1], p[i + 2]) && score(p[i], p[i + 1], p[i + 2]) > s) { s = score(p[i], p[i + 1], p[i + 2]); best = [q[i], q[i + 1], q[i + 2]]; } return best; };
     // the body parts each view must show: points on the skin (rest, body frame)
     const parts = view => {
-      const L = H().landmarks, f = H().floorY, ankle = L.leftAnkle.position[1], knee = L.leftKnee.position[1];
-      const toe = s => extreme((x, y) => s * x > 0 && y < f + .03, (x, y, z) => z), heel = s => extreme((x, y) => s * x > 0 && y < ankle, (x, y, z) => -z);
+      const L = N().landmarks, f = H().floorY, ankle = L.leftAnkle.position[1], knee = L.leftKnee.position[1], drawn = H().landmarks;
+      const toe = (s, natural) => extreme((x, y) => s * x > 0 && y < f + .03, (x, y, z) => z, natural), heel = s => extreme((x, y) => s * x > 0 && y < ankle, (x, y, z) => -z);
       const instep = s => extreme((x, y) => s * x > 0 && Math.abs(y - ankle) < .01, (x, y, z) => z), under = s => extreme((x, y, z) => s * x > 0 && y < ankle && z < L.leftAnkle.position[2], (x, y) => -y);
       const hollow = s => extreme((x, y) => s * x > .03 && Math.abs(y - knee) < .01, (x, y, z) => -z);
+      // (in the S-shaped stance the free foot stands on its toes: the outermost point of the toes, not of the ball)
       return { feet: [instep(1), instep(-1), toe(1), toe(-1)], 'feet-side': [toe(1), heel(1)], heel: [heel(1), heel(-1)],
-        toes: [toe(1), extreme((x, y, z) => x > 0 && y < f + .03, x => x)], sole: [L.leftSole.position, L.rightSole.position, toe(1), toe(-1), under(1), under(-1)], knee: [hollow(1), hollow(-1)] }[view];
+        toes: [toe(1), extreme((x, y, z) => x > 0 && y < f + .03 && (!H().natural || z > toe(1, true)[2] - .045), x => x)], sole: [drawn.leftSole.position, drawn.rightSole.position, toe(1), toe(-1), under(1), under(-1)], knee: [hollow(1), hollow(-1)] }[view];
     };
     // in the frame, and the first surface on its line of sight within 2.5 cm of it
     const seen = view => parts(view).map(p => {
@@ -74,12 +77,16 @@ try {
     // relative to the plain knit on the front of the calf: down the top of the second toe and along under it (heel
     // to tip) and up the back of the heel, on the body it is worn on now.
     const knit = async () => {
-      const { footFrame, footToes } = await import(new URL('src/human.js', location.href)), h = H(), L = h.landmarks, g = layer(), m = g.mesh.material;
+      const { footFrame, footToes, restOf } = await import(new URL('src/human.js', location.href)), drawn = H(), h = restOf(drawn), L = h.landmarks, g = layer(), m = g.mesh.material;
       for (let n = 0; n < 200 && !m.map.image?.width; n++) await new Promise(r => requestAnimationFrame(r));
       // the texture's alpha as served (a 2D canvas keeps alpha exactly; only colour is rounded by premultiplying)
-      const G = g.mesh.geometry, P = G.attributes.position, N = G.attributes.normal, UV = G.attributes.uv, { width: w, height: hh } = m.map.image;
+      const G = g.mesh.geometry, D = G.attributes.position, N = G.attributes.normal, UV = G.attributes.uv, { width: w, height: hh } = m.map.image;
       const canvas = new OffscreenCanvas(w, hh), ctx = canvas.getContext('2d'); ctx.drawImage(m.map.image, 0, 0);
       const { data } = ctx.getImageData(0, 0, w, hh);
+      // the feet are found in the natural stance (both on the floor); each drawn fabric vertex is carried there by as
+      // much as the skin under it moves between the stances (zero in the natural stance)
+      const near = (i, c) => { const s = 3 * g.fineSeed[g.src[i]] + c; return h.base3[s] - drawn.base3[s]; };
+      const P = { count: D.count, getX: i => D.getX(i) + near(i, 0), getY: i => D.getY(i) + near(i, 1), getZ: i => D.getZ(i) + near(i, 2) };
       const tau = i => -Math.log(Math.max(1 - data[4 * (Math.min(hh - 1, Math.floor((1 - UV.getY(i)) * hh)) * w + Math.min(w - 1, Math.floor(UV.getX(i) * w))) + 3] / 255, 1e-4));
       let calf = 0, z = -Infinity;
       for (let i = 0; i < P.count; i++) if (Math.abs(P.getY(i) - h.floorY - .2) < .02 && P.getZ(i) > z) { z = P.getZ(i); calf = tau(i); }
@@ -173,7 +180,7 @@ try {
   for (const hose of ['sheer-stockings', 'pantyhose-01']) {
     await evaluate(`feet.pick('hoseChoices', '${hose}'); feet.click('#toolPinch'); feet.click('[data-frame=feet]'); feet.click('[data-view=sole]'); __lab.tick(30, 1 / 120); 0`);
     // the ball of the left foot
-    const p = await evaluate(`(() => { const f = feet.H().floorY, tip = feet.extreme((x, y) => x > 0 && y < f + .03, (x, y, z) => z)[2];
+    const p = await evaluate(`(() => { const f = feet.H().floorY, tip = feet.extreme((x, y) => x > 0 && y < f + .03, (x, y, z) => z, true)[2];
       const ball = feet.extreme((x, y, z) => x > 0 && y < f + .02 && z > tip - .075 && z < tip - .045, (x, y) => -y), q = feet.pixel(feet.world(ball)); return { ...q, hit: __lab.pickAt(q.x, q.y) }; })()`);
     const r = { picked: p.hit?.kind === "legwear" && p.hit.layer === hose, at: p };
     await mouse('mousePressed', p); await evaluate('__lab.tick(4, 1 / 120); 0');

@@ -12,7 +12,8 @@
 //      first): the 32 garment band, the smallest there is, is too small only for a larger rib cage;
 //   C: bra on, pantyhose with a run.
 // Then every body control in turn: a leg slider, a leg preset, each body style, the body band, the body cup
-// (with the automatic size following it), a breast shape preset and a shape slider. After each, nothing may be
+// (with the automatic size following it), a breast shape preset, a shape slider, and the stance to the other one and
+// back (the page's own stance: ?stance=natural opens in the natural one). After each, nothing may be
 // put back on or mended: the bra keeps its state (and, unless worn, the same garment), every lower garment its
 // state, tears, open seams, missing faces, runs and cuff drop; what lies on the floor stays there; and what is
 // still on the body sits on the new body: no fabric under the skin, and as close to it as when intact.
@@ -137,6 +138,8 @@ try {
     ['文胸尺码:罩杯 C', () => evaluate(`click('#braCups [data-v=C]')`)],
     ['文胸尺码:下围 34', () => evaluate(`click('#braBands [data-v="34"]')`)],
     ['自动配码开关', () => evaluate(`autoBraSize.click()`)],
+    ['姿势切换', () => evaluate(`click('#stances [aria-pressed=false]')`)],
+    ['姿势切换回来', () => evaluate(`click('#stances [aria-pressed=false]')`)],
   ];
   const DESCRIBE = { state: '状态', tears: '撕裂数', openSeams: '开了的缝', damageFaces: '去掉的面数', runs: '抽丝处', draw: '绘制的三角形', shifted: '破损带来的图案偏移' };
 

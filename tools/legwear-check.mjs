@@ -33,7 +33,9 @@ export function setupLegwearProbe() {
     },
     cuffTarget(id) {
       const g=pick(id), V=new T.Vector3(),r=document.querySelector('#scene').getBoundingClientRect();
-      const ids=Array.from({length:g.asset.n},(_,i)=>i).filter(i=>g.pos[3*i]>.015 && g.tops[0]-g.worn[3*i+1]<(g.hose?.036:.025));
+      // the top edge: in the S-shaped stance the waistband slopes with the pelvis, so it is the top within 2 cm across
+      const W=g.worn,top=i=>{if(!l.humanData.natural)return g.tops[0];let y=-Infinity;for(let j=0;j<g.asset.n;j++)if(Math.abs(W[3*j]-W[3*i])<.02&&W[3*j+2]*W[3*i+2]>0)y=Math.max(y,W[3*j+1]);return y;};
+      const ids=Array.from({length:g.asset.n},(_,i)=>i).filter(i=>g.pos[3*i]>.015 && top(i)-g.worn[3*i+1]<(g.hose?.036:.025));
       ids.sort((a,b)=>(g.pos[3*b+2]-.5*Math.abs(g.pos[3*b]-.10))-(g.pos[3*a+2]-.5*Math.abs(g.pos[3*a]-.10)));
       for(const i of ids){
         V.fromArray(g.pos,3*i);g.mesh.localToWorld(V).project(l.camera);
@@ -49,12 +51,14 @@ export function setupLegwearProbe() {
       const g=pick(id),p=g.mesh.geometry.attributes.position.array,initial=cuffBaseline.get(g.asset.id);
       if(!initial||initial.length!==p.length)throw Error('Capture the worn cuff before measuring a pull.');
       let remote=0,foot=0,peak=0,down=0;
+      // the other leg and the feet: in the S-shaped stance read on the natural one (Legwear.fineWornX, fineBelow)
+      const sway=Boolean(l.humanData.natural);
       for(let i=0;i<g.src.length;i++){
         const o=3*i,lateral=initial[o],y=initial[o+1],vertical=y-p[o+1];
         const d=1000*Math.hypot(p[o]-lateral,vertical,p[o+2]-initial[o+2]);peak=Math.max(peak,d);
-        if(lateral<0)remote=Math.max(remote,d);
-        if(y<g.tops[0]-.48)foot=Math.max(foot,d);
-        if(lateral>0 && y>g.tops[0]-.045)down=Math.max(down,1000*vertical);
+        if((sway?g.fineWornX[g.src[i]]:lateral)<0)remote=Math.max(remote,d);
+        if(sway?g.fineBelow[g.src[i]]>.48:y<g.tops[0]-.48)foot=Math.max(foot,d);
+        if((sway?g.fineWornX[g.src[i]]:lateral)>0 && (sway?g.fineBelow[g.src[i]]<.045:y>g.tops[0]-.045))down=Math.max(down,1000*vertical);
       }
       return {peak,remote,foot,down,active:g.active.length};
     },

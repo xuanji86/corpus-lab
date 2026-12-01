@@ -7,10 +7,12 @@ export function setupPantyhoseProbe() {
   const canvas=l.renderer.domElement;
   let skin;l.camera.parent.traverseVisible(o=>{if(o.geometry?.hasAttribute('aMask'))skin=o;});
   let start,side;
+  // heights and sides on the natural stance (Legwear.below, wornX): in the S-shaped one the waist slopes with the pelvis
+  const sway=Boolean(l.humanData.natural),nY=i=>sway?g.restTops[0]-g.below[i]:g.worn[3*i+1],nX=i=>sway?g.wornX[i]:g.pos[3*i],top=()=>sway?g.restTops[0]:g.tops[0];
   function begin(){
     // The waist edge dips about 4 cm at the front; a grab slides the waist only within
     // 3.4 cm of its highest point (Legwear.grab). Choose among those points.
-    const r=canvas.getBoundingClientRect(),ids=g.cuffPressure.sides[0].rows[0].filter(i=>g.tops[0]-g.worn[3*i+1]<.030);
+    const r=canvas.getBoundingClientRect(),ids=g.cuffPressure.sides[0].rows[0].filter(i=>top()-nY(i)<.030);
     ids.sort((a,b)=>(g.pos[3*b+2]+.30*g.pos[3*b])-(g.pos[3*a+2]+.30*g.pos[3*a]));
     const eye=l.camera.getWorldPosition(new T.Vector3());
     for(const i of ids){
@@ -19,15 +21,15 @@ export function setupPantyhoseProbe() {
       // The pointer must land on this waistband point itself, not on hosiery that
       // covers it along the same ray (the front of the hip, a few cm lower).
       if(hit?.layer!==g.asset.id || Math.abs(hit.d-depth)>.006 || document.elementFromPoint(x,y)!==canvas)continue;
-      start=g.pos.slice();side=Math.sign(g.pos[3*i]);return {x,y,px:r.height/(2*hit.d*Math.tan(l.camera.fov*Math.PI/360))};
+      start=g.pos.slice();side=Math.sign(nX(i));return {x,y,px:r.height/(2*hit.d*Math.tan(l.camera.fov*Math.PI/360))};
     }
     throw Error('No pickable pantyhose waistband on the posed mesh.');
   }
   function movement(){
     let down=0,opposite=0,atFoot=0;
     for(let i=0;i<g.pos.length;i+=3){
-      const dy=1000*(start[i+1]-g.pos[i+1]);if(start[i+1]>g.tops[0]-.04){down=Math.max(down,dy);if(side*start[i]<-.02)opposite=Math.max(opposite,dy);}
-      if(start[i+1]<l.humanData.floorY+.09)atFoot=Math.max(atFoot,1000*Math.hypot(g.pos[i]-start[i],g.pos[i+1]-start[i+1],g.pos[i+2]-start[i+2]));
+      const dy=1000*(start[i+1]-g.pos[i+1]),y=sway?nY(i/3):start[i+1],x=sway?nX(i/3):start[i];if(y>top()-.04){down=Math.max(down,dy);if(side*x<-.02)opposite=Math.max(opposite,dy);}
+      if((sway?(l.humanData.natural.floorY):l.humanData.floorY)+.09>y)atFoot=Math.max(atFoot,1000*Math.hypot(g.pos[i]-start[i],g.pos[i+1]-start[i+1],g.pos[i+2]-start[i+2]));
     }
     return {down,opposite,atFoot,state:g.state,active:g.active.length};
   }
@@ -71,8 +73,8 @@ export function setupPantyhoseProbe() {
     const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0,512,512);
     const pixels=ctx.getImageData(0,0,512,512).data,seat=[],leg=[];
     g.asset.faces.forEach((f,i)=>{
-      const y=f.reduce((s,v)=>s+g.worn[3*v+1],0)/f.length;
-      const bucket=y>g.tops[0]-.17?seat:y<g.tops[0]-.38&&y>l.humanData.floorY+.10?leg:null;
+      const y=f.reduce((s,v)=>s+nY(v),0)/f.length;
+      const bucket=y>top()-.17?seat:y<top()-.38&&y>l.humanData.floorY+.10?leg:null;
       if(!bucket)return;
       const uv=g.asset.uvs[i],u=uv.reduce((s,q)=>s+q[0],0)/f.length,v=uv.reduce((s,q)=>s+q[1],0)/f.length;
       bucket.push(pixels[4*(Math.min(511,Math.max(0,Math.floor((1-v)*512)))*512+Math.min(511,Math.max(0,Math.floor(u*512))))+3]);

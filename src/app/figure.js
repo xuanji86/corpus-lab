@@ -4,7 +4,7 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, withLegs, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, restOf, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Legwear } from '../legwear.js';
 import { legOpenings } from '../hosiery-pressure.js';
 import { setHosieryLook } from '../hosiery-material.js';
@@ -25,7 +25,9 @@ export const params = { ...SHAPES.teardrop, size: CUPS.D, band:32, soft: .55, ni
 // ---- geometry -------------------------------------------------------------
 // H: the MakeHuman-derived body. Level 1 is simulated (soft.*), level 3 is drawn.
 export let rawBody=await loadHuman();
-export let H=withBand(rawBody,params.band);
+// 'sway' (the S-shaped stance, the default) or 'natural' (human.js: withStance); ?stance=natural opens in the natural one
+params.stance=new URLSearchParams(location.search).get('stance')==='natural'?'natural':'sway';
+export let H=withStance(withBand(rawBody,params.band),params.stance);
 fitStageTo(H);
 params.garment = H.garment.id;
 params.bodyStyle = H.styleId;
@@ -58,7 +60,7 @@ skinGeo.setAttribute('aFlush', new THREE.BufferAttribute(new Float32Array(NR), 1
 skinGeo.setAttribute('aStrain', new THREE.BufferAttribute(new Float32Array(NR), 1).setUsage(THREE.DynamicDrawUsage));
 skinGeo.setAttribute('uv', new THREE.BufferAttribute(H.render.uv, 2));
 skinGeo.setAttribute('aMask', new THREE.BufferAttribute(new Float32Array(2 * NR), 2));
-setSkinBody(skinMat, skinGeo, H);
+setSkinBody(skinMat, skinGeo, restOf(H)); // the skin's detail hangs on the natural rest, whatever the stance
 const skin = new THREE.Mesh(skinGeo, skinMat); skin.castShadow = skin.receiveShadow = true; skin.frustumCulled = false; body.add(skin);
 const proxyGeo = new THREE.BufferGeometry();
 proxyGeo.setIndex(H.faces1.flatMap(f => [f[0], f[1], f[2], f[0], f[2], f[3]])); // Arms occlude the cloth even though they cannot be grabbed.
@@ -71,7 +73,7 @@ export let braMesh = null, braView = null; // braMesh: the bare cloth, used for 
 // which refined vertices a simulated displacement can reach (fixed by the mesh)
 const dyn1 = Uint8Array.from(H.mob1, v => v > 0 ? 1 : 0), dyn2 = reach(H.S2, dyn1), dyn3 = reach(H.S3, dyn2.mask);
 const d2 = new Float32Array(3 * H.n2), d3 = new Float32Array(3 * H.n3), P3 = new Float32Array(3 * H.n3), N3 = new Float32Array(3 * H.n3);
-const all3 = Uint32Array.from({ length: H.n3 }, (_, i) => i), side3 = Int8Array.from({ length: H.n3 }, (_, i) => H.base3[3 * i] >= 0 ? 1 : -1);
+const all3 = Uint32Array.from({ length: H.n3 }, (_, i) => i), side3 = Int8Array.from({ length: H.n3 }, (_, i) => restOf(H).base3[3 * i] >= 0 ? 1 : -1);
 const wide = { verts: H.wide3.list, faces: null }; // what a rebuild can change
 const flush1 = new Float32Array(H.n1), flush2 = new Float32Array(H.n2), flush3 = new Float32Array(H.n3); let flushing = 0; // redness left by handling
 const strain1 = new Float32Array(H.n1), strain2 = new Float32Array(H.n2), strain3 = new Float32Array(H.n3);
@@ -101,7 +103,7 @@ export function regenerate(newBody = false, sameUpper=false) {
   const { nat, sup } = human, n3 = H.n3;
   if (!wide.faces) wide.faces = facesOf(wide.verts);
   const oldSup = soft ? soft.sup.slice() : [1, 1];
-  soft = new Soft(human.sim, params.soft);
+  soft = new Soft(human.sim, params.soft); soft.setLean(H.roll ?? 0);
   restLengths = new Float32Array(soft.ea.length); strainRestDirty = true;
   soft.setSupport(oldSup[0], oldSup[1], true);
   body.updateMatrixWorld(); soft.place(body.matrixWorld);
@@ -241,15 +243,16 @@ function applyGarmentSupport() {
 
 // Rebuild the upper body after its rib cage (band) or style changed. The caller reframes the camera.
 function fitUpperBody() {
-  notify('release');H=withLegs(withBand(rawBody,params.band),params.legs); params.bodyStyle=rawBody.styleId;
+  notify('release');H=bodyNow(); params.bodyStyle=rawBody.styleId;
   flush1.fill(0); skinGeo.attributes.aFlush.array.fill(0); skinGeo.attributes.aFlush.needsUpdate=true; flushing=0;
   regenerate(true);
 }
 // The lower body changed shape: the skin, its pull reaction and the lower wear are refitted to it. The
 // upper body is the same (or lifted with longer legs): the upper garment refits as for a breast slider.
 // The view hears 'reshaped' once the new body is drawn.
+const bodyNow=()=>withStance(withLegs(withBand(rawBody,params.band),params.legs),params.stance);
 function fitLegs() {
-  notify('release');H=withLegs(withBand(rawBody,params.band),params.legs);
+  notify('release');H=bodyNow();
   regenerate(true,true);notify('reshaped');
 }
 
@@ -444,6 +447,7 @@ function updateBody(dt) {
     body.rotation.set(reflex.sway.z.v / lever, motion.yaw + reflex.twist.v, -reflex.sway.x.v / lever, 'YXZ');
     leanPivot.set(0, pivot, 0).applyEuler(body.rotation);
     body.position.set(motion.x, motion.y + pivot - leanPivot.y, -leanPivot.z); body.position.x -= leanPivot.x;
+    if (H.roll) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(stanceMatrix()).decompose(body.position, body.quaternion, body.scale); }
   }
   body.updateMatrixWorld();
   sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
@@ -466,43 +470,65 @@ function updateBody(dt) {
 const react = { pose: null, warp: null, version: 0, written: false, zero: false, armsOut: false, stale: false, rest: null, last: new Float64Array(9) };
 const reactPose = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
 const leanEuler = new THREE.Euler(), leanMatrix = new THREE.Matrix4(), leanAt = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+// The stance's own turn of the drawn figure (human.js: withStance): by roll about the floor point under the
+// origin, then shift and lift. Identity in the natural stance (H.roll unset).
+const stanceM = new THREE.Matrix4(), stanceT = new THREE.Matrix4();
+function stanceMatrix() {
+  const F = H.floorY;
+  stanceM.makeTranslation(H.poseShift, H.poseLift + F, 0).multiply(stanceT.makeRotationZ(H.roll)).multiply(stanceT.makeTranslation(0, -F, 0));
+  return stanceM;
+}
 function poseBody(p) {
-  const L = H.landmarks, cy = reflex.hipY, O = [p.pitch, p.twist, p.roll];
-  reactPose.left = p.left; reactPose.right = p.right;
+  const L = H.landmarks, cy = reflex.hipY, O = [p.pitch, p.twist, p.roll], shift = [p.shift.x, p.shift.z], pivot = [0, cy];
+  // In the S-shaped stance the weight is already on one leg: the pull leans the figure (and the legs turn back
+  // under the lean, the feet planted) but no leg gives way (lazy: the pull poses are built from the natural
+  // stance only; build them from the sway stance too if a pulled leg must bend there).
+  reactPose.left = H.stance ? 0 : p.left; reactPose.right = H.stance ? 0 : p.right;
+  // The lean turns the figure as drawn, the stance's own turn under it: in the body's frame its axis, the hips'
+  // shift and the pivot at hip height are turned back by the stance's roll.
+  if (H.roll) {
+    const c = Math.cos(H.roll), s = Math.sin(H.roll), x = O[0], y = O[1], q = leanAt.set(0, cy, 0).applyMatrix4(stanceT.copy(stanceMatrix()).invert());
+    O[0] = c * x + s * y; O[1] = -s * x + c * y; shift[0] *= c; pivot[0] = q.x; pivot[1] = q.y;
+  }
   const legs = [['left', L.leftHip.position, L.leftAnkle.position], ['right', L.rightHip.position, L.rightAnkle.position]];
   // Where the lean and shift carry each hip; the leg turns back by the lean and on by the hip's slide,
   // the foot back by that slide: the ankle and the sole keep their place and their angle. A leg that is
   // not quite vertical then also lifts or lowers its ankle a little (the leg cannot change length):
   // a slight roll of the pelvis evens that out between the feet. The roll the reflex asks for is kept.
   const lift = () => legs.map(([, hip, ankle]) => {
-    const rx = hip[0], ry = hip[1] - cy, rz = hip[2], dx = ankle[0] - hip[0], dy = ankle[1] - hip[1], dz = ankle[2] - hip[2];
-    const hx = O[1] * rz - O[2] * ry + p.shift.x, hz = O[0] * ry - O[1] * rx + p.shift.z;
+    const rx = hip[0] - pivot[0], ry = hip[1] - pivot[1], rz = hip[2], dx = ankle[0] - hip[0], dy = ankle[1] - hip[1], dz = ankle[2] - hip[2];
+    const hx = O[1] * rz - O[2] * ry + shift[0], hz = O[0] * ry - O[1] * rx + shift[1];
     return (O[2] - p.roll) * rx - O[0] * rz + (hx * dx + hz * dz) / dy;
   });
   const [ll, lr] = lift(); O[2] += (lr - ll) / (legs[0][1][0] - legs[1][1][0]);
   for (const [s, hip, ankle] of legs) {
-    const rx = hip[0], ry = hip[1] - cy, rz = hip[2], dy = ankle[1] - hip[1];
-    const hx = O[1] * rz - O[2] * ry + p.shift.x, hz = O[0] * ry - O[1] * rx + p.shift.z;
+    const rx = hip[0] - pivot[0], ry = hip[1] - pivot[1], rz = hip[2], dy = ankle[1] - hip[1];
+    const hx = O[1] * rz - O[2] * ry + shift[0], hz = O[0] * ry - O[1] * rx + shift[1];
     const bz = hx / dy, bx = -hz / dy, t = reactPose.turns[s];
     t.leg[0] = bx - O[0]; t.leg[1] = -O[1]; t.leg[2] = bz - O[2]; t.foot[0] = -bx; t.foot[1] = 0; t.foot[2] = -bz;
   }
   const R = H.reaction, roll = O[2];
   // the lowest sole stays on the floor
-  const D0 = reactArrays().D0, P = H.base0;
+  const D0 = reactArrays().D0, P = H.base0, S = H.roll ? stanceMatrix() : null;
   reactionOffsets(H, reactPose, D0, R.soles);
   leanMatrix.makeRotationFromEuler(leanEuler.set(p.pitch, p.twist, roll, 'YXZ'));
   let low = Infinity;
   for (const k of R.soles) {
     const o = 3 * R.idx[k];
-    leanAt.set(P[o] + D0[o], P[o + 1] + D0[o + 1] - cy, P[o + 2] + D0[o + 2]).applyMatrix4(leanMatrix);
+    leanAt.set(P[o] + D0[o], P[o + 1] + D0[o + 1], P[o + 2] + D0[o + 2]); if (S) leanAt.applyMatrix4(S);
+    leanAt.y -= cy; leanAt.applyMatrix4(leanMatrix);
     low = Math.min(low, leanAt.y + cy);
   }
-  if (!react.rest || react.rest.H !== H) { let y = Infinity; for (const k of R.soles) y = Math.min(y, P[3 * R.idx[k] + 1]); react.rest = { H, y }; }
-  // body = motion · yaw · translate(shift, lift) · (turn about the hip height)
+  if (!react.rest || react.rest.H !== H) {
+    let y = Infinity; for (const k of R.soles) { const o = 3 * R.idx[k]; leanAt.set(P[o], P[o + 1], P[o + 2]); if (S) leanAt.applyMatrix4(S); y = Math.min(y, leanAt.y); }
+    react.rest = { H, y };
+  }
+  // body = motion · yaw · translate(shift, lift) · (turn about the hip height) · stance
   body.rotation.set(p.pitch, motion.yaw + p.twist, roll, 'YXZ');
   leanAt.set(0, cy, 0).applyMatrix4(leanMatrix);
   leanAt.set(p.shift.x - leanAt.x, react.rest.y - low + cy - leanAt.y, p.shift.z - leanAt.z).applyAxisAngle(up, motion.yaw);
   body.position.set(motion.x + leanAt.x, motion.y + leanAt.y, leanAt.z);
+  if (S) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(S).decompose(body.position, body.quaternion, body.scale); }
   react.pose = reactPose;
 }
 // For the checks (debug.js): the posture drawn now, and the offsets it drew with (null at rest).
@@ -543,7 +569,7 @@ function handProbes() {
   const R = H.reaction, L = H.landmarks, P = H.base0, at = k => 3 * R.idx[k];
   probeCache = { H };
   for (const [s, side, wrist, elbow] of [['left', 1, L.leftWrist.position, L.leftElbow.position], ['right', -1, L.rightWrist.position, L.rightElbow.position]]) {
-    const share = (w, k) => side > 0 ? w[k] : w[R.mirror[k]], all = [...R.idx.keys()].filter(k => side * P[at(k)] > 0);
+    const share = (w, k) => side > 0 ? w[k] : w[R.mirror[k]], X = restOf(H).base0, all = [...R.idx.keys()].filter(k => side * X[at(k)] > 0);
     const hand = all.filter(k => share(R.arm, k) > .95 && P[at(k) + 1] < wrist[1] + .01);
     const near = [];
     for (const k of all) {
@@ -877,6 +903,9 @@ export function setShape(name) { Object.assign(params, SHAPES[name]); params.sha
 export function setBand(band) { params.band = band; fitUpperBody(); }
 // Lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1): rebuilt at the next frame.
 export function setLegs(values) { Object.assign(params.legs, values); legsQueued = true; }
+// The stance ('sway' | 'natural'): rebuilt at the next frame like a lower-body change; what is worn stays
+// as it is and is fitted again.
+export function setStance(stance) { if (params.stance === stance) return; params.stance = stance; legsQueued = true; }
 export const loadStyle = id => loadBodyStyle(rawBody, id);
 export function useStyle(next) { rawBody = next; fitUpperBody(); }
 

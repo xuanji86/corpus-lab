@@ -13,6 +13,7 @@ const $ = id => document.getElementById(id);
 const SHAPE_NAMES = { round: '圆润', teardrop: '水滴', bell: '钟形', conical: '锥形', eastwest: '外扩', relaxed: '自然下垂' };
 const NIPPLE_NAMES = { protrude: '凸起', flat: '扁平', puffy: '乳晕隆起', inverted: '内陷', long: '长' };
 const LEG_NAMES = { standard: '标准', hourglass: '沙漏', pear: '梨形', athletic: '运动', slim: '纤细' };
+const STANCE_NAMES = { natural: '自然', sway: '妩媚' };
 const AREOLA = ['#e2b2a8', '#d4958c', '#c07c74', '#a7655a', '#8a5444', '#6a3f31', '#4a2c22'];
 const SKINS = ['#f4dccb', '#ecc7ad', '#e0b293', '#c99572', '#a87452', '#83563a', '#5c3b27'];
 const BRAS = ['#23494d', 'print', '#1c1a1f', '#f1ece4', '#9b1b2c', '#e7a9b6', '#26406a', '#4b2c5c']; // 'print': the garment's own printed fabric
@@ -63,7 +64,7 @@ function updateSizing() {
 }
 export function syncUI(sliders = true) {
   updateSizing();
-  for (const [group,value] of [['bodyStyles',figure.H.styleId],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
+  for (const [group,value] of [['bodyStyles',figure.H.styleId],['stances',params.stance],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
     for (const b of document.querySelectorAll('#'+group+' [data-v]')) b.setAttribute('aria-pressed',b.dataset.v===value);
   }
   for (const b of document.querySelectorAll('#garments .chip')) b.setAttribute('aria-pressed', b.dataset.v === params.garment);
@@ -136,6 +137,7 @@ async function switchBody(id) {
   }
 }
 chips($('bodyStyles'), Object.fromEntries(Object.entries(figure.H.bodyStyles).map(([id,s])=>[id,s.label])), switchBody);
+chips($('stances'), STANCE_NAMES, k => figure.setStance(k));
 chips($('legPresets'), LEG_NAMES, k => figure.setLegs(LEG_PRESETS[k]));
 for (const input of document.querySelectorAll('#panel input[type=range][data-leg]')) {
   input.oninput = () => { figure.setLegs({ [input.dataset.leg]: +input.value }); syncUI(false); };
