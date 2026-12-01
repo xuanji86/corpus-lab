@@ -1298,8 +1298,7 @@ export function footFrame(P, floorY, ankleY, side) {
 // least 12 mm behind the shorter tip: a toe tucked in behind its neighbour hides its web from the outline), and
 // points: the forefoot's skin [along, lat, y].
 // null when the outline does not show five toes.
-// lazy: five toes or none; a foot whose outline shows another count gets no toe detail (skin.js) and no reinforced
-// toe (hosiery-material.js)
+// lazy: five toes or none; a foot whose outline shows another count gets no toe detail (skin.js)
 export function footToes(P, floorY, frame, side) {
   const [ox, oz] = frame.origin, [ax, az] = frame.axis, BIN = .001, LO = -.07, NB = 140, points = [];
   for (let i = 0; i < P.length; i += 3) if (side * P[i] > 0 && P[i + 1] < floorY + .045) {
@@ -1334,11 +1333,4 @@ export function footToes(P, floorY, frame, side) {
       return { along: Math.min(front[low], Math.min(front[tips[k]], front[b]) - .012), lat: lat(low) };
     }), points,
   };
-}
-// Where the toes leave the foot, at lat across it (a foot's footToes): the line through the clefts, straight
-// between them and level past the outer two; on the top of the toes, or under them (plantar: the crease at the
-// root of the toes lies 2 cm behind the clefts, which are measured over the web).
-export function toeRoot(toes, lat, plantar) {
-  const c = toes.clefts, at = clamp(lat, c[0].lat, c[3].lat), k = at < c[1].lat ? 0 : at < c[2].lat ? 1 : 2, a = c[k], b = c[k + 1];
-  return a.along + (b.along - a.along) * (at - a.lat) / (b.lat - a.lat) - (plantar ? .02 : 0);
 }

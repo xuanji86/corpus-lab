@@ -69,9 +69,13 @@ export function setupPantyhoseProbe() {
     return {overlap,count,largest,worstMM:1000*worst,loc};
   }
   function originalAlpha(){
-    const img=g.mesh.material.map.image,c=document.createElement('canvas');c.width=c.height=512;
-    const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0,512,512);
-    const pixels=ctx.getImageData(0,0,512,512).data,seat=[],leg=[];
+    // the texels as loaded, or as hosiery-material.js repaints them on the foot (a DataTexture: its own bytes)
+    const img=g.mesh.material.map.image,seat=[],leg=[];
+    let pixels;
+    if(img.data){const c=document.createElement('canvas');c.width=c.height=512;const ctx=c.getContext('2d',{willReadFrequently:true}),out=ctx.createImageData(512,512);
+      for(let y=0;y<512;y++)for(let x=0;x<512;x++)out.data.set(img.data.subarray(4*(Math.floor(y*img.height/512)*img.width+Math.floor(x*img.width/512)),4*(Math.floor(y*img.height/512)*img.width+Math.floor(x*img.width/512))+4),4*(y*512+x));
+      pixels=out.data;}
+    else{const c=document.createElement('canvas');c.width=c.height=512;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0,512,512);pixels=ctx.getImageData(0,0,512,512).data;}
     g.asset.faces.forEach((f,i)=>{
       const y=f.reduce((s,v)=>s+nY(v),0)/f.length;
       const bucket=y>top()-.17?seat:y<top()-.38&&y>l.humanData.floorY+.10?leg:null;

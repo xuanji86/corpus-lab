@@ -31,6 +31,9 @@ export function repositionCamera() {
   const cp = Math.cos(orbit.pitch);
   camera.position.set(Math.sin(orbit.yaw) * cp, Math.sin(orbit.pitch), Math.cos(orbit.yaw) * cp).multiplyScalar(orbit.dist).add(orbit.target);
   camera.lookAt(orbit.target); camera.updateMatrixWorld();
+  // the fill follows the camera under the floor (stage.js): fully turned 0.4 orbit distances under it, so it turns as
+  // gradually as the drag tilts the camera whether the orbit is close (the feet) or wide (the whole body)
+  setUnderLight(THREE.MathUtils.smoothstep((figure.H.floorY - camera.position.y) / orbit.dist, 0, .4));
   const px = .05 * canvas.clientHeight / (2 * orbit.dist * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
   document.getElementById('scaleMark').style.width = px.toFixed(1) + 'px';
   invalidate();
@@ -54,22 +57,21 @@ function frameHome() {
   return {y:(low+high)/2+(top-bottom)*distance*tan/h, distance};
 }
 // Aimed views of a part of the body: the rest points to frame (level 0, body frame: pick(H) gives a test of
-// x, y, z), the camera's turn from the body's front and its pitch, and how far a drag may tilt it. The feet
+// x, y, z), the camera's turn from the body's front and its pitch. The feet
 // framing has its own: the feet (front), from the side, the heels and Achilles from low behind, the toes, and the
-// soles from under the floor (it is one-sided: a shadow catcher seen from above only), toes up, with the fill
-// light turned to come from below. The lower framing adds the backs of the knees.
+// soles from under the floor, toes up. The lower framing adds the backs of the knees.
 const marks = H => { const L = H.landmarks; return { ankle: Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), heel: L.leftAnkle.position[2], knee: L.leftKnee.position }; };
 // The floor's height in the body's frame at x: the S-shaped stance turns the drawn figure (human.js: withStance).
 const floorAt = (H, x) => H.roll ? H.floorY - (Math.sin(H.roll) * x + H.poseLift) / Math.cos(H.roll) : H.floorY;
 const feetOf = H => { const m = marks(H); return (x, y) => y < m.ankle + .03; };
 const AIMS = {
-  feet: { pick: feetOf, yaw: .5, pitch: .4, tilt: [-.15, 1.1] },
-  'feet-side': { pick: feetOf, yaw: Math.PI / 2, pitch: .2, tilt: [-.15, 1.1] },
-  heel: { pick: H => { const m = marks(H); return (x, y, z) => y < m.ankle + .1 && z < m.heel + .02; }, yaw: Math.PI, pitch: .05, tilt: [-.25, .9] },
+  feet: { pick: feetOf, yaw: .5, pitch: .4 },
+  'feet-side': { pick: feetOf, yaw: Math.PI / 2, pitch: .2 },
+  heel: { pick: H => { const m = marks(H); return (x, y, z) => y < m.ankle + .1 && z < m.heel + .02; }, yaw: Math.PI, pitch: .05 },
   // the toes of the left foot, close
-  toes: { pick: H => { let front = -Infinity; for (let i = 1; i < H.base0.length; i += 3) if (H.base0[i - 1] > 0 && H.base0[i] < floorAt(H, H.base0[i - 1]) + .04) front = Math.max(front, H.base0[i + 1]); return (x, y, z) => x > 0 && y < floorAt(H, x) + .045 && z > front - .055; }, yaw: .15, pitch: .55, tilt: [0, 1.2] },
-  sole: { pick: H => { const m = marks(H); return (x, y) => y < m.ankle + .01; }, yaw: 0, pitch: -1.36, tilt: [-1.5, -1.0], under: true },
-  knee: { pick: H => { const m = marks(H); return (x, y, z) => Math.abs(y - m.knee[1]) < .11 && z < m.knee[2] + .01; }, yaw: Math.PI, pitch: .03, tilt: [-.4, .6] },
+  toes: { pick: H => { let front = -Infinity; for (let i = 1; i < H.base0.length; i += 3) if (H.base0[i - 1] > 0 && H.base0[i] < floorAt(H, H.base0[i - 1]) + .04) front = Math.max(front, H.base0[i + 1]); return (x, y, z) => x > 0 && y < floorAt(H, x) + .045 && z > front - .055; }, yaw: .15, pitch: .55 },
+  sole: { pick: H => { const m = marks(H); return (x, y) => y < m.ankle + .01; }, yaw: 0, pitch: -1.36 },
+  knee: { pick: H => { const m = marks(H); return (x, y, z) => Math.abs(y - m.knee[1]) < .11 && z < m.knee[2] + .01; }, yaw: Math.PI, pitch: .03 },
 };
 // The buttons of the angle group (ui.js) by framing, and the aimed view each opens.
 export const ANGLES = { lower: { knee: 'knee' }, feet: { front: 'feet', home: 'feet', side: 'feet-side', back: 'heel', heel: 'heel', detail: 'toes', toes: 'toes', sole: 'sole' } };
@@ -106,7 +108,7 @@ function aimHome(yaw) {
 function aimAt(name) {
   if (followingCloth) { floor.material=shadowCatcher; scene.add(floor); followingCloth=false; autoFrameCloth=false; }
   const yaw = figure.holdTurn();
-  aimed = name; setUnderLight(Boolean(AIMS[name].under));
+  aimed = name;
   aimYaw = orbit.yaw = yaw + AIMS[name].yaw; orbit.pitch = AIMS[name].pitch;
   notify('framing'); camera.userData.framing = framing;
   reaim(false); figure.wakeSoft();
@@ -118,9 +120,14 @@ function reaim(keepZoom) {
   orbit.dist = THREE.MathUtils.clamp(lastHome.distance * zoom, minDistance(), zoomLimit());
   repositionCamera();
 }
-function leaveAim() { if (aimed) { aimed = null; setUnderLight(false); } }
-export function minViewPitch() { return followingCloth ? .3 : aimed ? AIMS[aimed].tilt[0] : framing==='lower' ? -.85 : -.32; }
-function maxViewPitch() { return followingCloth ? 1.4 : aimed ? AIMS[aimed].tilt[1] : .58; }
+function leaveAim() { aimed = null; }
+// A drag tilts the camera from above down past the floor (it is one-sided: a shadow catcher seen from above only)
+// to under the body, nearly straight up: the orbit's frame stays upright all the way (no flip at the floor, and
+// short of the pole, where the turn would spin the view). Above, the near side of the body follows a sideways drag;
+// it still does from below.
+const UNDER = -1.5;
+export function minViewPitch() { return followingCloth ? .3 : UNDER; }
+function maxViewPitch() { return followingCloth ? 1.4 : aimed ? 1.2 : .58; }
 function minDistance() { return followingCloth ? .34 : aimed ? .12 : .42; }
 function zoomLimit() {
   return Math.max(2.7,(lastHome?.distance??1.42)*1.5,figure.H.bounds.height*3.2);

@@ -164,7 +164,7 @@ for (const [kind, group] of [['briefs','briefChoices'],['hosiery','hoseChoices']
 swatches($('briefColors'),['print','#23494d','#192432','#642e49','#d3b49c'],'briefs',false);
 swatches($('hoseColors'),['print','#22252a','#463324','#6e4a45','#304259','#cfb595'],'hosiery',false);
 chips($('hosePattern'),{none:'素面',small:'小网',medium:'中网',large:'大网',lace:'蕾丝'},k=>{figure.setHoseLook('pattern',k);density.oninput();});
-const density=$('hoseDensity'), gloss=$('hoseGloss'), toe=$('hoseToe');
+const density=$('hoseDensity'), gloss=$('hoseGloss');
 // A plain knit reads as an approximate denier (optical depth grows with yarn mass); a net or lace as a percentage.
 density.oninput=()=>{
   figure.setHoseDensity(+density.value);
@@ -177,11 +177,6 @@ gloss.oninput=()=>{
   gloss.setAttribute('aria-valuetext',showFill(gloss));
 };
 gloss.oninput();
-toe.oninput=()=>{
-  figure.setHoseLook('toe',+toe.value);
-  toe.setAttribute('aria-valuetext',showFill(toe));
-};
-toe.oninput();
 
 // ---- shape, garment, colours -------------------------------------------------------
 for (const b of document.querySelectorAll('[data-frame]')) b.onclick=()=>view.setFraming(b.dataset.frame);

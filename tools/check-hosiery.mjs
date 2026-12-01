@@ -2,7 +2,7 @@
 // The knit's thinning must come from measured stretch (not a constant), and the
 // sheer layer must read denser toward the silhouette than where it faces the camera.
 // Patterns (fishnet, lace) and gloss: every pattern compiles on both hosiery types, the plain
-// knit renders exactly as it did before patterns existed, the nets open the leg in order of
+// knit renders exactly as it did before patterns existed (on the calves and on the feet), the nets open the leg in order of
 // mesh size, gloss raises the highlight, cells widen with the leg, a run still tears through
 // a pattern, and a patterned stocking still renders only on demand.
 import assert from 'node:assert/strict';
@@ -114,8 +114,13 @@ try {
     layer.mesh.geometry.setAttribute('aStretch', stretch);
     const uniforms = m => __lab.renderer.properties.get(m).uniforms;
     layer.mesh.material = before; P.grab(); uniforms(before).uKnit.value.copy(uniforms(live).uKnit.value);
-    const then = P.grab(); layer.mesh.material = live; before.dispose();
+    const then = P.grab();
+    // and the feet, to the tips of the toes: the foot is knitted plain all the way (no reinforced toe or heel)
+    const L = __lab.humanData.landmarks, feetAt = () => P.aim([0, __lab.humanData.floorY + .05, L.leftAnkle.position[2] + .06], 0, .6);
+    feetAt(); const feetThen = P.grab(); layer.mesh.material = live; before.dispose(); const feetNow = P.grab();
+    P.pick('hoseChoices', 'none'); const feetBare = P.grab(); P.pick('hoseChoices', 'sheer-stockings'); P.grab();
     out.referenceDiffer = P.differ(plainBelow, then); out.pixels = plain.length / 4;
+    out.feetPixels = P.region(feetBare, feetNow).length; out.feetReferenceDiffer = P.differ(feetNow, feetThen);
     P.thighs();
     return out;
   })()`);
@@ -201,6 +206,8 @@ try {
   assert.equal(patterns.roundTripDiffer, 0, 'Back on the plain knit after every pattern, the frame must match the first plain frame exactly');
   assert.ok(patterns.belowPixels > 50000, 'Too little stocking over bare leg in the calf view');
   assert.equal(patterns.referenceDiffer, 0, `The plain knit must render pixel for pixel as the hosiery material of ${PLAIN_REFERENCE} does`);
+  assert.ok(patterns.feetPixels > 20000, 'Too little stocking over bare feet in the feet view');
+  assert.equal(patterns.feetReferenceDiffer, 0, `On the feet too, to the tips of the toes, the plain knit must render pixel for pixel as the hosiery material of ${PLAIN_REFERENCE} does`);
   const e = name => patterns.stockings[name].exposed;
   assert.ok(patterns.regionPixels > 50000, 'Too little stocking over bare leg in the thigh view');
   assert.ok(e('none') < .02, 'The plain knit veils the whole leg');
