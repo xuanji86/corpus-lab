@@ -150,9 +150,6 @@ export class StockingRuns {
         float tail=clamp((abs(y)-.66*ry)/(y>0.?tails.x:tails.y),0.,1.);
         float width=rx*mix(.89,.018,pow(tail,.77));
         float run=(1.-smoothstep(width-.001,width+.001,abs(x)))*(1.-smoothstep(.82,1.,tail));
-        #ifdef HOSE_FOOT
-          run*=1.-footIn*smoothstep(0.,.2,uToe); // a run stops at the reinforced toe (hosiery-material.js)
-        #endif
         float warp=yarnLine(x/.00132+.11*sin(y*135.+seed),.09);
         float weft=yarnLine(y/.0034+.06*sin(x*310.+seed),.055);
         float yarn=max(warp,.28*weft);

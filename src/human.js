@@ -1077,9 +1077,3 @@ export function footToes(P, floorY, frame, side) {
     }), points,
   };
 }
-// Where the toes part, at lat across the foot (a foot's footToes): the line through the clefts, straight between
-// them and level past the outer two.
-export function toeRoot(toes, lat) {
-  const c = toes.clefts, at = clamp(lat, c[0].lat, c[3].lat), k = at < c[1].lat ? 0 : at < c[2].lat ? 1 : 2, a = c[k], b = c[k + 1];
-  return a.along + (b.along - a.along) * (at - a.lat) / (b.lat - a.lat);
-}

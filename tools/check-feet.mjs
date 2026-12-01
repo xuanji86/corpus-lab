@@ -3,13 +3,12 @@
 // on every body style and at both ends of the leg length slider, each view keeps its part of the body in the
 // frame and in sight (the first surface on the line of sight is that part), and the framings and angles come
 // back as they were. The sole view looks up from under the floor at drawn skin (not the floor, not backdrop).
-// One reinforced cap over the toes: along each foot, on the top and underneath, the knit steps once from plain to
-// the cap (no second band, no denser line at its edge), every toe tip is in it, and the heel is plain.
+// The feet are knitted plain to the tips of the toes: along the top of each foot, under it and up the back of the
+// heel the knit's density is the calf's (no reinforced toe or heel), in the stockings and in the pantyhose.
 // Dragging empty space takes the camera down under the floor to look up at the soles (the feet framing and the
 // whole figure) and back, smoothly, the fill turning to come from below and back.
 // In the sole view the pull tears the sole of the stockings and of the pantyhose (skin shows in the hole) and a
-// light pull does not; the other tools turn the view there. The toe slider: from sheer to dense, the toes show
-// less and less skin, and the calf view does not change at all.
+// light pull does not; the other tools turn the view there.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -70,46 +69,34 @@ try {
     const pick = (group, v) => click('#' + group + ' [data-v="' + v + '"]');
     const layer = () => [...l.legwear.values()].find(g => g.hose && g.mesh.visible);
     const tears = () => [...l.legwear.values()].reduce((n, g) => n + g.tears, 0);
-    const toe = v => { hoseToe.value = v; hoseToe.oninput(); };
-    // The knit's optical depth along each foot (hosiery-material.js, as it shades: the texture's alpha, on the
-    // forefoot the plain knit's texel in its place, times the reinforced toe), relative to the plain knit of the
-    // calf: down the top of the second toe and along under it, heel to tip, on the body it is worn on now. And
-    // whether each toe tip lies in the cap, and the depth over the heel.
-    const toeCap = async () => {
+    // The knit's density along each foot, as the stocking shades it (hosiery-material.js: the optical depth of the
+    // texture's alpha; on the foot the donor's painted reinforcements are painted over once the texture has loaded),
+    // relative to the plain knit on the front of the calf: down the top of the second toe and along under it (heel
+    // to tip) and up the back of the heel, on the body it is worn on now.
+    const knit = async () => {
       const { footFrame, footToes } = await import(new URL('src/human.js', location.href)), h = H(), L = h.landmarks, g = layer(), m = g.mesh.material;
-      const G = g.mesh.geometry, F = G.attributes.aFoot, P = G.attributes.position, N = G.attributes.normal, UV = G.attributes.uv, img = m.map.image;
-      const c = Object.assign(document.createElement('canvas'), { width: img.width, height: img.height }), x2 = c.getContext('2d', { willReadFrequently: true });
-      x2.drawImage(img, 0, 0); const px = x2.getImageData(0, 0, img.width, img.height).data;
-      const alpha = (u, v) => px[4 * (Math.min(img.height - 1, Math.floor((1 - v) * img.height)) * img.width + Math.min(img.width - 1, Math.floor(u * img.width))) + 3] / 255;
-      const { uToe, uPlainUv } = m.userData.hosiery.feet, plain = alpha(uPlainUv.value.x, uPlainUv.value.y), tau = a => -Math.log(Math.max(1 - a, 1e-4));
-      const depth = i => (F.getY(i) ? tau(plain) : tau(alpha(UV.getX(i), UV.getY(i)))) * (1 + 3.2 * uToe.value * (1 - T.MathUtils.smoothstep(F.getX(i), -.0015, .0015)) * F.getY(i)) / tau(plain);
-      const ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), out = { cap: 1 + 3.2 * uToe.value, feet: [] };
+      for (let n = 0; n < 200 && !m.map.isDataTexture; n++) await new Promise(r => requestAnimationFrame(r));
+      const G = g.mesh.geometry, P = G.attributes.position, N = G.attributes.normal, UV = G.attributes.uv, { data, width: w, height: hh } = m.map.image;
+      const tau = i => -Math.log(Math.max(1 - data[4 * (Math.min(hh - 1, Math.floor((1 - UV.getY(i)) * hh)) * w + Math.min(w - 1, Math.floor(UV.getX(i) * w))) + 3] / 255, 1e-4));
+      let calf = 0, z = -Infinity;
+      for (let i = 0; i < P.count; i++) if (Math.abs(P.getY(i) - h.floorY - .2) < .02 && P.getZ(i) > z) { z = P.getZ(i); calf = tau(i); }
+      const ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), out = { hose: g.asset.id, feet: [] };
       [1, -1].forEach(side => {
-        const f = footFrame(h.base3, h.floorY, ankle, side), toes = footToes(h.base3, h.floorY, f, side), [ox, oz] = f.origin, [ax, az] = f.axis, foot = { side, tips: [], heel: [] };
+        const f = footFrame(h.base3, h.floorY, ankle, side), toes = footToes(h.base3, h.floorY, f, side), [ox, oz] = f.origin, [ax, az] = f.axis, foot = { side };
         out.feet.push(foot);
-        if (!toes) return;
         const frame = i => { const x = P.getX(i) - ox, z = P.getZ(i) - oz; return [x * ax + z * az, side * (x * az - z * ax)]; };
-        for (const [name, facing] of [['top', n => n > .5], ['under', n => n < -.5]]) {
+        const lat = toes ? toes.tips[1].lat : 0;
+        for (const [name, keep] of [['top', (i, a, l) => N.getY(i) > .5 && Math.abs(l - lat) < .003 && a > .45 * f.length],
+          ['under', (i, a, l) => N.getY(i) < -.5 && Math.abs(l - lat) < .003], ['heel', (i, a, l) => a < .03 && Math.abs(l) < .005 && P.getY(i) < ankle + .03]]) {
           const row = [];
-          for (let i = 0; i < F.count; i++) {
-            if (side * P.getX(i) <= 0 || P.getY(i) > h.floorY + .06 || !facing(N.getY(i))) continue;
-            const [along, lat] = frame(i);
-            if (Math.abs(lat - toes.tips[1].lat) < .003 && along > .45 * f.length) row.push([along, depth(i)]);
-          }
-          row.sort((a, b) => a[0] - b[0]);
+          for (let i = 0; i < P.count; i++) { if (side * P.getX(i) <= 0 || P.getY(i) > ankle + .03) continue; const [a, l] = frame(i); if (keep(i, a, l)) row.push([name === 'heel' ? P.getY(i) - h.floorY : a, tau(i) / calf]); }
+          row.sort((x, y) => x[0] - y[0]);
           foot[name] = row.map(([a, d]) => [+(a * 1000).toFixed(1), +d.toFixed(3)]);
         }
-        for (const tip of toes.tips) {
-          let best = Infinity, at = -1;
-          for (let i = 0; i < F.count; i++) { if (side * P.getX(i) <= 0 || P.getY(i) > h.floorY + .05) continue; const [a, b] = frame(i), d = (a - tip.along) ** 2 + (b - tip.lat) ** 2; if (d < best) { best = d; at = i; } }
-          foot.tips.push(at >= 0 && F.getX(at) < 0 && F.getY(at) > 0);
-        }
-        for (let i = 0; i < F.count; i++) if (side * P.getX(i) > 0 && P.getY(i) < h.floorY + .05 && frame(i)[0] < .05) foot.heel.push(depth(i));
-        foot.heel = [Math.min(...foot.heel), Math.max(...foot.heel)].map(d => +d.toFixed(3));
       });
       return out;
     };
-    return { l, T, click, pixel, world, parts, seen, grab, at, pick, layer, tears, toe, extreme, H, toeCap };
+    return { l, T, click, pixel, world, parts, seen, grab, at, pick, layer, tears, extreme, H, knit };
   })(); 0`);
   const views = [['feet', 'front'], ['feet', 'side'], ['feet', 'heel'], ['feet', 'toes'], ['feet', 'sole'], ['lower', 'knee']];
   const AIM = { front: 'feet', side: 'feet-side', heel: 'heel', toes: 'toes', sole: 'sole', knee: 'knee' };
@@ -118,7 +105,7 @@ try {
     for (const [frame, view] of views) {
       await evaluate(`feet.click('[data-frame=${frame}]'); feet.click('[data-view=${view}]'); __lab.tick(20, 1 / 120); 0`);
       out[view] = await evaluate(`(async () => ({ seen: feet.seen('${AIM[view]}'), camera: __lab.camera.position.toArray(), up: __lab.camera.getWorldDirection(new feet.T.Vector3()).y, floor: feet.H().floorY,
-        toeCap: ${view === 'front' ? 'await feet.toeCap()' : 'null'} }))()`);
+        knit: ${view === 'front' ? 'await feet.knit()' : 'null'} }))()`);
     }
     return out;
   };
@@ -211,55 +198,28 @@ try {
     await evaluate(`feet.pick('hoseChoices', '${hose}'); 0`); // dressed again
     report.pulls[hose] = r;
   }
-  // The toe slider: the toes (bare skin under them) from the toes view; the calves untouched.
-  report.toe = await evaluate(`(() => {
-    feet.pick('hoseChoices', 'sheer-stockings'); feet.pick('hosePattern', 'none'); feet.click('[data-frame=feet]'); feet.click('[data-view=toes]');
-    feet.pick('hoseChoices', 'none'); const bare = feet.grab(); feet.pick('hoseChoices', 'sheer-stockings');
-    const out = {};
-    for (const v of [0, .5, 1]) {
-      feet.toe(v); const img = feet.grab(); let sum = 0, n = 0;
-      // how much of the bare skin's light comes through
-      const luma = (p, i) => .2126 * p[i] + .7152 * p[i + 1] + .0722 * p[i + 2];
-      for (let i = 0; i < bare.p.length; i += 4) if (bare.p[i] > bare.p[i + 2] + 18) { n++; sum += Math.min(1, luma(img.p, i) / Math.max(luma(bare.p, i), 1)); }
-      out[v] = +(sum / n).toFixed(4); out.pixels = n;
-    }
-    // the calves, from the front at 0.75 m (tools/check-hosiery.mjs)
-    feet.click('[data-frame=lower]'); feet.click('[data-view=front]');
-    const L = feet.H().landmarks, c = __lab.camera, t = [0, L.leftKnee.position[1] - .2, .03]; c.position.set(t[0], t[1], t[2] + .75); c.lookAt(...t); c.updateMatrixWorld();
-    feet.toe(0); const a = feet.grab(); feet.toe(1); const b = feet.grab(); feet.toe(.5); const m = feet.grab();
-    let d1 = 0, d2 = 0; for (let i = 0; i < a.p.length; i++) { if (a.p[i] !== b.p[i]) d1++; if (a.p[i] !== m.p[i]) d2++; }
-    out.calfDiffer = d1 + d2;
-    return out;
-  })()`);
+  // The pantyhose's feet, plain too.
+  report.pantyhose = await evaluate(`(async () => { feet.pick('hoseChoices', 'pantyhose-01'); __lab.tick(4, 1 / 120); const k = await feet.knit(); feet.pick('hoseChoices', 'sheer-stockings'); return k; })()`);
   report.bench = await evaluate(`(() => { feet.click('[data-frame=full]'); feet.click('[data-view=front]'); __lab.tick(4, 1 / 120); __lab.bench(5); const home = +__lab.bench(30).toFixed(2);
     feet.click('[data-frame=feet]'); feet.click('[data-view=sole]'); __lab.tick(4, 1 / 120); __lab.bench(5); const sole = +__lab.bench(30).toFixed(2); return { home, sole }; })()`);
   console.log(JSON.stringify(report));
 
+  // No reinforcement anywhere on the feet: every sample along the top, under the foot and up the heel is the calf's density.
+  const plainFeet = (name, k) => {
+    for (const foot of k.feet) for (const [face, label] of [['top', '脚背'], ['under', '脚底'], ['heel', '脚跟']]) {
+      const row = foot[face], at = `${name} ${k.hose}: ${foot.side > 0 ? '左脚' : '右脚'}${label}`;
+      assert.ok(row.length > (face === 'heel' ? 5 : 15), `${at}: 剖面上的织物点太少。` + JSON.stringify(row));
+      const off = row.filter(([, d]) => Math.abs(d - 1) > .03);
+      assert.equal(off.length, 0, `${at}: 丝袜要与小腿素面一样密,在 ${off.map(([a, d]) => `${a} mm 处是素面的 ${d} 倍`).join('、')}(出现了加固)`);
+    }
+  };
   for (const [name, list] of Object.entries(report.views)) for (const [view, r] of Object.entries(list)) {
     for (const [k, q] of r.seen.entries()) {
       assert.ok(q.inFrame, `${name} / ${view}: point ${k} of the part must be in the frame. ` + JSON.stringify(r));
       assert.ok(q.sight !== null && Math.abs(q.sight) < .025, `${name} / ${view}: point ${k} must be the first surface on its line of sight. ` + JSON.stringify(r));
     }
     if (view === 'sole') assert.ok(r.camera[1] < r.floor && r.up > .7, `${name}: the sole view looks up from under the floor. ` + JSON.stringify(r));
-    // One reinforced cap over the toes and nothing else: along the top of a toe and under it the knit goes from plain
-    // to the cap in one step (no second band of a middle depth, no denser line along its edge), every toe tip is in
-    // the cap, and the heel is knitted plain.
-    if (r.toeCap) for (const foot of r.toeCap.feet) {
-      const cap = r.toeCap.cap, who = `${name}: ${foot.side > 0 ? '左脚' : '右脚'}`;
-      assert.ok(foot.tips.length === 5 && foot.tips.every(Boolean), `${who}: 五个趾尖都要在加固区内。` + JSON.stringify(foot.tips));
-      assert.ok(foot.heel[0] > .97 && foot.heel[1] < 1.03, `${who}: 脚跟的织物密度要与小腿素面一致(没有加固),现在是素面的 ${foot.heel.join('–')} 倍`);
-      for (const [face, label] of [['top', '脚背'], ['under', '脚底']]) {
-        const row = foot[face], at = `${who} ${label}`;
-        assert.ok(row.length > 15, `${at}: 剖面上的织物点太少。` + JSON.stringify(row));
-        assert.ok(Math.abs(row[0][1] - 1) < .03, `${at}: 剖面起点(前掌后部)要是素面,现在是素面的 ${row[0][1]} 倍`);
-        assert.ok(row.at(-1)[1] > .95 * cap, `${at}: 趾尖要在加固区内,现在是素面的 ${row.at(-1)[1]} 倍(加固 ${cap.toFixed(2)} 倍)`);
-        // (a toe is 3 mm of lat wide in the row and the cap's edge slants across it: neighbours may differ by a tenth of the step)
-        for (let k = 1; k < row.length; k++) assert.ok(row[k][1] >= row[k - 1][1] - .1 * (cap - 1),
-          `${at}: 密度沿脚向前只能升高一次,在 ${row[k - 1][0]}→${row[k][0]} mm 处从 ${row[k - 1][1]} 降到 ${row[k][1]}(第二层带或孤立的加密线)`);
-        const middle = row.filter(([, d]) => d > 1.1 && d < .9 * cap), span = middle.length ? middle.at(-1)[0] - middle[0][0] : 0;
-        assert.ok(span <= 6, `${at}: 素面到加固只能有一道台阶,中间密度的带有 ${span.toFixed(1)} mm 长(至多 6)。` + JSON.stringify(middle));
-      }
-    }
+    if (r.knit) plainFeet(name, r.knit);
   }
   for (const rgb of report.sole.soleRGB) assert.ok(rgb[0] > rgb[2] + 15, 'The sole view must show skin at the soles (not the floor or the backdrop): ' + JSON.stringify(report.sole));
   assert.equal(report.sole.angles, '正面侧面后跟脚趾脚底', 'The feet framing has its own angles');
@@ -286,9 +246,7 @@ try {
     assert.ok(r.wale > .9, `${hose}: the run follows the wale along the foot. ` + JSON.stringify(r));
     for (const [tool, kind] of Object.entries(r.tools)) assert.equal(kind, 'view', `${hose}: ${tool} on the sole turns the view`);
   }
-  const t = report.toe;
-  assert.ok(t.pixels > 20000 && t[0] > t[.5] + .03 && t[.5] > t[1] + .03, 'The toe slider must show less skin from sheer to dense: ' + JSON.stringify(t));
-  assert.equal(t.calfDiffer, 0, 'The toe slider must not change the calf view');
+  plainFeet('standard (连裤袜)', report.pantyhose);
   assert.deepEqual(consoleErrors, [], 'Console errors (shader compile failures report here)');
   console.log('ok');
 } finally {

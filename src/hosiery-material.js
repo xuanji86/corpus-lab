@@ -28,7 +28,7 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
 import { fabricShader } from './fabric-detail.js';
-import { fitGarment, footFrame, footToes, toeRoot } from './human.js';
+import { fitGarment } from './human.js';
 import { applyRows } from './subdiv.js';
 
 const WALE = .00065, COURSE = .00048; // metres per loop, slightly enlarged so close views resolve them
@@ -47,16 +47,6 @@ const CALF = .36, DENSITY = .30 + 2.75 * .65 * .65; // circumference of a square
 // where it turns plain, and a second v for the u range of a panel whose band was laid out lower
 // (the pantyhose's centre panel).
 const WELT = { 'sheer-stockings': [.8275, 0, 0, 0], 'pantyhose-01': [.8625, .532, .663, .845] };
-// The reinforced toe: one cap over the toes, knitted denser (the toe slider, 0 a sheer toe, 1 a dense one), up to
-// a course a few millimetres (ROOT) behind the clefts, slanting with their line (human.js toeRoot), on the top and
-// underneath alike. The donor textures paint a reinforced toe of their own (a lighter band edged with a seam): on
-// the forefoot the plain knit's texel replaces it, so the cap is the only one (footKnit: per refined vertex, metres
-// from the cap's edge, negative inside it, and 1 on the forefoot).
-const ROOT = .004;
-const FOOT_FRAGMENT = `
-  float footIn = ( 1.0 - smoothstep( - 0.0015, 0.0015, vFoot.x ) ) * vFoot.y;
-  float footKnit = uToe * footIn;`;
-
 const NET_COMMON = `
 uniform float uNetCells, uNetYarn, uNetPly; uniform vec4 uNetWelt; varying vec3 vNet0, vNet1; varying float vNetSide;`;
 // In: diffuseColor with the sheer knit's alpha. Out: diffuseColor, and for later chunks netTilt (a
@@ -84,10 +74,6 @@ const NET_FRAGMENT = `
       * inversesqrt( max( abs( dot( n, normalize( vViewPosition ) ) ), 0.2 ) );
     float welt = vMapUv.x > uNetWelt.y && vMapUv.x < uNetWelt.z ? uNetWelt.w : uNetWelt.x;
     float mask = 1.0 - smoothstep( welt - fwidth( vMapUv.y ), welt, vMapUv.y );
-    #ifdef HOSE_FOOT
-      // a net gives way to the plain reinforced knit once the toe is knitted dense at all
-      mask *= 1.0 - smoothstep( 0.1, 0.35, uToe ) * footIn;
-    #endif
     float cover, shade = 1.0, res;
     #if HOSE_NET == 1
       // Fishnet: two families of diagonal yarns, a = u + v and b = u - v, knotted where they cross.
@@ -184,22 +170,20 @@ export function makeHosieryMaterial(layer, geometry, { map, normalMap }) {
   m.userData.hosiery = { layer, net, welt: null };
   const laceTop = layer.legCuffs ? WELT[layer.asset.id]?.[0] : null; // the stockings' lace welt
   m.onBeforeCompile = shader => {
-    const kind = m.defines.HOSE_NET ?? 0, foot = m.defines.HOSE_FOOT !== undefined;
+    const kind = m.defines.HOSE_NET ?? 0;
     applyStrainShader(shader, layer.strainUniform);
     // every program gets every uniform: three keeps the uniforms of the program it compiled last for the material,
-    // also when it later switches back to another cached program of it (the regions toggle defines per frame)
-    Object.assign(shader.uniforms, uniforms, net, feet);
+    // also when it later switches back to another cached program of it (plain and net, the lace welt's filter)
+    Object.assign(shader.uniforms, uniforms, net);
     shader.vertexShader = patchShader(shader.vertexShader, [
-      ['#include <common>', '#include <common>\nattribute float aStretch; varying float vStretch;' + (kind ? '\nattribute vec3 aNet0, aNet1; attribute float aNetSide; varying vec3 vNet0, vNet1; varying float vNetSide;' : '')
-        + (foot ? '\nattribute vec2 aFoot; varying vec2 vFoot;' : '')],
-      ['#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch;' + (kind ? '\nvNet0 = aNet0; vNet1 = aNet1; vNetSide = aNetSide;' : '') + (foot ? '\nvFoot = aFoot;' : '')],
+      ['#include <common>', '#include <common>\nattribute float aStretch; varying float vStretch;' + (kind ? '\nattribute vec3 aNet0, aNet1; attribute float aNetSide; varying vec3 vNet0, vNet1; varying float vNetSide;' : '')],
+      ['#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch;' + (kind ? '\nvNet0 = aNet0; vNet1 = aNet1; vNetSide = aNetSide;' : '')],
     ], 'hosiery');
     shader.fragmentShader = patchShader(shader.fragmentShader, [
       ['#include <common>', `#include <common>
 uniform float uDensity; uniform vec2 uKnit; varying float vStretch;
-float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` + (kind ? NET_COMMON : '') + (foot ? '\nuniform float uToe; uniform vec2 uPlainUv; varying vec2 vFoot;' : '')],
-      ['#include <map_fragment>', `#include <map_fragment>` + (foot ? `
-  diffuseColor = mix( diffuseColor, vec4( diffuse, opacity ) * texture2D( map, uPlainUv ), vFoot.y ); // the donor's painted toe` : '') + `
+float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` + (kind ? NET_COMMON : '')],
+      ['#include <map_fragment>', `#include <map_fragment>
   // Jersey loops: two yarn legs per stitch lean into a V; courses stagger slightly.
   vec2 knit = vMapUv * uKnit;
   vec2 cell = fract( knit ) - 0.5;
@@ -211,12 +195,9 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   float loops = mix( 1.0, ( 0.45 + 1.4 * yarn ) / 0.95, resolved ) * ( 1.0 + 0.10 * ( knitHash( row ) - 0.5 ) );
   diffuseColor.rgb *= mix( 1.0, 0.9 + 0.2 * yarn, resolved );
   float depth = - log( max( 1.0 - diffuseColor.a, 1e-4 ) ) * uDensity * 0.8;
-  depth *= loops / ( max( vStretch, 0.25 ) * pow( 1.0 + clamp( vStrain, 0.0, 1.0 ), 1.5 ) );` + (foot ? FOOT_FRAGMENT + `
-  depth *= 1.0 + 3.2 * footKnit;
-  diffuseColor.rgb *= 1.0 - 0.08 * footKnit;` : '') + `
+  depth *= loops / ( max( vStretch, 0.25 ) * pow( 1.0 + clamp( vStrain, 0.0, 1.0 ), 1.5 ) );
   diffuseColor.a = uShowStrain > 0.5 ? 0.96 : 1.0 - exp( - depth );` + (kind ? NET_FRAGMENT : '')],
-      ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>` + (foot ? `
-  material.roughness = min( 1.0, material.roughness + 0.12 * footKnit ); // the denser knit is more matte` : '') + `
+      ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
   #ifdef USE_SHEEN
     material.sheenColor *= 0.4 + 0.6 * diffuseColor.rgb; // dyed fibre: a black knit glints grey, not silver
   #endif
@@ -254,57 +235,60 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   };
   m.customProgramCacheKey = () => 'hosiery-sheer' + (m.defines.HOSE_NET ? '-net' + m.defines.HOSE_NET : '');
   geometry.setAttribute('aStretch', new THREE.BufferAttribute(stretch, 1));
-  const feet = { uToe: { value: .5 }, uPlainUv: { value: new THREE.Vector2() } };
-  m.userData.hosiery.feet = feet;
-  const regions = [];
-  if (laceTop) regions.push(laceWelt(layer, geometry, m, laceTop, Math.min(perU, perV)));
-  regions.push(footKnit(layer, geometry, feet));
-  // A region's code enters the stocking's program only while it is wanted (each region's own test). Every other
-  // frame draws with the plain knit's own program, so the plain knit renders bit for bit as before (a GPU
-  // compiler may round the plain path differently inside the larger program).
-  m.onBeforeRender = (renderer, scene, camera, geometry, object) => {
-    let changed = false;
-    for (const { define, wanted } of regions) {
-      const on = wanted(renderer, camera, object);
-      if (on === (m.defines[define] !== undefined)) continue;
-      if (on) m.defines[define] = ''; else delete m.defines[define];
-      changed = true;
-    }
-    if (changed) m.needsUpdate = true;
-  };
+  if (laceTop) laceWelt(layer, geometry, m, laceTop, Math.min(perU, perV));
+  plainFoot(layer, geometry, m);
   return m;
 }
 
-// The reinforced toe (FOOT_FRAGMENT): per refined vertex, metres from the cap's edge (negative inside it; a foot
-// without five toes found has no cap, human.js footToes) and whether it is on the forefoot, measured on the body the
-// stocking was fitted to: the cap is knitted in, and stays with the fabric when it is fitted to another body. The
-// plain knit's texel is read at a point on the front of the calf. Drawn while a forefoot is in view: the donor's
-// painted toe gives way there whatever the slider says.
-function footKnit(layer, geometry, feet) {
-  const H = layer.H, P = layer.fineRest, L = H.landmarks, ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), uv = geometry.attributes.uv;
-  const frames = [1, -1].map(s => footFrame(H.base3, H.floorY, ankle, s)), toes = frames.map((f, i) => footToes(H.base3, H.floorY, f, i ? -1 : 1));
-  const foot = new Float32Array(2 * layer.src.length), box = new THREE.Box3(), p = new THREE.Vector3();
-  let calf = -Infinity;
+// The donor textures paint reinforcements on the foot (the stockings a denser toe edged with a seam, the pantyhose a
+// heel patch): the foot is knitted plain to the tip, so on the foot the texture is painted over with the plain
+// knit's texel (read on the front of the calf) once it has loaded. The texels are read back as uploaded (unpremultiplied, uncorrected: a 2D canvas would
+// round them) and go back up the same way, so every other texel, and the knit drawn from it, is as before.
+// Repainted: the texels under the triangles within 12 cm of the floor (the foot and the ankle as worn on the body
+// the stocking was fitted to: they stay with the fabric), and two texels round them.
+function plainFoot(layer, geometry, m) {
+  const H = layer.H, P = layer.fineRest, uv = geometry.attributes.uv, foot = new Uint8Array(layer.src.length);
+  let calf = -Infinity, plainUv = null;
   layer.src.forEach((v, i) => {
-    const x = P[3 * v], y = P[3 * v + 1], z = P[3 * v + 2], side = x >= 0 ? 0 : 1, { origin: [ox, oz], axis: [ax, az], length } = frames[side];
-    const dx = x - ox, dz = z - oz, along = dx * ax + dz * az, lat = (side ? -1 : 1) * (dx * az - dz * ax), up = y - H.floorY;
-    const fore = up < .06 && along > .55 * length, t = toes[side];
-    foot.set([fore && t ? toeRoot(t, lat) - ROOT - along : 1, Number(fore)], 2 * i);
-    if (fore) box.expandByPoint(p.set(x, y, z));
-    if (Math.abs(up - .2) < .02 && z > calf) { calf = z; feet.uPlainUv.value.fromBufferAttribute(uv, i); }
+    const up = P[3 * v + 1] - H.floorY, z = P[3 * v + 2];
+    foot[i] = Number(up < .12);
+    if (Math.abs(up - .2) < .02 && z > calf) { calf = z; plainUv = [uv.getX(i), uv.getY(i)]; }
   });
-  geometry.setAttribute('aFoot', new THREE.BufferAttribute(foot, 2));
-  // lazy: the forefoot as worn; a toe pulled into view while the forefoot is out of it draws as the donor painted it
-  const world = new THREE.Box3(), frustum = new THREE.Frustum(), view = new THREE.Matrix4();
-  return { define: 'HOSE_FOOT', wanted: (renderer, camera, object) => {
-    frustum.setFromProjectionMatrix(view.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
-    return frustum.intersectsBox(world.copy(box).applyMatrix4(object.matrixWorld));
-  } };
+  const index = geometry.index.array, repaint = map => {
+    const { width: w, height: h } = map.image, gl = new OffscreenCanvas(1, 1).getContext('webgl2');
+    const texture = gl.createTexture(), buffer = gl.createFramebuffer(), data = new Uint8Array(4 * w * h);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.bindTexture(gl.TEXTURE_2D, texture); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, map.image);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, buffer); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data); gl.getExtension('WEBGL_lose_context')?.loseContext();
+    // rows from the image's top; texel (u, v) at column u w, row (1 - v) h
+    const at = (u, v) => 4 * (Math.min(h - 1, Math.floor((1 - v) * h)) * w + Math.min(w - 1, Math.floor(u * w))), plain = data.slice(at(...plainUv), at(...plainUv) + 4);
+    for (let k = 0; k < index.length; k += 3) {
+      const t = [index[k], index[k + 1], index[k + 2]]; if (!t.every(i => foot[i])) continue;
+      const q = t.map(i => [uv.getX(i) * w, (1 - uv.getY(i)) * h]), [[x0, y0], [x1, y1], [x2, y2]] = q, area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+      if (Math.abs(area) < 1e-9) continue;
+      for (let y = Math.max(0, Math.floor(Math.min(y0, y1, y2)) - 2); y <= Math.min(h - 1, Math.ceil(Math.max(y0, y1, y2)) + 2); y++)
+        for (let x = Math.max(0, Math.floor(Math.min(x0, x1, x2)) - 2); x <= Math.min(w - 1, Math.ceil(Math.max(x0, x1, x2)) + 2); x++) {
+          // inside, or within two texels of an edge (the barycentric weights over the edge lengths)
+          const px = x + .5, py = y + .5, e = [[x1, y1, x2, y2], [x2, y2, x0, y0], [x0, y0, x1, y1]].map(([ax, ay, bx, by]) => ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / Math.hypot(bx - ax, by - ay) * Math.sign(area));
+          if (e.every(d => d > -2)) data.set(plain, 4 * (y * w + x));
+        }
+    }
+    const painted = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+    for (const key of ['colorSpace', 'anisotropy', 'wrapS', 'wrapT', 'magFilter', 'minFilter', 'generateMipmaps']) painted[key] = map[key];
+    painted.flipY = true; painted.needsUpdate = true;
+    m.map = painted;
+  };
+  // lazy: the legwear's texture loader has no load callback; ask each frame until the image is there
+  if (m.map?.image) repaint(m.map);
+  else { const wait = () => m.map?.image ? repaint(m.map) : requestAnimationFrame(wait); requestAnimationFrame(wait); }
 }
 
 // The stockings' lace welt, up close: the texture filter of fabric-detail.js (its pattern is knitted in
 // flat, so no corded relief; the jersey loops above give its yarn). The filter enters the stocking's
-// program only while the welt is in view and near enough for its texels to cover more than a pixel.
+// program only while the welt is in view and near enough for its texels to cover more than a pixel. Every
+// other frame draws with the plain knit's own program, so the plain knit renders bit for bit as before
+// (a GPU compiler may round the plain path differently inside the larger program).
 // metresPerUv: the finer of the pattern's metres per unit u and v (knitScale).
 function laceWelt(layer, geometry, m, top, metresPerUv) {
   const box = new THREE.Box3(), p = new THREE.Vector3(), uv = geometry.attributes.uv;
@@ -315,20 +299,21 @@ function laceWelt(layer, geometry, m, top, metresPerUv) {
   };
   measure(layer.fineRest);
   const world = new THREE.Box3(), frustum = new THREE.Frustum(), view = new THREE.Matrix4(), size = new THREE.Vector2();
-  return { define: 'FABRIC_WELT', wanted: (renderer, camera, object) => {
+  m.onBeforeRender = (renderer, scene, camera, geometry, object) => {
     world.copy(box).applyMatrix4(object.matrixWorld);
     frustum.setFromProjectionMatrix(view.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     const texel = metresPerUv / (m.map?.image?.height || 1024), height = renderer.getDrawingBufferSize(size).y;
     const pixel = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * world.distanceToPoint(camera.position) / height;
-    return frustum.intersectsBox(world) && pixel < 1.5 * texel;
-  } };
+    const near = frustum.intersectsBox(world) && pixel < 1.5 * texel;
+    if (near === (m.defines.FABRIC_WELT !== undefined)) return;
+    if (near) m.defines.FABRIC_WELT = ''; else delete m.defines.FABRIC_WELT;
+    m.needsUpdate = true;
+  };
 }
 
-// Pattern ('none', 'small', 'medium', 'large', 'lace'), gloss (0 matte, .5 as modelled, 1 glossy) and the
-// reinforced toe (0 sheer, 1 dense).
-export function setHosieryLook(layer, { pattern = 'none', gloss = .5, toe = .5 }) {
-  const m = layer.mesh.material, { net, feet } = m.userData.hosiery, p = HOSE_PATTERNS[pattern] ?? null;
-  feet.uToe.value = toe;
+// Pattern ('none', 'small', 'medium', 'large', 'lace') and gloss (0 matte, .5 as modelled, 1 glossy).
+export function setHosieryLook(layer, { pattern = 'none', gloss = .5 }) {
+  const m = layer.mesh.material, { net } = m.userData.hosiery, p = HOSE_PATTERNS[pattern] ?? null;
   if (p && !layer.mesh.geometry.attributes.aNet0) measureTube(layer);
   const kind = p?.net ?? 0;
   if ((m.defines.HOSE_NET ?? 0) !== kind) {

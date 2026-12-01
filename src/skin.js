@@ -355,7 +355,7 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
 				+ arch * vec3( 0.06, 0.07, 0.05 )
 				// standing on it: the centre of the contact blanched, its rim redder
 				+ blood * ( c * c * vec3( 0.02, 0.05, 0.05 ) + 4.0 * c * ( 1.0 - c ) * vec3( 0.03, - 0.04, - 0.04 ) ) );
-			// creases: across the root of the toes (human.js toeRoot: the line through the clefts, 2 cm behind them
+			// creases: across the root of the toes (the line through the clefts, human.js footToes, 2 cm behind them
 			// underneath), a few broken folds along the arch
 			vec4 cl = uToeCleft[ 2 * fi ], ca = uToeCleft[ 2 * fi + 1 ];
 			float rl = clamp( lat, cl.x, cl.w );
