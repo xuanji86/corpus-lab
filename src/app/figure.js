@@ -293,18 +293,16 @@ function writeSkin(scope, fitLayers = false) {
     localPads = localPadsOf(soft.squeeze);
     projectFingerPads(P3, localPads, verts);
     // Leave room for the fitted fabric between the skin and the posed glove.
-    soft.squeeze.surfaceContact?.project(P3, verts, body.matrixWorld, .0014);
+    gloveOnSkin(soft.squeeze, verts, .0014);
   }
   accumulateNormals(H.faces3, all ? null : set.faces, P3, N3, verts);
   // Resolve the actual two tessellated surfaces in order before uploading either result.
   if (fitLayers) {
     braView.update(soft.squeeze, body.matrixWorld, P3, N3);
-    if (braView.fitSkinLayer(soft.squeeze, body.matrixWorld, P3, verts)) {
-      soft.squeeze.surfaceContact.project(P3, verts, body.matrixWorld, .0014);
-    }
+    if (braView.fitSkinLayer(soft.squeeze, body.matrixWorld, P3, verts)) gloveOnSkin(soft.squeeze, verts, .0014);
   }
   if(localPads) {
-    soft.squeeze.surfaceContact?.projectSkinFacets(P3,verts,H.faces3,all?null:set.faces,body.matrixWorld,.0014);
+    soft.squeeze.surfaceContact?.projectSkinFacets(P3,pieceOf(soft.squeeze)?.outside(verts) ?? verts,H.faces3,all?null:set.faces,body.matrixWorld,.0014);
     projectFingerPads(P3,localPads,verts);
     accumulateNormals(H.faces3,all?null:set.faces,P3,N3,verts);
   }
@@ -315,6 +313,48 @@ function writeSkin(scope, fitLayers = false) {
   if (all) fullUpload = true;
   if (showStrain) updateSkinStrain();
   for(const at of [pA,nA])markSkinRange(at,0,H.render.wide*3);
+}
+
+// The firm nipple and areola under a hand (soft.js: squeeze.nac) on the drawn skin: the glove presses that
+// piece in as one instead of flattening the nipple and its relief vertex by vertex; its rim blends into the
+// skin around. pieceOf: its drawn vertices and weights, and the
+// rest of a vertex list (outside, for the facet pass, which moves vertices one by one).
+const pieces = new WeakMap(), pieceNormal = new THREE.Vector3();
+function pieceOf(squeeze) {
+  if (!squeeze?.nac) return null;
+  let piece = pieces.get(squeeze);
+  if (piece) return piece;
+  const { core, rim } = squeeze.nac, R = human.nat.p3, t = 3 * H.tip[squeeze.side], list = [], w = [], whole = new Uint8Array(H.n3);
+  for (const v of wide.verts) {
+    if (side3[v] !== squeeze.side) continue;
+    const d = Math.hypot(R[3 * v] - R[t], R[3 * v + 1] - R[t + 1], R[3 * v + 2] - R[t + 2]);
+    if (d < rim) { list.push(v); w.push(1 - smooth(core, rim, d)); if (d <= core) whole[v] = 1; }
+  }
+  const lists = new WeakMap();
+  piece = { verts: Uint32Array.from(list), w: Float32Array.from(w), saved: new Float32Array(3 * list.length),
+    outside: verts => { let l = lists.get(verts); if (!l) lists.set(verts, l = verts.filter(v => !whole[v])); return l; } };
+  pieces.set(squeeze, piece);
+  return piece;
+}
+function gloveOnSkin(squeeze, verts, clearance) {
+  const contact = squeeze.surfaceContact, piece = pieceOf(squeeze);
+  if (!contact) return;
+  if (!piece) { contact.project(P3, verts, body.matrixWorld, clearance); return; }
+  const { verts: list, w, saved: S } = piece;
+  for (let j = 0; j < list.length; j++) { const o = 3 * list[j]; S[3 * j] = P3[o]; S[3 * j + 1] = P3[o + 1]; S[3 * j + 2] = P3[o + 2]; }
+  contact.project(P3, verts, body.matrixWorld, clearance);
+  const n = pieceNormal.set(squeeze.normal.x, squeeze.normal.y, squeeze.normal.z).transformDirection(toBody.copy(body.matrixWorld).invert());
+  // by how far the glove presses most of it in: a fingertip on its edge or the tip of the nipple alone does
+  // not sink the whole piece (the pads still keep their room, projectFingerPads)
+  const pushes = piece.pushes ??= [];
+  pushes.length = 0;
+  for (let j = 0; j < list.length; j++) if (w[j] === 1) { const o = 3 * list[j]; pushes.push((P3[o] - S[3 * j]) * n.x + (P3[o + 1] - S[3 * j + 1]) * n.y + (P3[o + 2] - S[3 * j + 2]) * n.z); }
+  pushes.sort((a, b) => a - b);
+  const press = Math.min(0, pushes[pushes.length >> 1] ?? 0);
+  for (let j = 0; j < list.length; j++) {
+    const o = 3 * list[j], k = w[j], q = 1 - k;
+    for (let c = 0; c < 3; c++) P3[o + c] = S[3 * j + c] + k * press * n.getComponent(c) + q * (P3[o + c] - S[3 * j + c]);
+  }
 }
 
 // The pads of a hand (soft.squeeze) in body-local coordinates.

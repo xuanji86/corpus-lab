@@ -153,10 +153,13 @@ function squeeze(p, side, support, yaw, hit, wholeHand = false) {
   }
   for (let f = 1; f <= 120; f++) tick(0, Math.min(1,f/30));
   const closure = initial - separation();
+  // The squeezed tissue comes up at and beside the fingertips (within 3 cm of either). Several of these
+  // squeezes straddle the nipple, and the firm nipple and areola there no longer balloon between the
+  // fingers (soft.js: nac), so the click point itself is not where to look.
   let bulge = 0;
   for (const i of s.lists[side]) {
     const k = 3*i;
-    if (Math.hypot(start[k]-point.x, start[k+1]-point.y, start[k+2]-point.z) > .018) continue;
+    if (Math.min(...pads.map(p => Math.hypot(start[k]-p.x0, start[k+1]-p.y0, start[k+2]-p.z0))) > .03) continue;
     const rise = (P[k]-start[k])*normal.x + (P[k+1]-start[k+1])*normal.y + (P[k+2]-start[k+2])*normal.z;
     bulge = Math.max(bulge,rise);
   }
