@@ -424,13 +424,15 @@ export class Soft {
     if (this.squeeze?.nac) {
       const { list, w } = this.squeeze.nac, n = this.squeeze.normal, F = this.grad, glove = this.squeeze.surfaceContact; // grad: free scratch here
       this.shapeMatch(list, 4 * this.squeeze.side, NAC_FIRM, 0, null, w);
-      if (glove) {
+      const pressGlove = () => {
+        if (!glove) return;
         for (const i of list) { const o = 3 * i; F[o] = P[o]; F[o + 1] = P[o + 1]; F[o + 2] = P[o + 2]; }
         glove.project(F, list, null, 0);
         let press = 0;
         for (let j = 0; j < list.length; j++) { const o = 3 * list[j]; if (w[j] === 1) press = Math.min(press, (F[o] - P[o]) * n.x + (F[o + 1] - P[o + 1]) * n.y + (F[o + 2] - P[o + 2]) * n.z); }
         for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = press * w[j]; P[o] += k * n.x; P[o + 1] += k * n.y; P[o + 2] += k * n.z; }
-      }
+      };
+      pressGlove();
       // The chest wall and the midline move it as one too: by the smallest shift that gives every vertex of it
       // the room they would give it one by one (Dykstra's projections onto those half-spaces). That shift
       // changes smoothly as the tissue does; taking the largest single push instead lets the piece hop between
@@ -455,7 +457,7 @@ export class Soft {
       // lazy: 4 rounds; a covered D pinch keeps 0.5% short (the hand-surface gate is 1%), more rounds or a
       // volume-aware piece match if that ever matters
       const free = this.pressureMobility, sd = this.squeeze.side;
-      for (let pass = 0; pass < 4; pass++) {
+      for (let pass = 0, rounds = this.squeeze.wholeHand ? 1 : 4; pass < rounds; pass++) {
         if (pass) this.contacts(e, free);
         free.set(this.squeeze.pressure); this.contacts(e, free);
         const remaining = this.solveVolume(sd, origins[sd], this.restVolume[sd], 1, free);

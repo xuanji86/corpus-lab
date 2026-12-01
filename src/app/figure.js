@@ -300,12 +300,15 @@ function writeSkin(scope, fitLayers = false) {
   }
   accumulateNormals(H.faces3, all ? null : set.faces, P3, N3, verts);
   // Resolve the actual two tessellated surfaces in order before uploading either result.
+  // Under the fitted cup the nipple is not seen and the cloth may lie loose over it: there the glove presses
+  // the skin vertex by vertex again, so nothing of it rides out through the fabric.
+  let covered = false;
   if (fitLayers) {
     braView.update(soft.squeeze, body.matrixWorld, P3, N3);
-    if (braView.fitSkinLayer(soft.squeeze, body.matrixWorld, P3, verts)) gloveOnSkin(soft.squeeze, verts, .0014);
+    if (braView.fitSkinLayer(soft.squeeze, body.matrixWorld, P3, verts)) { covered = true; gloveOnSkin(soft.squeeze, verts, .0014, true); }
   }
   if(localPads) {
-    soft.squeeze.surfaceContact?.projectSkinFacets(P3,pieceOf(soft.squeeze)?.outside(verts) ?? verts,H.faces3,all?null:set.faces,body.matrixWorld,.0014);
+    soft.squeeze.surfaceContact?.projectSkinFacets(P3,(covered ? null : pieceOf(soft.squeeze)?.outside(verts)) ?? verts,H.faces3,all?null:set.faces,body.matrixWorld,.0014);
     projectFingerPads(P3,localPads,verts);
     accumulateNormals(H.faces3,all?null:set.faces,P3,N3,verts);
   }
@@ -339,8 +342,8 @@ function pieceOf(squeeze) {
   pieces.set(squeeze, piece);
   return piece;
 }
-function gloveOnSkin(squeeze, verts, clearance) {
-  const contact = squeeze.surfaceContact, piece = pieceOf(squeeze);
+function gloveOnSkin(squeeze, verts, clearance, covered = false) {
+  const contact = squeeze.surfaceContact, piece = covered ? null : pieceOf(squeeze);
   if (!contact) return;
   if (!piece) { contact.project(P3, verts, body.matrixWorld, clearance); return; }
   const { verts: list, w, saved: S } = piece;
