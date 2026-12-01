@@ -28,7 +28,7 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
 import { fabricShader } from './fabric-detail.js';
-import { fitGarment, footFrame } from './human.js';
+import { accumulateNormals, fitGarment, footFrame, footToes, toeRoot } from './human.js';
 import { applyRows } from './subdiv.js';
 
 const WALE = .00065, COURSE = .00048; // metres per loop, slightly enlarged so close views resolve them
@@ -47,13 +47,15 @@ const CALF = .36, DENSITY = .30 + 2.75 * .65 * .65; // circumference of a square
 // where it turns plain, and a second v for the u range of a panel whose band was laid out lower
 // (the pantyhose's centre panel).
 const WELT = { 'sheer-stockings': [.8275, 0, 0, 0], 'pantyhose-01': [.8625, .532, .663, .845] };
-// The reinforced toe and heel: knitted denser (the toe slider, 0 a sheer toe, 1 a dense one), the toe up to a
-// course straight across the foot TOE metres behind the tip, the heel a patch HEEL metres along the sole and up
-// the back, its corner rounded (footKnit: per refined vertex, metres along the foot from the heel and above the floor).
-const TOE = .056, HEEL = [.062, .056], ROUND = .022;
+// The reinforced toe and heel: knitted denser (the toe slider, 0 a sheer toe, 1 a dense one). The toe covers the
+// toes to their root (human.js toeRoot): over the top a few millimetres behind the clefts (ROOT), underneath at
+// the crease, slanting with the line of the clefts; the heel is a patch HEEL metres along the sole and up the back,
+// its corner rounded (footKnit: per refined vertex, metres from the toe's edge (inside negative), along the foot
+// from the heel and above the floor).
+const ROOT = .004, HEEL = [.062, .056], ROUND = .022;
 const FOOT_FRAGMENT = `
-  vec2 heelQ = vFoot - vec2( ${(HEEL[0] - ROUND).toFixed(4)}, ${(HEEL[1] - ROUND).toFixed(4)} );
-  float footD = min( uFootLen - ${TOE.toFixed(4)} - vFoot.x, length( max( heelQ, 0.0 ) ) + min( max( heelQ.x, heelQ.y ), 0.0 ) - ${ROUND.toFixed(4)} );
+  vec2 heelQ = vFoot.yz - vec2( ${(HEEL[0] - ROUND).toFixed(4)}, ${(HEEL[1] - ROUND).toFixed(4)} );
+  float footD = min( vFoot.x, length( max( heelQ, 0.0 ) ) + min( max( heelQ.x, heelQ.y ), 0.0 ) - ${ROUND.toFixed(4)} );
   float footIn = 1.0 - smoothstep( - 0.0015, 0.0015, footD );
   // its last course: a denser row along the edge
   float footEdge = exp( - footD * footD / 4e-7 );
@@ -193,13 +195,13 @@ export function makeHosieryMaterial(layer, geometry, { map, normalMap }) {
     Object.assign(shader.uniforms, uniforms, net, feet);
     shader.vertexShader = patchShader(shader.vertexShader, [
       ['#include <common>', '#include <common>\nattribute float aStretch; varying float vStretch;' + (kind ? '\nattribute vec3 aNet0, aNet1; attribute float aNetSide; varying vec3 vNet0, vNet1; varying float vNetSide;' : '')
-        + (foot ? '\nattribute vec2 aFoot; varying vec2 vFoot;' : '')],
+        + (foot ? '\nattribute vec3 aFoot; varying vec3 vFoot;' : '')],
       ['#include <begin_vertex>', '#include <begin_vertex>\nvStretch = aStretch;' + (kind ? '\nvNet0 = aNet0; vNet1 = aNet1; vNetSide = aNetSide;' : '') + (foot ? '\nvFoot = aFoot;' : '')],
     ], 'hosiery');
     shader.fragmentShader = patchShader(shader.fragmentShader, [
       ['#include <common>', `#include <common>
 uniform float uDensity; uniform vec2 uKnit; varying float vStretch;
-float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` + (kind ? NET_COMMON : '') + (foot ? '\nuniform float uToe, uFootLen; varying vec2 vFoot;' : '')],
+float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` + (kind ? NET_COMMON : '') + (foot ? '\nuniform float uToe; varying vec3 vFoot;' : '')],
       ['#include <map_fragment>', `#include <map_fragment>
   // Jersey loops: two yarn legs per stitch lean into a V; courses stagger slightly.
   vec2 knit = vMapUv * uKnit;
@@ -255,7 +257,7 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   };
   m.customProgramCacheKey = () => 'hosiery-sheer' + (m.defines.HOSE_NET ? '-net' + m.defines.HOSE_NET : '');
   geometry.setAttribute('aStretch', new THREE.BufferAttribute(stretch, 1));
-  const feet = { uToe: { value: .5 }, uFootLen: { value: 0 } };
+  const feet = { uToe: { value: .5 } };
   m.userData.hosiery.feet = feet;
   const regions = [];
   if (laceTop) regions.push(laceWelt(layer, geometry, m, laceTop, Math.min(perU, perV)));
@@ -276,20 +278,28 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   return m;
 }
 
-// The reinforced toe and heel (FOOT_FRAGMENT): per refined vertex, metres along its foot from the heel and above
-// the floor. Drawn while a foot is in view and the toe slider is above zero.
+// The reinforced toe and heel (FOOT_FRAGMENT): per refined vertex, metres from the toe's edge (negative inside it;
+// a foot without five toes found has no reinforced toe, human.js footToes), along its foot from the heel and above
+// the floor, measured on the body the stocking was fitted to: the zones are knitted in, and stay with the fabric
+// when it is fitted to another body. Drawn while a foot is in view and the toe slider is above zero.
 function footKnit(layer, geometry, feet) {
   const H = layer.H, P = layer.fineRest, L = H.landmarks, ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]);
-  const frames = [1, -1].map(s => footFrame(H.base0, H.floorY, ankle, s)), foot = new Float32Array(2 * layer.src.length);
-  feet.uFootLen.value = frames[0].length;
-  const boxes = [new THREE.Box3(), new THREE.Box3()], p = new THREE.Vector3(); // the toes, the heels
+  const frames = [1, -1].map(s => footFrame(H.base3, H.floorY, ankle, s)), toes = frames.map((f, i) => footToes(H.base3, H.floorY, f, i ? -1 : 1));
+  const foot = new Float32Array(3 * layer.src.length), boxes = [new THREE.Box3(), new THREE.Box3()], p = new THREE.Vector3(); // the toes, the heels
+  const N = new Float32Array(P.length); accumulateNormals(layer.fine.faces, null, P, N, layer.all);
   layer.src.forEach((v, i) => {
-    const x = P[3 * v], y = P[3 * v + 1], z = P[3 * v + 2], { origin: [ox, oz], axis: [ax, az] } = frames[x >= 0 ? 0 : 1];
-    const along = foot[2 * i] = (x - ox) * ax + (z - oz) * az, up = foot[2 * i + 1] = y - H.floorY;
-    if (along > frames[0].length - TOE - .004) boxes[0].expandByPoint(p.set(x, y, z));
+    const x = P[3 * v], y = P[3 * v + 1], z = P[3 * v + 2], side = x >= 0 ? 0 : 1, { origin: [ox, oz], axis: [ax, az] } = frames[side];
+    const dx = x - ox, dz = z - oz, along = dx * ax + dz * az, lat = (side ? -1 : 1) * (dx * az - dz * ax), up = y - H.floorY;
+    // under the toes the edge is at the crease, over them just behind the clefts (also where the knit spans a cleft),
+    // between the two down the sides
+    const t = toes[side], over = THREE.MathUtils.smoothstep(N[3 * v + 1], -.5, .2);
+    // (only on the forefoot: the line is no limit up the leg)
+    const edge = t && up < .06 && along > .6 * frames[side].length ? toeRoot(t, lat, true) + over * (.02 - ROOT) - along : 1;
+    foot.set([edge, along, up], 3 * i);
+    if (edge < .004) boxes[0].expandByPoint(p.set(x, y, z));
     else if (along < HEEL[0] + .004 && up < HEEL[1] + .004) boxes[1].expandByPoint(p.set(x, y, z));
   });
-  geometry.setAttribute('aFoot', new THREE.BufferAttribute(foot, 2));
+  geometry.setAttribute('aFoot', new THREE.BufferAttribute(foot, 3));
   // lazy: the zones as worn; a toe pulled into view while the zone itself is out of it draws plain until the zone is seen
   const world = new THREE.Box3(), frustum = new THREE.Frustum(), view = new THREE.Matrix4(), toward = new THREE.Vector3(), ahead = new THREE.Vector3();
   return { define: 'HOSE_FOOT', wanted: (renderer, camera, object) => {

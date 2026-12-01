@@ -190,8 +190,18 @@ for (const [name, hex] of [['light', '#f4dccb'], ['dark', '#5c3b27']])
   LOOK.push([`${name}-full-front`, desktop, `${tone(hex)}; click("[data-frame=full]")`, 1500], [`${name}-detail`, desktop, 'click("[data-view=detail]")'], [`${name}-lower-front`, desktop, 'click("[data-frame=lower]"); click("[data-view=front]")']);
 LOOK.push(['black-hose-lower-front', desktop, `${tone('#e0b293')}; ${pick('hoseColors', '#22252a')}`, 1500],
   ['black-fishnet-lower-front', desktop, pick('hosePattern', 'medium')], ['black-fishnet-thighs', desktop, aim(thighs, 0, -6, .75)]);
+// Where the reinforced toe ends:   node tools/shoot.mjs <url> <outDir> toe-line
+// The feet's front, side, toes and sole in both hosiery types at the toe slider's default and top, the soles of
+// the three body styles, and a small net.
+const TOE_LINE = [];
+for (const [outfit, id] of [['stockings', 'sheer-stockings'], ['pantyhose', 'pantyhose-01']]) for (const t of [.5, 1]) {
+  TOE_LINE.push([`${outfit}-${t}-front`, desktop, `closePanel.click(); ${pick('bodyStyles', 'standard')}; ${hose(id)}; ${pick('hosePattern', 'none')}; ${toeSlider(t)}; ${view('feet', 'front')}`, 1500]);
+  for (const v of ['side', 'toes', 'sole']) TOE_LINE.push([`${outfit}-${t}-${v}`, desktop, `click("[data-view=${v}]")`]);
+}
+for (const s of ['standard', 'full', 'mature']) TOE_LINE.push([`${s}-sole`, desktop, `${pick('bodyStyles', s)}; ${hose('sheer-stockings')}; ${toeSlider(.5)}; ${view('feet', 'sole')}`, 2500]);
+TOE_LINE.push(['small-net-sole', desktop, `${pick('bodyStyles', 'standard')}; ${pick('hosePattern', 'small')}; ${view('feet', 'sole')}`, 2500]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'toe-line': TOE_LINE }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]
