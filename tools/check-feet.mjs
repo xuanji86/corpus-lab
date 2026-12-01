@@ -72,8 +72,12 @@ try {
     // root of the toes it reaches (metres; negative: in front of it, onto the toes), and whether each toe tip is
     // inside it.
     const toeLine = async (under) => {
-      const { footFrame, footToes, toeRoot } = await import(new URL('src/human.js', location.href)), h = H(), L = h.landmarks, g = layer();
-      const G = g.mesh.geometry, F = G.attributes.aFoot, P = G.attributes.position, N = G.attributes.normal, n = new T.Vector3(), q = new T.Vector3();
+      const { footFrame, footToes, toeRoot, restOf } = await import(new URL('src/human.js', location.href)), drawn = H(), h = restOf(drawn), L = h.landmarks, g = layer();
+      const G = g.mesh.geometry, F = G.attributes.aFoot, D = G.attributes.position, N = G.attributes.normal, n = new T.Vector3(), q = new T.Vector3();
+      // the toes are found in the natural stance (both feet on the floor); each drawn fabric vertex is carried there
+      // by as much as the skin under it moves between the stances (zero in the natural stance)
+      const near = i => { const s = 3 * g.fineSeed[g.src[i]]; return [0, 1, 2].map(c => h.base3[s + c] - drawn.base3[s + c]); };
+      const P = { getX: i => D.getX(i) + near(i)[0], getY: i => D.getY(i) + near(i)[1], getZ: i => D.getZ(i) + near(i)[2] };
       const ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), out = { behind: -1, ahead: 1, edge: 0, tips: [] };
       [1, -1].forEach((side, fi) => {
         const f = footFrame(h.base3, h.floorY, ankle, side), toes = footToes(h.base3, h.floorY, f, side), [ox, oz] = f.origin, [ax, az] = f.axis;
@@ -83,7 +87,7 @@ try {
           if (side * P.getX(i) <= 0 || Math.abs(F.getX(i)) > .0012) continue;
           // the top of the toes or the underside (the knit's own normal, as hosiery-material.js tells them apart)
           if (under ? N.getY(i) > -.5 : N.getY(i) < .5) continue;
-          q.fromBufferAttribute(P, i); g.mesh.localToWorld(q); n.fromBufferAttribute(N, i).transformDirection(g.mesh.matrixWorld);
+          q.fromBufferAttribute(D, i); g.mesh.localToWorld(q); n.fromBufferAttribute(N, i).transformDirection(g.mesh.matrixWorld);
           if (n.dot(l.camera.position.clone().sub(q)) <= 0) continue;
           const [along, lat] = frame(P.getX(i), P.getZ(i)), d = toeRoot(toes, lat, under) - along;
           out.behind = Math.max(out.behind, d); out.ahead = Math.min(out.ahead, d); out.edge++;

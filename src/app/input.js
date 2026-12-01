@@ -2,7 +2,7 @@
 // and two-finger grips (posing the glove), and the canvas feedback that goes with them
 // (cursor class, contact marker, tool hint).
 import * as THREE from 'three';
-import { smooth } from '../human.js';
+import { smooth, restOf } from '../human.js';
 import { nippleParams } from '../paint.js';
 import { HandContact } from '../hand-contact.js';
 import { canvas, camera, scene, surfaces, body, handView, invalidate, onChange } from './stage.js';
@@ -172,7 +172,8 @@ function crowding(soft) {
   if (!clear) {
     const arm = H.reaction.forearm, lists = { [1]: [], [-1]: [] };
     for (const v of arm.list3) if (arm.share3[v] > .5) { lists[1].push(v); lists[-1].push(v); }
-    for (let v = 0; v < P3.length / 3; v++) { const x = P3[3 * v]; if (Math.abs(x) > .01 && !(arm.share3[v] > .5)) lists[x > 0 ? -1 : 1].push(v); }
+    const X = restOf(H).base3; // sides in the natural stance
+    for (let v = 0; v < P3.length / 3; v++) { const x = X[3 * v]; if (Math.abs(x) > .01 && !(arm.share3[v] > .5)) lists[x > 0 ? -1 : 1].push(v); }
     keepClear.set(H, clear = { [1]: Uint32Array.from(lists[1]), [-1]: Uint32Array.from(lists[-1]) });
   }
   handView.update(soft.squeeze, false, soft); // seats the wrist, at the open hand as poseGrip does

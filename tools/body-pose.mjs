@@ -107,6 +107,28 @@ export function restPose({forearmOut=4,toeOut=4,legOut=0}={}) {
   ]);
 }
 
+// The S-shaped stance (contrapposto), a second pass over restPose: the weight on the right leg, in the frame
+// of the chest (tools/build-body.mjs: swayField turns the whole figure by `shoulders` about the floor at run
+// time, so the chest leans that way and the pelvis the other way by `pelvis`). Degrees:
+//   pelvis, shoulders   tilt of the hip line (left hip down) and of the shoulder line (right shoulder down)
+//   flex, abduct, twist the free (left) thigh forward, out, and turned in (the knee comes in)
+//   psi                 the free foot's forward pitch: heel up, the ball and the toes on the floor
+// Solved per style: stand (the standing leg in under the body), knee and plantar (the free forefoot
+// on the floor), armR / armL (each forearm swung out at the elbow, clear of the hip beside it).
+export const SWAY={pelvis:6,shoulders:3,flex:28,abduct:4,twist:12,psi:18,lean:.012};
+export function swayPose({pelvis,shoulders,flex,abduct,twist,psi,stand,knee,plantar,armR,armL}) {
+  const bend=pelvis+shoulders;
+  return [
+    // the pelvis and legs turn about the waist; everything from spine03 up turns back
+    {bone:'root',axis:[0,0,1],angle:-bend,about:'spine03'},{bone:'spine03',axis:[0,0,1],angle:bend},
+    {bone:'upperleg01.R',axis:[0,0,1],angle:pelvis+stand},{bone:'foot.R',axis:[0,0,1],angle:-stand},
+    {bone:'upperleg01.L',axis:[0,0,1],angle:pelvis+abduct},{bone:'upperleg01.L',axis:[1,0,0],angle:-flex},
+    {bone:'upperleg01.L',twist},{bone:'lowerleg01.L',bend:knee},{bone:'foot.L',axis:[1,0,0],angle:plantar},
+    ...[1,2,3,4,5].map(t=>({bone:`toe${t}-1.L`,axis:[1,0,0],angle:-psi})),
+    {bone:'lowerarm01.R',axis:[0,0,1],angle:-armR},{bone:'lowerarm01.L',axis:[0,0,1],angle:-armL},
+  ];
+}
+
 // Soft contact after posing: where skin that moves with a limb would pass into the body,
 // press it back out to `clear` off the body surface (the tissue flattens against it).
 // movable(i) in [0,1] scales the push; points are donor rows, edited in place.

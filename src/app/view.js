@@ -58,14 +58,16 @@ function frameHome() {
 // framing has its own: the feet (front), from the side, the heels and Achilles from low behind, the toes, and the
 // soles from under the floor (it is one-sided: a shadow catcher seen from above only), toes up, with the fill
 // light turned to come from below. The lower framing adds the backs of the knees.
-const marks = H => { const L = H.landmarks; return { ankle: Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), heel: L.leftAnkle.position[2], knee: L.leftKnee.position, floor: H.floorY }; };
+const marks = H => { const L = H.landmarks; return { ankle: Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), heel: L.leftAnkle.position[2], knee: L.leftKnee.position }; };
+// The floor's height in the body's frame at x: the S-shaped stance turns the drawn figure (human.js: withStance).
+const floorAt = (H, x) => H.roll ? H.floorY - (Math.sin(H.roll) * x + H.poseLift) / Math.cos(H.roll) : H.floorY;
 const feetOf = H => { const m = marks(H); return (x, y) => y < m.ankle + .03; };
 const AIMS = {
   feet: { pick: feetOf, yaw: .5, pitch: .4, tilt: [-.15, 1.1] },
   'feet-side': { pick: feetOf, yaw: Math.PI / 2, pitch: .2, tilt: [-.15, 1.1] },
   heel: { pick: H => { const m = marks(H); return (x, y, z) => y < m.ankle + .1 && z < m.heel + .02; }, yaw: Math.PI, pitch: .05, tilt: [-.25, .9] },
   // the toes of the left foot, close
-  toes: { pick: H => { const m = marks(H); let front = -Infinity; for (let i = 1; i < H.base0.length; i += 3) if (H.base0[i - 1] > 0 && H.base0[i] < m.floor + .04) front = Math.max(front, H.base0[i + 1]); return (x, y, z) => x > 0 && y < m.floor + .045 && z > front - .055; }, yaw: .15, pitch: .55, tilt: [0, 1.2] },
+  toes: { pick: H => { let front = -Infinity; for (let i = 1; i < H.base0.length; i += 3) if (H.base0[i - 1] > 0 && H.base0[i] < floorAt(H, H.base0[i - 1]) + .04) front = Math.max(front, H.base0[i + 1]); return (x, y, z) => x > 0 && y < floorAt(H, x) + .045 && z > front - .055; }, yaw: .15, pitch: .55, tilt: [0, 1.2] },
   sole: { pick: H => { const m = marks(H); return (x, y) => y < m.ankle + .01; }, yaw: 0, pitch: -1.36, tilt: [-1.5, -1.0], under: true },
   knee: { pick: H => { const m = marks(H); return (x, y, z) => Math.abs(y - m.knee[1]) < .11 && z < m.knee[2] + .01; }, yaw: Math.PI, pitch: .03, tilt: [-.4, .6] },
 };

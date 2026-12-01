@@ -324,6 +324,9 @@ export class Soft {
     run(this.active); run(this.statics);
   }
   wake(t = 2.5) { this.awake = Math.max(this.awake, t); }
+  // The body stands turned by roll (rad, about its z: human.js withStance) from the pose its rest shape hangs in:
+  // the part of gravity across it (null: none).
+  setLean(roll) { this.lean = roll ? [-9.8 * Math.sin(roll), 9.8 * (1 - Math.cos(roll)), 0] : null; if (roll) this.wake(); }
   step(dt, M) {
     if (this.awake <= 0) return false;
     this.awake -= dt;
@@ -333,13 +336,17 @@ export class Soft {
     // The elastic target is the rest shape shifted by a share of that set.
     const R0 = this.restW, T = this.restT, C = this.creep, m = M.elements, SET = .35;
     for (const i of this.statics) { const o = 3 * i; T[o] = R0[o]; T[o + 1] = R0[o + 1]; T[o + 2] = R0[o + 2]; }
-    for (const i of this.active) { const o = 3 * i, x = C[o], y = C[o + 1], z = C[o + 2];
+    // The rest shape hangs as gravity pulls along the body's -y. A body standing turned (setLean) hangs each vertex
+    // further by the rest of gravity, as far as its own spring lets it (lean: body frame, m/s²).
+    const G = this.lean;
+    for (const i of this.active) { const o = 3 * i, hold = this.kS[this.g.side[i] > 0 ? 0 : 1], hang = G ? 1 / (this.k[i] * hold) : 0;
       // Only tissue acquires a viscous set. The cup spring pulls towards the
       // original supported pose; its parallel stiffness divides the equilibrium offset.
-      const fraction = SET / this.kS[this.g.side[i] > 0 ? 0 : 1];
+      const fraction = SET / hold, x = C[o], y = C[o + 1], z = C[o + 2];
       T[o] = R0[o] + fraction * (m[0] * x + m[4] * y + m[8] * z);
       T[o + 1] = R0[o + 1] + fraction * (m[1] * x + m[5] * y + m[9] * z);
       T[o + 2] = R0[o + 2] + fraction * (m[2] * x + m[6] * y + m[10] * z);
+      if (G) for (let c = 0; c < 3; c++) T[o + c] += hang * (m[c] * G[0] + m[4 + c] * G[1] + m[8 + c] * G[2]);
     }
     const P = this.pos, Q = this.prev, W = T, k = this.k, mob = this.g.mob;
     for (const i of this.statics) { const o = 3 * i; P[o] = Q[o] = W[o]; P[o + 1] = Q[o + 1] = W[o + 1]; P[o + 2] = Q[o + 2] = W[o + 2]; }
@@ -476,8 +483,14 @@ export class Soft {
       D[o] = L[o] - R[o]; D[o + 1] = L[o + 1] - R[o + 1]; D[o + 2] = L[o + 2] - R[o + 2];
     }
     const set = 1 - Math.exp(-dt / 1.2); let cmax = 0;
-    for (const i of this.active) { const o = 3 * i; for (let c = 0; c < 3; c++) { C[o + c] += (D[o + c] - C[o + c]) * set; const a = Math.abs(C[o + c]); if (a > cmax) cmax = a; } }
-    if (cmax > .0003) this.awake = Math.max(this.awake, .3); // keep running while the set is still relaxing
+    // (a steady lean is not a held deformation: what it moves each vertex on its own spring sets nothing)
+    // (under a lean the set settles at a steady value, not at zero: there it keeps running while the set still moves)
+    let moved = 0;
+    for (const i of this.active) {
+      const o = 3 * i, hang = G ? 1 / (this.k[i] * kS[side[i] > 0 ? 0 : 1]) : 0;
+      for (let c = 0; c < 3; c++) { const step = (D[o + c] - (G ? G[c] * hang : 0) - C[o + c]) * set; C[o + c] += step; const a = Math.abs(C[o + c]); if (a > cmax) cmax = a; if (Math.abs(step) > moved) moved = Math.abs(step); }
+    }
+    if (G ? moved > .0003 * set : cmax > .0003) this.awake = Math.max(this.awake, .3); // keep running while the set is still relaxing
     if (this.pins || this.pusher || this.speed > .004) this.awake = Math.max(this.awake, .6);
     return true;
   }

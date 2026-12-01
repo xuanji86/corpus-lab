@@ -1,6 +1,6 @@
 import {Vector2} from '../public/vendor/three-r170/three.module.min.js';
 import {applyRows} from './subdiv.js';
-import {fitGarment,closestSkinVertex} from './human.js';
+import {fitGarment,closestSkinVertex,restOf} from './human.js';
 
 const TAU=2*Math.PI;
 const smooth=t=>{t=Math.max(0,Math.min(1,t));return t*t*(3-2*t);};
@@ -19,7 +19,7 @@ function weights(H) {
 
 // In the donor UV atlas the lace cuff occupies four actual quad courses.
 // The first is the folded welt, the last meets the plain stocking yarn.
-function cuffCourses(asset,P,waistband) {
+function cuffCourses(asset,X,waistband) { // X: each vertex's x in the natural stance (Legwear.wornX)
   const n=asset.n,edges=new Map(),key=(a,b)=>Math.min(a,b)*n+Math.max(a,b);
   asset.faces.forEach((face,f)=>face.forEach((a,j)=>{
     const b=face[(j+1)%face.length],k=key(a,b);if(!edges.has(k))edges.set(k,[]);edges.get(k).push([a,b,f]);
@@ -28,7 +28,7 @@ function cuffCourses(asset,P,waistband) {
   while(next.size){
     const first=next.keys().next().value,ring=[];let v=first;
     do{ring.push(v);const b=next.get(v);if(b===undefined)throw Error('Open stocking hem: restore the donor cuff loop.');next.delete(v);v=b;}while(v!==first);
-    const part=waistband?0:ring.reduce((s,i)=>s+P[3*i],0)>0?0:1;
+    const part=waistband?0:ring.reduce((s,i)=>s+X[i],0)>0?0:1;
     const used=new Set(),rows=[ring],topFaces=new Set();let row=ring;
     for(let step=0;step<(waistband?1:4);step++){
       const inward=[];
@@ -107,7 +107,7 @@ export function releasePressure(pressure) { if(pressure?.skin)pressing.get(press
 export class HosieryPressure {
   constructor(layer,base,charts) {
     this.layer=layer;this.base=base;this.healthyNormals=layer.skinNormals.slice();
-    const donor=fitGarment(layer.asset,layer.H.standard.base0),sides=this.sides=cuffCourses(layer.asset,layer.worn,layer.pantyhose);
+    const donor=fitGarment(layer.asset,layer.H.standard.base0),sides=this.sides=cuffCourses(layer.asset,layer.wornX,layer.pantyhose);
     this.coarseOffset=new Float32Array(layer.rest.length);this.coarseRest=layer.rest.slice();this.fineRest=layer.fineRest.slice();
     this.own=new Float32Array(base.length/3);this.sideSignature=[];this.affected=sides.map(()=>new Uint32Array(0));this.center=new Vector2();
     const {legs,arms}=weights(layer.H),c=this.center;
@@ -170,10 +170,10 @@ export class HosieryPressure {
     return changed.size?Uint32Array.from(changed):null;
   }
   fitCloth(input,out,seeds,coarse) {
-    const l=this.layer,N=this.healthyNormals,c=this.center,deltas=this.coarseOffset;
+    const l=this.layer,N=this.healthyNormals,c=this.center,deltas=this.coarseOffset,X=restOf(l.H).base3; // sides in the natural stance
     out.set(input);
     for(let i=0;i<seeds.length;i++){
-      const o=3*i,s=this.sides[this.layer.legCuffs&&input[o]<0?1:0],y=input[o+1],j=3*seeds[i];
+      const o=3*i,s=this.sides[this.layer.legCuffs&&X[3*seeds[i]]<0?1:0],y=input[o+1],j=3*seeds[i];
       let d=0;
       if(s.engaged&&y<s.chart.top+.10&&y>s.chart.top-s.chart.maxDrop-.22){
         const u=bin(s.chart,input[o],y,input[o+2],c),k=Math.floor(u);
@@ -225,8 +225,8 @@ export class BriefPressure {
       // a leg opening lies on one side, over leg tissue, along at least 8 edges
       const close=()=>{
         if(run.length>8){
-          const side=run.reduce((s,v)=>s+P[3*v],0)>0?1:-1,leg=run.reduce((s,v)=>s+Math.abs(legs[layer.wornSeed[v]]),0)/run.length;
-          if(leg>.3&&run.every(v=>side*P[3*v]>-.01)&&run.length>best[side].length)best[side]=run;
+          const X=layer.wornX,side=run.reduce((s,v)=>s+X[v],0)>0?1:-1,leg=run.reduce((s,v)=>s+Math.abs(legs[layer.wornSeed[v]]),0)/run.length;
+          if(leg>.3&&run.every(v=>side*X[v]>-.01)&&run.length>best[side].length)best[side]=run;
         }
         run=[];
       };

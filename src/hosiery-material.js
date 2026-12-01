@@ -28,7 +28,7 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
 import { fabricShader } from './fabric-detail.js';
-import { accumulateNormals, fitGarment, footFrame, footToes, toeRoot } from './human.js';
+import { accumulateNormals, fitGarment, footFrame, footToes, toeRoot, restOf } from './human.js';
 import { applyRows } from './subdiv.js';
 
 const WALE = .00065, COURSE = .00048; // metres per loop, slightly enlarged so close views resolve them
@@ -283,9 +283,12 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
 // the floor, measured on the body the stocking was fitted to: the zones are knitted in, and stay with the fabric
 // when it is fitted to another body. Drawn while a foot is in view and the toe slider is above zero.
 function footKnit(layer, geometry, feet) {
-  const H = layer.H, P = layer.fineRest, L = H.landmarks, ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]);
+  // in the natural stance (human.js: restOf), where both feet stand on the floor: each fabric vertex moved by
+  // as much as the skin under it moves between the stances
+  const H = restOf(layer.H), S = layer.H.base3, seeds = layer.fineSeed, P = layer.fineRest.slice(), L = H.landmarks, ankle = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]);
+  if (H !== layer.H) for (let i = 0; i < seeds.length; i++) for (let c = 0; c < 3; c++) P[3 * i + c] += H.base3[3 * seeds[i] + c] - S[3 * seeds[i] + c];
   const frames = [1, -1].map(s => footFrame(H.base3, H.floorY, ankle, s)), toes = frames.map((f, i) => footToes(H.base3, H.floorY, f, i ? -1 : 1));
-  const foot = new Float32Array(3 * layer.src.length), boxes = [new THREE.Box3(), new THREE.Box3()], p = new THREE.Vector3(); // the toes, the heels
+  const foot = new Float32Array(3 * layer.src.length), boxes = [new THREE.Box3(), new THREE.Box3()], zones = [[], []], p = new THREE.Vector3(); // the toes, the heels
   const N = new Float32Array(P.length); accumulateNormals(layer.fine.faces, null, P, N, layer.all);
   layer.src.forEach((v, i) => {
     const x = P[3 * v], y = P[3 * v + 1], z = P[3 * v + 2], side = x >= 0 ? 0 : 1, { origin: [ox, oz], axis: [ax, az] } = frames[side];
@@ -296,14 +299,21 @@ function footKnit(layer, geometry, feet) {
     // (only on the forefoot: the line is no limit up the leg)
     const edge = t && up < .06 && along > .6 * frames[side].length ? toeRoot(t, lat, true) + over * (.02 - ROOT) - along : 1;
     foot.set([edge, along, up], 3 * i);
-    if (edge < .004) boxes[0].expandByPoint(p.set(x, y, z));
-    else if (along < HEEL[0] + .004 && up < HEEL[1] + .004) boxes[1].expandByPoint(p.set(x, y, z));
+    // the boxes hold the zone as fitted now (layer.fineRest; below, again in the other stance)
+    const zone = edge < .004 ? 0 : along < HEEL[0] + .004 && up < HEEL[1] + .004 ? 1 : -1, D = layer.fineRest;
+    if (zone >= 0) { boxes[zone].expandByPoint(p.set(D[3 * v], D[3 * v + 1], D[3 * v + 2])); zones[zone].push(v); }
   });
   geometry.setAttribute('aFoot', new THREE.BufferAttribute(foot, 3));
   // lazy: the zones as worn; a toe pulled into view while the zone itself is out of it draws plain until the zone is seen
   const world = new THREE.Box3(), frustum = new THREE.Frustum(), view = new THREE.Matrix4(), toward = new THREE.Vector3(), ahead = new THREE.Vector3();
+  const stanceOf = H => H.stance ?? 'natural';
+  let fitted = stanceOf(layer.H);
   return { define: 'HOSE_FOOT', wanted: (renderer, camera, object) => {
     if (feet.uToe.value <= 0) return false;
+    if (stanceOf(layer.H) !== fitted) { // fitted in the other stance (one lifts a heel): the zones as worn there
+      fitted = stanceOf(layer.H); const W = layer.fineWorn;
+      zones.forEach((list, k) => { boxes[k].makeEmpty(); for (const v of list) boxes[k].expandByPoint(p.set(W[3 * v], W[3 * v + 1], W[3 * v + 2])); });
+    }
     frustum.setFromProjectionMatrix(view.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
     if (frustum.intersectsBox(world.copy(boxes[0]).applyMatrix4(object.matrixWorld))) return true;
     if (!frustum.intersectsBox(world.copy(boxes[1]).applyMatrix4(object.matrixWorld))) return false;

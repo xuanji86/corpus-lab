@@ -1,7 +1,7 @@
 import { drapeCup } from './cup-surface.js';
 import { bandInches } from './cup-size.js';
 import { extractRotation, invertRigid, projectFingerPads } from './soft.js';
-import { buildBody, fitGarment, fitWornGarment, CUPS, SHAPES, FLOOR_Y, smooth } from './human.js';
+import { buildBody, fitGarment, fitWornGarment, CUPS, SHAPES, FLOOR_Y, smooth, restOf } from './human.js';
 
 // Radial support map around the torso axis, in body space. Stores the inner (chest)
 // and outer (breast) surface radius per angle/height bin.
@@ -52,13 +52,14 @@ function dilate(arr, t, na, ny, isMax) {
 const lowerColliders = new WeakMap();
 class LegSections {
   constructor(H,top) {
-    const P=H.base1, step=.012, angles=48, rows=Math.ceil((top-H.floorY)/step);
-    Object.assign(this,{step,angles,rows,floor:H.floorY});
+    // which leg a face belongs to is read in the natural stance (human.js: restOf)
+    const P=H.base1, X=restOf(H).base1, step=.012, angles=48, rows=Math.ceil((top-H.floorY)/step);
+    Object.assign(this,{step,angles,rows,floor:H.floorY,stance:Boolean(H.natural)});
     const rings=Array.from({length:2*rows},()=>[]);
     for (const face of H.faces1) {
       let lo=Infinity,hi=-Infinity,weight=0,cx=0;
       for (const i of face) {
-        const y=P[3*i+1]; lo=Math.min(lo,y);hi=Math.max(hi,y);cx+=P[3*i];weight+=Math.abs(H.leg1[i]);
+        const y=P[3*i+1]; lo=Math.min(lo,y);hi=Math.max(hi,y);cx+=X[3*i];weight+=Math.abs(H.leg1[i]);
       }
       if (lo>=top || weight<.12*face.length) continue;
       const side=cx<0?0:rows;
@@ -99,11 +100,11 @@ class LegSections {
   follow(D0,H) {
     if(!D0){this.shift=null;return;}
     if(!this.members){
-      const lists=Array.from({length:2*this.rows},()=>[]),P=H.base0;
+      const lists=Array.from({length:2*this.rows},()=>[]),P=H.base0,X=restOf(H).base0;
       for(let i=0;i<H.n0;i++){
         if(Math.abs(H.leg0[i])<.5)continue;
         const row=Math.round((P[3*i+1]-this.floor)/this.step-.5);
-        if(row>=0 && row<this.rows)lists[(P[3*i]<0?0:this.rows)+row].push(i);
+        if(row>=0 && row<this.rows)lists[(X[3*i]<0?0:this.rows)+row].push(i);
       }
       this.members=lists.map(l=>Uint32Array.from(l));
     }
@@ -114,7 +115,9 @@ class LegSections {
     });
   }
   collide(P,Q,o,x,y,z,e,pad) {
-    const {rows,angles,centers,radius,shift}=this, side=x<0?0:rows;
+    const {rows,angles,centers,radius,shift}=this, r0=Math.min(rows-1,Math.max(0,Math.round((y-this.floor)/this.step-.5)));
+    // in the S-shaped stance the left thigh reaches past x = 0: the leg whose section centre is nearer
+    const side=!this.stance?(x<0?0:rows):(x-centers[2*r0])**2+(z-centers[2*r0+1])**2<(x-centers[2*(rows+r0)])**2+(z-centers[2*(rows+r0)+1])**2?0:rows;
     let sx=0,sy=0,sz=0;
     if(shift){ // query the rest-frame section this point lies at
       const at=3*(side+Math.min(rows-1,Math.max(0,Math.round((y-this.floor)/this.step-.5))));
