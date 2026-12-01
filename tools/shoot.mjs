@@ -135,8 +135,38 @@ for (const [tone, hex] of [['light', '#f4dccb'], ['medium', '#e0b293'], ['dark',
     [`${tone}-full-back`, desktop, 'click("[data-view=back]")']);
   for (const [name, view] of CLOSE) SKIN.push([`${tone}-${name}-key`, desktop, 'light(false); ' + view], [`${tone}-${name}-side`, desktop, 'light(true)']);
 }
+// The feet:   node tools/shoot.mjs <url> <outDir> sole
+// The feet framing's views (front, side, heel, toes, sole) and the backs of the knees, bare and in both hosiery
+// types; the soles in every pattern, tone and body style; a torn sole; the ball and toe pads and the toenails up
+// close; the toe slider at its ends; the camera buttons on a desktop and a phone.
+const view = (frame, v) => `click("[data-frame=${frame}]"); click("[data-view=${v}]")`, hose = id => pick('hoseChoices', id);
+const toeSlider = v => `hoseToe.value=${v}; hoseToe.oninput()`;
+// a run torn at the ball of the left foot, grown twice (legwear.js tearHose, as a hard pull does)
+const tearSole = `(()=>{const g=[...__lab.legwear.values()].find(g=>g.hose&&g.mesh.visible),W=g.worn,f=__lab.humanData.floorY;let tip=-1/0;
+  for(let i=0;i<g.asset.n;i++)if(W[3*i]>0&&W[3*i+1]<f+.02)tip=Math.max(tip,W[3*i+2]);
+  let c=-1,best=1/0;for(let i=0;i<g.asset.n;i++)if(W[3*i]>0&&Math.abs(W[3*i+2]-(tip-.075))<.01&&W[3*i+1]<best){best=W[3*i+1];c=i;}
+  g.pickPatch(c);g.startedAtRim=false;g.lastTear=0;g.runs.current=null;g.runs.aim.fromArray(W,3*c);g.hand.set(-.04,-.05,0);g.tearHose();g.tearHose();g.tearHose();g.release();})()`;
+const SOLE = [['ui-desktop-feet', desktop, `closePanel.click(); ${view('feet', 'front')}`, 1200], ['ui-desktop-full', desktop, view('full', 'front')],
+  ['ui-phone-feet', phone, `${view('feet', 'sole')}; document.body.classList.contains('panel-closed') || closePanel.click()`, 1200], ['ui-phone-full', phone, view('full', 'front')]];
+for (const [outfit, setup] of [['bare', hose('none')], ['stockings', hose('sheer-stockings')], ['pantyhose', hose('pantyhose-01')]]) {
+  SOLE.push([`${outfit}-feet-front`, desktop, `closePanel.click(); ${setup}; ${view('feet', 'front')}`, 1200]);
+  for (const v of ['side', 'heel', 'toes', 'sole']) SOLE.push([`${outfit}-feet-${v}`, desktop, `click("[data-view=${v}]")`]);
+  SOLE.push([`${outfit}-knee`, desktop, view('lower', 'knee')]);
+}
+for (const p of ['small', 'medium', 'large', 'lace']) SOLE.push([`stockings-${p}-sole`, desktop, `${hose('sheer-stockings')}; ${pick('hosePattern', p)}; ${view('feet', 'sole')}`, 800]);
+SOLE.push(['pantyhose-small-sole', desktop, `${hose('pantyhose-01')}; ${pick('hosePattern', 'small')}`, 800]);
+for (const t of [0, .5, 1]) SOLE.push([`toe-slider-${t}-sole`, desktop, `${hose('sheer-stockings')}; ${pick('hosePattern', 'none')}; ${toeSlider(t)}; ${view('feet', 'sole')}`, 600],
+  [`toe-slider-${t}-toes`, desktop, 'click("[data-view=toes]")']);
+SOLE.push(['torn-sole', desktop, `${toeSlider(.5)}; ${hose('sheer-stockings')}; ${view('feet', 'sole')}; ${tearSole}`, 800],
+  ['torn-sole-close', desktop, aim('(()=>{const g=[...__lab.legwear.values()].find(g=>g.hose&&g.mesh.visible);return g.mesh.localToWorld(g.runs.items[0].c.clone()).toArray();})()', 0, -80, .22)]);
+const ball = `(()=>{const P=__lab.humanData.base0,f=__lab.humanData.floorY;let t=-1/0;for(let i=0;i<P.length;i+=3)if(P[i]>0&&P[i+1]<f+.02)t=Math.max(t,P[i+2]);return [.085,f,t-.06];})()`;
+for (const [tone, hex] of [['light', '#f4dccb'], ['medium', '#e0b293'], ['dark', '#5c3b27']])
+  SOLE.push([`${tone}-sole`, desktop, `${hose('none')}; click('#skins [data-v="${hex}"]'); ${view('feet', 'sole')}`, 1500], [`${tone}-toes`, desktop, 'click("[data-view=toes]")'],
+    [`${tone}-ball-close`, desktop, aim(ball, 10, -72, .16)], [`${tone}-toes-stockings`, desktop, `${hose('sheer-stockings')}; ${view('feet', 'toes')}`, 800]);
+for (const s of ['standard', 'full', 'mature']) SOLE.push([`${s}-bare-sole`, desktop, `${pick('bodyStyles', s)}; ${hose('none')}; ${view('feet', 'sole')}`, 2500]);
+for (const [name, v] of [['short', -1], ['long', 1]]) SOLE.push([`legs-${name}-sole`, desktop, `${pick('bodyStyles', 'standard')}; __lab.setLegs({length:${v}}); ${view('feet', 'sole')}`, 2500]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, legs: LEGS, skin: SKIN, fabric: FABRIC, sole: SOLE }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]

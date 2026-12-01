@@ -202,7 +202,8 @@ function setupDamageProbe(){
       const runs=layer(id).runs,r=runs.current??runs.items[0],gl=l.renderer,W=340,H=630;
       const w=.084,h=2.45*(r.ry+Math.max(r.top,r.bottom));
       const geometry=new T.PlaneGeometry(w,h),pos=geometry.attributes.position,rest=new Float32Array(3*pos.count);
-      for(let i=0;i<pos.count;i++){const x=pos.getX(i),y=pos.getY(i);rest.set([r.c.x+x*r.tx,r.c.y+y,r.c.z+x*r.tz],3*i);}
+      // the run's own frame (stocking-runs.js): t across the wales, s along the run (vertical on a leg)
+      for(let i=0;i<pos.count;i++){const x=pos.getX(i),y=pos.getY(i);rest.set([0,1,2].map(k=>r.c.getComponent(k)+x*r.t.getComponent(k)+y*r.s.getComponent(k)),3*i);}
       geometry.setAttribute('aKnitRest',new T.BufferAttribute(rest,3));
       const material=new T.MeshBasicMaterial({color:0,transparent:true,opacity:.8,alphaTest:.01,toneMapped:false});
       material.onBeforeCompile=shader=>runs.shader(shader);

@@ -500,14 +500,14 @@ export class Legwear {
     }
     if(first<0 || nearest>.068**2)return false;
     const opened=G.faces[first];this.damageFaces.add(first);
-    // A run follows the wale into its neighbouring cell. It never jumps to a
+    // A run follows the wale (down the leg, along the foot) into its neighbouring cell. It never jumps to a
     // neighbouring leg or across an unconnected region of the stocking.
     let second=-1,best=-Infinity;
-    const y0=opened.reduce((a,v)=>a+p[3*v+1],0)/opened.length;
+    const wale=this.runs.wale(this),along=f=>f.reduce((a,v)=>a+p[3*v]*wale.x+p[3*v+1]*wale.y+p[3*v+2]*wale.z,0)/f.length,y0=along(opened);
     for(let fi=0;fi<G.faces.length;fi++){
       if(this.damageFaces.has(fi))continue;
       const f=G.faces[fi];if(f.filter(v=>opened.includes(v)).length!==2)continue;
-      const advance=y0-f.reduce((a,v)=>a+p[3*v+1],0)/f.length;
+      const advance=y0-along(f);
       if(advance>best){best=advance;second=fi;}
     }
     if(second>=0)this.damageFaces.add(second);

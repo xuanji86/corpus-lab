@@ -109,9 +109,17 @@ export function fitStageTo(H) {
   }
 }
 
+let sideLit = false, underLit = false;
 export function setSideLight(side) {
+  sideLit = side;
   key.position.set(side ? -1.42 : -.85, key.target.position.y+(side ? .37 : 1.07), side ? .20 : .95);
-  fill.intensity = side ? .34 : .65; rim.intensity = side ? 1.65 : 1.35; renderer.shadowMap.needsUpdate = true; invalidate();
+  rim.intensity = side ? 1.65 : 1.35; placeFill(); renderer.shadowMap.needsUpdate = true; invalidate();
+}
+// The soles face the floor, away from every light: the sole view (view.js) turns the fill to come softly from below.
+export function setUnderLight(on) { underLit = on; placeFill(); invalidate(); }
+function placeFill() {
+  if (underLit) { fill.position.set(.45, -1, .55); fill.intensity = .55; }
+  else { fill.position.set(.85, .34, .85); fill.intensity = sideLit ? .34 : .65; }
 }
 
 export function setStageSize(w, h) {

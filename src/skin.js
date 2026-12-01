@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
-import { accumulateNormals, smooth } from './human.js';
+import { accumulateNormals, footFrame, smooth } from './human.js';
 import { applyRows } from './subdiv.js';
 import { rng } from './paint.js';
 
@@ -91,6 +91,75 @@ export function makeSkinNoise3D(S = 64, cells = 16) {
   return t;
 }
 
+// The feet, for the skin shader. Per drawn vertex (aSole): the plantar skin (facing the floor, near it) and where
+// it bears the weight standing (within millimetres of the floor). Per foot (uFoot): its frame on the floor
+// (human.js footFrame), and in that frame (along from the heel, lat outward) the toes found on the outline of
+// the forefoot: each toe's nail (uNailA: centre along and lat, half length and half width; uNailB: the height
+// of the nail's centre, the slope of the toe there, the sag of the nail's sides, the toe's half width) and
+// the clefts between the toes (uToeCleft: lat, then along, per foot). The mean atlas UV of the soles is kept
+// for setSkinTone.
+function setFeet(material, geometry, H, N) {
+  const P = H.base3, n3 = H.n3, L = H.landmarks, floorY = H.floorY, src = H.render.src, NR = src.length;
+  const ankleY = Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]);
+  const sole = new Float32Array(2 * n3), aSole = new Float32Array(2 * NR);
+  for (let v = 0; v < n3; v++) {
+    const h = P[3 * v + 1] - floorY; if (h > .03) continue;
+    const m = smooth(.2, .6, -N[3 * v + 1]) * (1 - smooth(.015, .03, h));
+    sole[2 * v] = m; sole[2 * v + 1] = m * (1 - smooth(.0005, .0028, h));
+  }
+  const uv = H.render.uv, soleUV = [];
+  for (let r = 0; r < NR; r++) {
+    const v = src[r]; aSole[2 * r] = sole[2 * v]; aSole[2 * r + 1] = sole[2 * v + 1];
+    if (sole[2 * v] > .7 && r % 7 === 0) soleUV.push(uv[2 * r], uv[2 * r + 1]);
+  }
+  geometry.setAttribute('aSole', new THREE.BufferAttribute(aSole, 2));
+  material.userData.soleUV = Float32Array.from(soleUV);
+  const U = material.userData.uniforms, frames = [1, -1].map(s => footFrame(P, floorY, ankleY, s));
+  U.uFoot = { value: frames.map(f => new THREE.Vector4(f.origin[0], f.origin[1], f.axis[0], f.axis[1])) };
+  U.uFootLen = { value: frames[0].length }; U.uFeetY = { value: floorY + .06 };
+  const zero = n => ({ value: Array.from({ length: n }, () => new THREE.Vector4(0, 0, 0, 0)) });
+  U.uNailA = zero(10); U.uNailB = zero(10); U.uToeCleft = zero(4);
+  frames.forEach((f, fi) => {
+    const s = fi ? -1 : 1, [ox, oz] = f.origin, [ax, az] = f.axis, BIN = .001, LO = -.07, NB = 140;
+    const frame = i => { const dx = P[i] - ox, dz = P[i + 2] - oz; return [dx * ax + dz * az, s * (dx * az - dz * ax)]; };
+    const toes = [];
+    for (let i = 0; i < P.length; i += 3) if (s * P[i] > 0 && P[i + 1] < floorY + .045) { const [t, l] = frame(i); if (t > .6 * f.length) toes.push([t, l, P[i + 1]]); }
+    // the forefoot's outline: the farthest reach in each millimetre across; tips are its peaks, clefts its dips
+    const front = new Float32Array(NB).fill(-1);
+    for (const [t, l] of toes) { const b = Math.floor((l - LO) / BIN); if (b >= 0 && b < NB) front[b] = Math.max(front[b], t); }
+    // a cleft is a dip in the outline, or a step down toward the little toe (which tucks in behind its neighbour)
+    const valid = b => front[b] >= 0, reach = (b, dir) => { let m = -1; for (let k = 1; k <= 6; k++) if (valid(b + dir * k)) m = Math.max(m, front[b + dir * k]); return m; };
+    const clefts = [];
+    for (let b = 1; b < NB - 1; b++) {
+      if (!valid(b) || !valid(b - 1) || !valid(b + 1)) continue;
+      const dip = front[b] <= front[b - 1] && front[b] <= front[b + 1] && reach(b, -1) - front[b] > .002 && reach(b, 1) - front[b] > .002;
+      const step = front[b - 1] - front[b] > .004;
+      if ((dip || step) && !(clefts.length && b - clefts.at(-1) < 4)) clefts.push(b);
+    }
+    // lazy: five toes or none; a foot whose outline shows another count keeps its plain skin
+    if (clefts.length !== 4) return;
+    const tips = [0, 1, 2, 3, 4].map(k => {
+      let best = -1;
+      for (let b = k ? clefts[k - 1] + 1 : 0; b < (k < 4 ? clefts[k] : NB); b++) if (valid(b) && (best < 0 || front[b] > front[best])) best = b;
+      return best;
+    });
+    if (tips.some(b => b < 0)) return;
+    clefts.forEach((b, k) => { U.uToeCleft.value[2 * fi].setComponent(k, LO + (b + .5) * BIN); U.uToeCleft.value[2 * fi + 1].setComponent(k, front[b]); });
+    // the top of the toe near (t, l): the highest skin within 1.5 mm
+    const top = (t, l) => { let y = -Infinity; for (const p of toes) if (Math.abs(p[0] - t) < .0015 && Math.abs(p[1] - l) < .0015) y = Math.max(y, p[2]); return y; };
+    tips.forEach((b, k) => {
+      const lat = LO + (b + .5) * BIN, tip = front[b];
+      // the toe's width: its part of the outline within 12 mm of its tip
+      let width = 0; for (let j = k ? clefts[k - 1] : 0; j < (k < 4 ? clefts[k] : NB); j++) if (front[j] > tip - .012) width++;
+      const half = .5 * BIN * width;
+      const big = k === 0, hw = (big ? .68 : .64) * half, hl = (big ? .92 : .82) * hw, c = tip - hl - .0012;
+      const yc = top(c, lat), slope = (top(c + .7 * hl, lat) - top(c - .7 * hl, lat)) / (1.4 * hl);
+      if (!Number.isFinite(yc) || !Number.isFinite(slope)) return;
+      U.uNailA.value[5 * fi + k].set(c, lat, hl, hw); U.uNailB.value[5 * fi + k].set(yc, slope, .45 * hw, half);
+    });
+  });
+}
+
 // Per drawn vertex: the rest position the 3D detail hangs on, and body regions from the rig weights and
 // landmarks (x: knees and elbows, rough with creases; y: breasts and belly, fine; z: hands; w: thin skin
 // where veins show). Plus a sparse grid of moles and freckles at seeded surface points. The drawn mesh
@@ -121,6 +190,7 @@ export function setSkinBody(material, geometry, H) {
   for (let r = 0; r < NR; r++) { const v = src[r]; for (let k = 0; k < 3; k++) rest[3 * r + k] = P[3 * v + k]; for (let k = 0; k < 4; k++) zones[4 * r + k] = zone[4 * v + k]; }
   geometry.setAttribute('aRest', new THREE.BufferAttribute(rest, 3));
   geometry.setAttribute('aZone', new THREE.BufferAttribute(zones, 4));
+  setFeet(material, geometry, H, N);
 
   // Moles and freckles: one per 2 cm grid cell at most; each cell holds the spot (centre, radius; freckles
   // negative) whose disc reaches into it. Points are face centres picked by area, off the areolae.
@@ -163,13 +233,14 @@ export function makeSkinMaterial() {
     roughness: .55, ior: 1.4, specularIntensity: .9, normalMap: makeSkinNormal(), normalScale: new THREE.Vector2(.45, .45),
   });
   const U = m.userData.uniforms = { uTint: { value: new THREE.Color(1, 1, 1) }, uAreola: { value: new THREE.Color('#b9776e') }, uAreolaDepth: { value: 1 }, uSkinTone: { value: makeSkinTone() },
-    uNoise3: { value: makeSkinNoise3D() }, uPale: { value: 1 }, uDetail: { value: 1 } }; // uDetail: 0 drops the rest-space detail (before/after views)
+    uNoise3: { value: makeSkinNoise3D() }, uPale: { value: 1 }, uDetail: { value: 1 }, // uDetail: 0 drops the rest-space detail (before/after views)
+    uFeetY: { value: -Infinity }, uSoleGain: { value: new THREE.Vector3(1, 1, 1) }, uSoleTone: { value: new THREE.Vector3(.75, .45, .3) }, uNailTone: { value: new THREE.Vector3(.8, .55, .5) } }; // the feet: setFeet, setSkinTone
   m.userData.uShowStrain = { value: 0 };
   m.onBeforeCompile = s => {
     Object.assign(s.uniforms, U);
     s.vertexShader = s.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 aMask; attribute float aFlush; attribute vec3 aRest; attribute vec4 aZone;\nvarying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone;')
-      .replace('#include <uv_vertex>', '#include <uv_vertex>\nvMask = aMask; vFlush = aFlush; vRest = aRest; vZone = aZone;');
+      .replace('#include <common>', '#include <common>\nattribute vec2 aMask; attribute float aFlush; attribute vec3 aRest; attribute vec4 aZone; attribute vec2 aSole;\nvarying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone; varying vec2 vSole;')
+      .replace('#include <uv_vertex>', '#include <uv_vertex>\nvMask = aMask; vFlush = aFlush; vRest = aRest; vZone = aZone; vSole = aSole;');
     const lights = patch(THREE.ShaderChunk.lights_physical_pars_fragment, [
       ['reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );',
         `vec3 nl = mix( vec3( dot( skinSmoothNormal, directLight.direction ) ), vec3( dot( geometryNormal, directLight.direction ) ), vec3( 0.40, 0.70, 0.85 ) );
@@ -191,7 +262,8 @@ export function makeSkinMaterial() {
   vec3 mapN = skinDetail.rgb * 2.0 - 1.0;
   mapN.xy += ( skinMicro.rg * 2.0 - 1.0 ) * 0.45;
   mapN.xy += ( skinRelief.rg * 2.0 - 1.0 ) * ( 0.18 + 0.50 * vMask.x );
-  mapN.xy *= 1.0 + uDetail * ( 0.55 * vZone.x - 0.1 * vZone.y + 0.2 * vZone.z );`],
+  mapN.xy *= 1.0 + uDetail * ( 0.55 * vZone.x - 0.1 * vZone.y + 0.2 * vZone.z );
+  mapN.xy *= 1.0 - 0.75 * max( footMask, nailMask );`],
       ['normal = normalize( tbn * mapN );', `normal = normalize( tbn * mapN );
   // creases as a rest-space height gradient: transverse folds over knees and elbows, a fine crosshatch on the hands
   vec3 skinGrad = vec3( 0.0 );
@@ -203,14 +275,19 @@ export function makeSkinMaterial() {
     skinGrad += vZone.z * ( 0.15 + 0.15 * smoothstep( 0.3, 0.6, skinN2.b ) ) * ( skinFold( vRest.y + 0.8 * vRest.z, 720.0, warp2 ) * vec3( 0.0, 0.78, 0.62 )
       + 0.7 * skinFold( vRest.y - 0.8 * vRest.z, 610.0, warp * 2.0 + 0.5 ) * vec3( 0.0, 0.78, -0.62 ) );
   }
+  skinGrad += footGrad;
   vec3 skinGradV = normalMatrix * skinGrad * uDetail;
   normal = normalize( normal - ( skinGradV - dot( skinGradV, normal ) * normal ) );`]]);
     s.fragmentShader = patch(s.fragmentShader, [
       ['#include <common>', `#include <common>
 uniform vec3 uTint; uniform vec3 uAreola; uniform float uAreolaDepth; uniform sampler2D uSkinTone;
 uniform sampler3D uNoise3, uSpots; uniform vec3 uSpotOrigin; uniform float uSpotCell, uPale, uDetail; uniform mat3 normalMatrix;
-varying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone;
-vec3 skinSmoothNormal;
+varying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone; varying vec2 vSole;
+uniform vec4 uFoot[ 2 ], uNailA[ 10 ], uNailB[ 10 ], uToeCleft[ 4 ]; uniform float uFootLen, uFeetY; uniform vec3 uSoleGain, uSoleTone, uNailTone;
+vec3 skinSmoothNormal, footGrad;
+float footMask, nailMask;
+// slope of one groove across x (metres), w wide
+float footCrease( float x, float w ) { float u = x / w; return - 1.4 * u * exp( - u * u ); }
 float skinCavity, skinPx;
 const mat3 SKIN_ROT = mat3( 0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64 );
 // slope of a row of thin grooves along x (metres), \`freq\` per metre; fades before the rows alias
@@ -242,11 +319,84 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
 	// veins under thin skin: pieces of a level set of two octaves (whole level sets close into rings), soft, blue-grey
 	float vein = smoothstep( 0.0, 1.0, 1.0 - abs( skinN1.r + 0.45 * skinN2.r - 0.725 ) * 12.0 ) * smoothstep( 0.35, 0.6, skinN1.b );
 	diffuseColor.rgb *= 1.0 - vein * vZone.w * skinMid * uPale * vec3( 0.10, 0.075, 0.025 );
+	// the feet (setFeet): the soles, the toenails, the creases of the toes and the clefts between them
+	footGrad = vec3( 0.0 ); footMask = 0.0; nailMask = 0.0;
+	if ( vRest.y < uFeetY && uDetail > 0.0 ) {
+		int fi = vRest.x >= 0.0 ? 0 : 1;
+		vec4 fr = uFoot[ fi ];
+		vec3 ax = vec3( fr.z, 0.0, fr.w ), lt = ( vRest.x >= 0.0 ? 1.0 : - 1.0 ) * vec3( fr.w, 0.0, - fr.z ), d = vRest - vec3( fr.x, 0.0, fr.y );
+		float along = dot( d, ax ), lat = dot( d, lt ), a = along / uFootLen, blood = mix( 0.6, 1.0, uPale );
+		footMask = vSole.x * uDetail;
+		if ( footMask > 0.001 ) {
+			// thick hairless skin, its own tone (much lighter than the body on dark skin), flushed over the pads
+			// that carry the weight (heel, the ball, the toes, the outer border) and paler in the arch
+			// (the photograph's marks on the sole at half their contrast: drawn for a coarser atlas, they read as smudges up close)
+			diffuseColor.rgb = mix( diffuseColor.rgb * mix( vec3( 1.0 ), uSoleGain, footMask ), uSoleTone, ( 0.45 + 0.25 * ( 1.0 - uPale ) ) * footMask );
+			float heel = 1.0 - smoothstep( 0.17, 0.3, a ), ball = smoothstep( 0.56, 0.66, a ) * ( 1.0 - smoothstep( 0.76, 0.82, a ) );
+			float toe = smoothstep( 0.8, 0.87, a ), band = smoothstep( 0.004, 0.02, lat ) * smoothstep( 0.2, 0.34, a ) * ( 1.0 - smoothstep( 0.55, 0.66, a ) );
+			float arch = smoothstep( 0.24, 0.38, a ) * ( 1.0 - smoothstep( 0.54, 0.66, a ) ) * ( 1.0 - smoothstep( - 0.012, 0.01, lat ) );
+			float pad = max( max( heel, ball ), max( toe, 0.6 * band ) ), c = vSole.y / max( vSole.x, 1e-3 );
+			diffuseColor.rgb *= 1.0 + footMask * ( blood * pad * ( vec3( 0.12, - 0.07, - 0.07 ) + ( skinN2.r - 0.5 ) * vec3( 0.08, - 0.02, - 0.04 ) )
+				+ arch * vec3( 0.06, 0.07, 0.05 )
+				// standing on it: the centre of the contact blanched, its rim redder
+				+ blood * ( c * c * vec3( 0.02, 0.05, 0.05 ) + 4.0 * c * ( 1.0 - c ) * vec3( 0.03, - 0.04, - 0.04 ) ) );
+			// creases: across the root of the toes (the line the clefts lean on), a few broken folds along the arch
+			vec4 cl = uToeCleft[ 2 * fi ], ca = uToeCleft[ 2 * fi + 1 ];
+			float rootLean = ( ca.x - ca.w ) / min( cl.x - cl.w, - 1e-3 ), root = 0.25 * ( ca.x + ca.y + ca.z + ca.w ) + rootLean * ( lat - 0.25 * ( cl.x + cl.y + cl.z + cl.w ) );
+			vec3 across = ax - rootLean * lt;
+			// (the clefts are measured on the outline, over the webbing: the plantar crease lies 2 cm behind them)
+			float x = along - root + 0.02;
+			// under each toe, not across the clefts
+			float toes = 0.0;
+			for ( int k = 0; k < 5; k++ ) { vec4 A = uNailA[ 5 * fi + k ], B = uNailB[ 5 * fi + k ]; if ( A.w > 0.0 ) toes = max( toes, 1.0 - smoothstep( 0.55, 1.0, abs( lat - A.y ) / B.w ) ); }
+			footGrad += footMask * toes * ( 0.7 * footCrease( x, 0.0011 ) + 0.35 * footCrease( x - 0.011, 0.0009 ) * smoothstep( 0.8, 0.86, a ) ) * across;
+			footGrad += footMask * arch * 0.35 * smoothstep( 0.45, 0.65, skinN2.a ) * skinFold( lat + 0.35 * along, 190.0, ( skinN1.a - 0.5 ) * 1.4 ) * normalize( lt + 0.35 * ax );
+			// papillary ridges (about half a millimetre apart) in arcs across the sole, gone once a pixel spans them
+			// in arcs across the sole that bend over centimetres; they break into short lengths
+			float ridgeF = 2000.0, ridge = along + 2.6 * lat * lat + 0.004 * ( skinN1.a - 0.5 ) + 0.0012 * ( skinN3.b - 0.5 ) + 0.0006 * ( skinN2.g - 0.5 );
+			float rf = ( 1.0 - smoothstep( 0.15, 0.35, skinPx * ridgeF ) ) * ( 0.45 + 0.55 * smoothstep( 0.3, 0.6, skinN3.a ) ), rs = sin( 6.2831853 * ridge * ridgeF );
+			footGrad += footMask * rf * 0.1 * rs * ( ax + 5.2 * lat * lt );
+			diffuseColor.rgb *= 1.0 - footMask * rf * 0.025 * ( 0.5 - 0.5 * cos( 6.2831853 * ridge * ridgeF ) );
+		}
+		for ( int k = 0; k < 5; k++ ) {
+			vec4 A = uNailA[ 5 * fi + k ], B = uNailB[ 5 * fi + k ];
+			if ( A.w <= 0.0 ) continue;
+			float u = ( along - A.x ) / A.z, w = ( lat - A.y ) / A.w, dy = vRest.y - B.x - B.y * ( along - A.x ) + B.z * w * w;
+			float top = 1.0 - smoothstep( 0.0025, 0.0045, abs( dy ) );
+			// the back of each toe: fine folds over the joint behind the nail (two joints on the small toes)
+			float onToe = top * ( 1.0 - smoothstep( 0.7, 1.0, abs( lat - A.y ) / B.w ) );
+			float j1 = along - ( A.x - A.z - 0.0045 ), j2 = along - ( A.x - A.z - 0.016 );
+			footGrad += uDetail * onToe * ( exp( - j1 * j1 / 9e-6 ) + ( k > 0 ? 0.8 * exp( - j2 * j2 / 1.2e-5 ) : 0.0 ) ) * 0.6 * skinFold( along, 760.0, ( skinN2.a - 0.5 ) * 1.2 ) * ax;
+			// the nail: a rounded plate, its free edge pale, a pale lunula at its root, the fold around it a little red
+			float r = pow( pow( abs( u ), 3.0 ) + pow( abs( w ), 3.0 ), 0.333333 ), edge = skinPx / min( A.z, A.w );
+			float plate = uDetail * top * ( 1.0 - smoothstep( 1.0 - edge, 1.0 + edge, r ) );
+			float fold = uDetail * top * smoothstep( 0.92, 1.04, r ) * ( 1.0 - smoothstep( 1.05, 1.5, r ) ) * ( 1.0 - smoothstep( 0.3, 0.9, u ) );
+			diffuseColor.rgb *= 1.0 + blood * fold * vec3( 0.07, - 0.05, - 0.05 );
+			vec3 outward = u / A.z * ax + w / A.w * lt;
+			footGrad += fold * footCrease( ( r - 1.0 ) * min( A.z, A.w ), 0.0005 ) * outward * inversesqrt( max( dot( outward, outward ), 1e-6 ) );
+			if ( plate > 0.0 ) {
+				float lunula = 1.0 - smoothstep( - 0.03, 0.05, u + 1.0 - 0.42 * sqrt( max( 1.0 - 1.3 * w * w, 0.0 ) ) ), free = smoothstep( 0.8, 0.9, u );
+				// the bed shows pink through the middle of the plate; its sides and the free edge are paler
+				vec3 nail = uNailTone * ( 1.0 + 0.06 * ( skinN3.r - 0.5 ) ) * mix( vec3( 1.04, 0.97, 0.97 ), vec3( 1.06, 1.06, 1.04 ), max( lunula, w * w ) );
+				nail = mix( nail, uNailTone * vec3( 1.2, 1.22, 1.2 ) + 0.06, 0.7 * free );
+				diffuseColor.rgb = mix( diffuseColor.rgb, nail, 0.8 * plate );
+				// the plate curves across the toe a little more than the skin, with faint ridges along it
+				footGrad -= plate * ( 0.25 * w + 0.04 * sin( 30.0 * w + 3.0 * skinN3.g ) ) * lt;
+				nailMask = max( nailMask, plate );
+			}
+		}
+		// the clefts between the toes, in shadow
+		vec4 cl = uToeCleft[ 2 * fi ], ca = uToeCleft[ 2 * fi + 1 ];
+		vec4 gap = ( vec4( lat ) - cl ) / 0.0032, near = exp( - gap * gap ) * smoothstep( ca - 0.004, ca + 0.002, vec4( along ) ) * ( 1.0 - smoothstep( ca + 0.006, ca + 0.022, vec4( along ) ) );
+		float cleft = uDetail * max( max( near.x, near.y ), max( near.z, near.w ) ) * step( 0.0001, cl.y - cl.x );
+		diffuseColor.rgb *= 1.0 - cleft * vec3( 0.22, 0.26, 0.27 );
+	}
+	skinCavity = mix( skinCavity, 1.0, max( 0.7 * footMask, nailMask ) );
 	// moles and freckles (setSkinBody): the spot whose disc reaches this 2 cm cell
 	vec4 spot = texelFetch( uSpots, clamp( ivec3( floor( ( vRest - uSpotOrigin ) / uSpotCell ) ), ivec3( 0 ), textureSize( uSpots, 0 ) - 1 ), 0 );
 	if ( spot.w != 0.0 ) {
 		float sr = abs( spot.w ), sd = length( vRest - spot.xyz ) * ( 1.0 + 0.4 * ( skinN3.g - 0.5 ) ), aa = max( skinPx, sr * 0.45 );
-		float sm = uDetail * ( 1.0 - smoothstep( sr - aa, sr + aa, sd ) ) * ( 1.0 - smoothstep( 0.4, 1.0, skinPx / sr ) );
+		float sm = uDetail * ( 1.0 - smoothstep( sr - aa, sr + aa, sd ) ) * ( 1.0 - smoothstep( 0.4, 1.0, skinPx / sr ) ) * ( 1.0 - max( footMask, nailMask ) );
 		vec3 ink = spot.w > 0.0 ? mix( vec3( 0.68, 0.56, 0.50 ), vec3( 0.50, 0.38, 0.33 ), smoothstep( 0.0007, 0.0014, sr ) )
 			: mix( vec3( 0.97, 0.95, 0.93 ), vec3( 0.86, 0.78, 0.70 ), uPale );
 		diffuseColor.rgb *= mix( vec3( 1.0 ), ink, sm );
@@ -262,7 +412,9 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
   roughnessFactor = mix( roughnessFactor, 0.60, vMask.x ) - 0.05 * vMask.y
     + 0.32 * ( 0.5 - grain ) + 0.20 * ( 0.5 - skinRelief.a ) + 0.16 * ( 0.5 - tone.a )
     // drier knees, elbows and hands, smoother breasts and belly, oil varying over centimetres
-    + uDetail * ( 0.07 * vZone.x - 0.02 * vZone.y + 0.04 * vZone.z + 0.10 * ( texture( uNoise3, SKIN_ROT * vRest * 1.3 ).b - 0.5 ) );`],
+    + uDetail * ( 0.07 * vZone.x - 0.02 * vZone.y + 0.04 * vZone.z + 0.10 * ( texture( uNoise3, SKIN_ROT * vRest * 1.3 ).b - 0.5 ) );
+  // dry, matte soles; glossy nails
+  roughnessFactor = mix( roughnessFactor + 0.12 * footMask, 0.24, nailMask );`],
       ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
   material.specularColor *= mix( 0.35, 1.0, skinCavity );`],
     ]);
@@ -288,6 +440,26 @@ function loadSkin(name) {
     throw error;
   }));
 }
+// The mean linear colour of a photographed skin at the given atlas UVs (the soles, setFeet).
+const atlasMeans = new WeakMap();
+function atlasMean(image, uvs) {
+  if (!atlasMeans.has(image)) {
+    const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d', { willReadFrequently: true });
+    x.drawImage(image, 0, 0, 256, 256); const d = x.getImageData(0, 0, 256, 256).data, mean = [0, 0, 0], n = uvs.length / 2;
+    for (let i = 0; i < uvs.length; i += 2) {
+      const o = 4 * (Math.min(255, Math.floor((1 - uvs[i + 1]) * 256)) * 256 + Math.min(255, Math.floor(uvs[i] * 256)));
+      for (let k = 0; k < 3; k++) mean[k] += lin(d[o + k] / 255) / n;
+    }
+    atlasMeans.set(image, mean);
+  }
+  return atlasMeans.get(image);
+}
+// The feet's own tones for a body tone (linear rgb): the soles carry little melanin, so on darker skin they are
+// much lighter than the body; the nail plate shows the pink bed through it.
+function feetTones(rgb, pale) {
+  const k = .22 + .33 * (1 - pale), sole = rgb.map((c, i) => lin(c) * (1 - k) + [.80, .50, .38][i] * k);
+  return { sole, nail: sole.map((c, i) => c * [1, .92, .92][i] * (.72 + .28 * pale)) };
+}
 export async function setSkinTone(material, hex) {
   const n = parseInt(hex.slice(1), 16), rgb = [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255], lum = .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2];
   const state = material.userData, uniforms = state.uniforms;
@@ -295,15 +467,21 @@ export async function setSkinTone(material, hex) {
   if (!material.map) uniforms.uTint.value.set(hex);
   uniforms.uAreolaDepth.value = Math.min(1.1, Math.max(.3, (lin(lum) / .5) ** .75));
   uniforms.uPale.value = Math.min(1, Math.max(0, (lin(lum) - .03) / .45)); // how much blood and veins show through
+  const feet = feetTones(rgb, uniforms.uPale.value);
+  uniforms.uNailTone.value.fromArray(feet.nail); uniforms.uSoleTone.value.fromArray(feet.sole);
+  // the sole drawn as the photograph's sole times the tint times this: the feet's sole tone on average
+  const soleGain = base => uniforms.uSoleGain.value.fromArray(feet.sole.map((c, k) => Math.min(5, Math.max(.4, c / base[k]))));
+  if (!material.map) soleGain(rgb.map(lin));
   try {
     const { tex, mean } = await loadSkin(SKINS.find(([, min]) => lum >= min)[0]);
     if (state.requestedTone !== hex) return;
     if (!material.map) material.needsUpdate = true;
     material.map = tex;
     uniforms.uTint.value.setRGB(...rgb.map((c, k) => Math.min(1.7, Math.max(.35, lin(c) / mean[k]))));
+    if (state.soleUV?.length) { const sole = atlasMean(tex.image, state.soleUV); soleGain(sole.map((c, k) => c * uniforms.uTint.value.toArray()[k])); }
   } catch (error) {
     if (state.requestedTone !== hex) return;
-    material.map = null; material.needsUpdate = true; uniforms.uTint.value.set(hex);
+    material.map = null; material.needsUpdate = true; uniforms.uTint.value.set(hex); soleGain(rgb.map(lin));
     console.warn('皮肤照片加载失败，已使用选定的肤色。', error);
   }
 }

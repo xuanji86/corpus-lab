@@ -1,6 +1,6 @@
 // window.__lab: the hook the headless checks in tools/ drive and inspect. Keep its surface stable.
 import * as THREE from 'three';
-import { canvas, renderer, camera, composer, gtao } from './stage.js';
+import { canvas, renderer, camera, composer, gtao, body } from './stage.js';
 import * as figure from './figure.js';
 import { ray, setRay } from './view.js';
 import { pick, dragKind } from './input.js';
@@ -23,5 +23,7 @@ export function installDebug() {
     // on while it is drawn off its rest (through reaction.offsets), the drawn vertices it moves, the rest skin
     get low() { return figure.low; }, lowerTissue: figure.lowerTissue,
     // the skin's rest-space detail (skin.js), 1 on, 0 off: before/after views
-    skinDetail: figure.skinMat.userData.uniforms.uDetail };
+    skinDetail: figure.skinMat.userData.uniforms.uDetail,
+    // the figure's transform: body-frame points (humanData) to the world
+    body };
 }
