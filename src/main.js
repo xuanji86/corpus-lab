@@ -11,3 +11,4 @@ import { installDebug } from './app/debug.js';
 await figure.prepareSkin();
 resize(); syncUI(); figure.regenerate(); requestAnimationFrame(frame);
 installDebug();
+if (new URLSearchParams(location.search).has('bench')) import('./app/bench.js');

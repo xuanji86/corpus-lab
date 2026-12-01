@@ -36,10 +36,15 @@ const TONE = {
 export const canvas = document.getElementById('scene');
 export const stageEl = document.getElementById('stage');
 export const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
-// For finding what a slow device is slow at (with ?perf, app/loop.js): ?ratio=1.25 caps the pixel ratio lower,
-// ?msaa=0 draws without multisampling, ?ao=0 without ambient occlusion.
-const trial = new URLSearchParams(location.search);
-renderer.setPixelRatio(Math.min(devicePixelRatio, +trial.get('ratio') || 1.75));
+// The whole picture: the pixel ratio's cap, multisampling, ambient occlusion. For finding what a slow device is slow
+// at (with ?perf, app/loop.js, or ?bench): ?ratio=1.25 caps the pixel ratio lower, ?msaa=0 draws without multisampling,
+// ?ao=0 without ambient occlusion.
+export const trial = new URLSearchParams(location.search);
+const WHOLE = { ratio: +trial.get('ratio') || 1.75, msaa: trial.get('msaa') !== '0', ao: trial.get('ao') !== '0' };
+// What a slow device draws while the picture moves (app/loop.js steps down this list): a part of the pixels, and at
+// the last step no ambient occlusion, which costs a second pass over every triangle.
+export const QUALITY = [{}, { part: .75 }, { part: .57 }, { part: .57, ao: false }];
+renderer.setPixelRatio(Math.min(devicePixelRatio, WHOLE.ratio));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = TONE.exposure;
 renderer.shadowMap.enabled = true;
@@ -100,17 +105,24 @@ surfaces.add(handView.group);
 
 const gl = renderer.getContext();
 const samples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES);
-export const renderTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: trial.get('msaa') === '0' ? 0 : Array.from(samples).find(n => n <= 4) ?? 0 });
+export const renderTarget = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: WHOLE.msaa ? Array.from(samples).find(n => n <= 4) ?? 0 : 0 });
 export const composer = new EffectComposer(renderer, renderTarget);
 composer.addPass(new RenderPass(scene, camera));
 export const gtao = new GTAOPass(surfaces, camera, innerWidth, innerHeight);
 gtao.updateGtaoMaterial({ radius: .026, distanceExponent: 2, thickness: .008, scale: .9, samples: 12 });
 gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 5, rings: 2, samples: 12 });
 gtao.blendIntensity = .52;
-composer.addPass(gtao); gtao.enabled = trial.get('ao') !== '0';
+composer.addPass(gtao); gtao.enabled = WHOLE.ao;
 composer.addPass(new OutputPass());
 
 export function render() { composer.render(); dirty = false; }
+// Draw at another quality from the next frame on: the whole picture by default, a QUALITY step, or ?bench's own.
+export function setQuality({ ratio = WHOLE.ratio, msaa = WHOLE.msaa, ao = WHOLE.ao, part = 1 } = {}) {
+  const pixels = Math.min(devicePixelRatio, ratio) * part, n = msaa ? Array.from(samples).find(n => n <= 4) ?? 0 : 0;
+  for (const target of [composer.renderTarget1, composer.renderTarget2]) if (target.samples !== n) { target.samples = n; target.dispose(); }
+  if (pixels !== renderer.getPixelRatio()) { renderer.setPixelRatio(pixels); composer.setPixelRatio(pixels); sizeOcclusion(); }
+  gtao.enabled = ao; dirty = true;
+}
 
 // Floor height and key light for the loaded body: a full figure stands on the floor, a torso on a plinth.
 export function fitStageTo(H) {
@@ -142,10 +154,14 @@ function placeFill() {
   fill.intensity = THREE.MathUtils.lerp((sideLit ? TONE.side : TONE).fill, TONE.under, under);
 }
 
+const stageSize = new THREE.Vector2(1, 1);
 export function setStageSize(w, h) {
   renderer.setSize(w,h,false); composer.setSize(w,h);
-  // Occlusion is a low-frequency contact cue. Keep material and silhouette samples at full resolution.
-  const aoRatio = renderer.getPixelRatio() * .65;
-  gtao.setSize(Math.max(1,Math.round(w*aoRatio)), Math.max(1,Math.round(h*aoRatio)));
+  stageSize.set(w, h); sizeOcclusion();
   camera.aspect = w/h; camera.updateProjectionMatrix();
+}
+// Occlusion is a low-frequency contact cue. Keep material and silhouette samples at full resolution.
+function sizeOcclusion() {
+  const aoRatio = renderer.getPixelRatio() * .65;
+  gtao.setSize(Math.max(1,Math.round(stageSize.x*aoRatio)), Math.max(1,Math.round(stageSize.y*aoRatio)));
 }
