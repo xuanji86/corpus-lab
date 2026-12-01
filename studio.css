@@ -117,9 +117,6 @@ input[type=range]::-moz-range-thumb { width:var(--thumb); height:var(--thumb); b
 .switch input:checked { background:var(--teal) }
 .switch input:checked::before { transform:translateX(12px) }
 
-.panel-foot { display:flex; gap:18px; padding:16px 0 4px; border-top:1px solid var(--line); font-size:12px }
-.panel-foot a { color:var(--muted); text-underline-offset:3px; text-decoration-color:#5a6b6655 }
-.panel-foot a:hover { color:var(--teal) }
 
 /* ---- phones: the panel becomes a bottom sheet whose tab row stays visible when collapsed ---- */
 @media (max-width:720px) {

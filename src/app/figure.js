@@ -885,22 +885,25 @@ export function setGarment(id) {
   notify('release'); params.garment = id; params.bra = 'print';
   dressBra(); writeSkin('wide');
 }
+// A size for the upper garment (chosen, or measured again when automatic sizing is switched on): worn, it is
+// put on again in that size; loose or off it stays as it is and the size waits for redress.
+function wearSize(changed) {
+  if(changed && bra.state==='on'){notify('release');dressBra();writeSkin('wide');}
+  notify('sizing');
+}
 export function setBraBand(band) {
   params.autoBraSize=false;
-  if(band===params.braBand && bra.state==='on')return;
-  notify('release');params.braBand=band;dressBra();writeSkin('wide');notify('sizing');
+  const changed=band!==params.braBand;params.braBand=band;wearSize(changed);
 }
 export function setBraCup(cup) {
   params.autoBraSize=false;
-  if(params.braCup===cup && bra.state==='on')return;
-  notify('release');params.braCup=cup;dressBra();writeSkin('wide');
-  notify('sizing');
+  const changed=cup!==params.braCup;params.braCup=cup;wearSize(changed);
 }
 export function setAutoBraSize(on) {
   params.autoBraSize=on;
-  if(matchBraToBody() && bra.state!=='off'){notify('release');dressBra();writeSkin('wide');}
+  wearSize(matchBraToBody());
 }
-// Put the upper garment back on.
+// Put the upper garment back on: the only control that does (besides choosing a garment, setGarment).
 export function redress() { notify('release'); dressBra(); writeSkin('wide'); }
 
 // Choose a lower-wear item for one category (id 'none' takes it off). Choosing the worn item restores it.
