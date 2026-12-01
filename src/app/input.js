@@ -223,8 +223,8 @@ function poseGrip(dx, dy, dz, amount, moving = false) {
   if (!moving && last.x === dx && last.y === dy && last.z === dz && last.w === amount && drag.inspection === showStrain) return;
   last.set(dx,dy,dz,amount); drag.inspection = showStrain;
   soft.squeezeTo(dx, dy, dz, amount);
-  const grip = soft.squeeze;
-  handView.update(grip, showStrain, soft);
+  const grip = soft.squeeze, { bra } = figure;
+  handView.update(grip, showStrain, soft, soft === figure.soft && bra.state !== 'off' ? bra.pos : null);
   const mesh = handView.activeMesh;
   handContact.update(mesh, grip);
   const retreat = handContact.prepareTissue(soft, body.matrixWorld);

@@ -1,4 +1,6 @@
 // With the preview running: node tools/check-interaction.mjs [http://localhost:5178/]
+// The default replay (bounce, whole hand, two-finger squeezes, press, pull) runs on a 32D, the size the page
+// opens at, and on a 36D, each set through the panel.
 // Add --hand-surface for the independent full glove / torso mesh intersection suite.
 // Add --pinch-surface to check those same drawn skin and garment surfaces against the two-finger glove.
 // Add --legwear to test waistband and hosiery pulls and check the knees, hips and feet. The local pull
@@ -172,8 +174,9 @@ function observation(hz,findMesh) {
   };
 }
 
-async function surfaceTrial({cup,side,pinchSurface=false}, evaluate, call) {
-  await evaluate('document.querySelector("#closePanel").click(); document.querySelector("[data-view=detail]").click();' +
+async function surfaceTrial({cup,side,pinchSurface=false,band}, evaluate, call) {
+  await evaluate((band ? 'document.querySelector(\'#bands [data-v="' + band + '"]\').click();' : '') +
+    'document.querySelector("#closePanel").click(); document.querySelector("[data-view=detail]").click();' +
     'document.querySelector("#cups [data-v=' + cup + ']").click(); window.surfaceFrame()');
   for (let i=0;i<60 && !await evaluate('document.querySelector("#stage").clientWidth===1080');i++) await pause(25);
   await evaluate('window.surfaceFrame(); __lab.tick(32,1/60)');
@@ -201,7 +204,7 @@ async function surfaceTrial({cup,side,pinchSurface=false}, evaluate, call) {
       await evaluate('__lab.tick(20,1/60)');
     }
     const m=await evaluate('('+handSurfaceSample.toString()+')()');
-    const label=(pinchSurface?'pinch-':'')+cup+'-'+(side>0?'right':'left')+'-'+phase;
+    const label=(pinchSurface?'pinch-':'')+(band??'')+cup+'-'+(side>0?'right':'left')+'-'+phase;
     if (process.env.HAND_SCREENSHOTS) {
       await mkdir(process.env.HAND_SCREENSHOTS,{recursive:true});
       const {data}=await call('Page.captureScreenshot',{format:'png'});
@@ -409,12 +412,24 @@ async function legwearTrial(evaluate,call,hz,style) {
 
 async function fixedSizeTrial(evaluate) {
   assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('#bodyStyles button'),b=>b.textContent)"),['标准','丰满','成熟']);
-  assert.ok(await evaluate("sizeValue.value==='US 36D' && garmentSize.value==='US 36D' && document.querySelector('#bands [data-v=\"36\"]').getAttribute('aria-pressed')==='true'"),'Scene must open at US 36D.');
-  assert.ok(await evaluate("bustMeasures.value.includes('101.6 cm') && bustMeasures.value.includes('40.0 in')"),'36D must have a real 40-inch bust.');
+  // The page opens at US 32D: the body, the automatic garment size, the pressed controls and the worn pattern
+  // agree, and the readings are those of a 32 band (28.5 in underbust, the centre of its 27.5-29.5 in interval)
+  // with a D cup (4 in over the band: a 36 in bust).
+  const opened=await evaluate(`({wearer:sizeValue.value,garment:garmentSize.value,measures:bustMeasures.value,
+    bands:document.querySelector('#bands [aria-pressed=true]')?.dataset.v,cups:document.querySelector('#cups [aria-pressed=true]')?.dataset.v,
+    braBands:document.querySelector('#braBands [aria-pressed=true]')?.dataset.v,braCups:document.querySelector('#braCups [aria-pressed=true]')?.dataset.v,
+    worn:__lab.bra.state,patternBand:__lab.bra.patternBand,fitsSize:__lab.bra.patternSize===__lab.params.size})`);
+  assert.deepEqual(opened,{wearer:'US 32D',garment:'US 32D',measures:opened.measures,bands:'32',cups:'D',braBands:'32',braCups:'D',worn:'on',patternBand:32,fitsSize:true},
+    'Scene must open at US 32D in a worn, automatically fitted 32D. '+JSON.stringify(opened));
+  assert.ok(/上胸围 91\.4 cm 36\.0 in 下胸围 72\.4 cm 28\.5 in/.test(opened.measures),'32D must have a real 36-inch bust over a 28.5-inch underbust. '+opened.measures);
   assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('#bands button'),b=>b.textContent)"),['32','34','36']);
   assert.ok(await evaluate("autoBraSize.checked && !!document.querySelector('#braBands [data-v=\"38\"]')"),'Fitting must start in auto mode and still offer a 38 garment band.');
   const choose=(group,value)=>evaluate('document.querySelector('+JSON.stringify('#'+group+' [data-v="'+value+'"]')+').click();surfaceFrame();__lab.tick(2)');
   const toggleAuto=()=>evaluate("autoBraSize.click();surfaceFrame();__lab.tick(2)");
+  // The fitting walk below is laid out from 36D (its sizes and the 38 garment band are graded from there).
+  await choose('bands','36');
+  assert.ok(await evaluate("sizeValue.value==='US 36D' && garmentSize.value==='US 36D' && __lab.bra.patternBand===36 && document.querySelector('#bands [data-v=\"36\"]').getAttribute('aria-pressed')==='true'"),'A 36 body band must fit US 36D.');
+  assert.ok(await evaluate("bustMeasures.value.includes('101.6 cm') && bustMeasures.value.includes('40.0 in')"),'36D must have a real 40-inch bust.');
   await choose('bands','34');
   await choose('cups','H');
   assert.ok(await evaluate(`sizeValue.value==='US 34H' && garmentSize.value===sizeValue.value && __lab.bra.patternBand===34 &&
@@ -497,7 +512,10 @@ async function fixedSizeTrial(evaluate) {
   }
 }
 
-async function liftTrial(evaluate,call) {
+// The lift heights below were laid out on a 36D; the run sets the band through the panel (trial: band) and
+// repeats them on the 32D the page opens at.
+async function liftTrial(evaluate,call,band) {
+  assert.equal(await evaluate("sizeValue.value"),'US '+band+'D','The tip lift runs on a '+band+'D.');
   await evaluate("document.querySelector('[data-view=front]').click(); toolSqueeze.click();surfaceFrame();__lab.tick(40,1/120)");
   const mouse=(type,p)=>call('Input.dispatchMouseEvent',{type,...p,button:'left',buttons:type==='mouseReleased'?0:1,clickCount:1});
   const target=side=>evaluate('('+((side)=>{
@@ -528,11 +546,12 @@ async function liftTrial(evaluate,call) {
     await mouse('mouseReleased',end);await evaluate('__lab.tick(430,1/120)');
     const released=await measure(side);
     assert.ok(!await evaluate('Boolean(__lab.soft.pins)') && Math.abs(released.tip)<.12*held.tip && Math.abs(released.bulk)<.12*held.bulk,'Release must free both pad and distributed tissue constraints');
-    console.log('tip lift',side,'tip / tissue centre rise',held.tip.toFixed(1),held.bulk.toFixed(1),'mm, after release',released.tip.toFixed(1),released.bulk.toFixed(1),'mm');
+    console.log(band+'D tip lift',side,'tip / tissue centre rise',held.tip.toFixed(1),held.bulk.toFixed(1),'mm, after release',released.tip.toFixed(1),released.bulk.toFixed(1),'mm');
   }
 }
 
-async function trial(hz, surfaceCase) {
+// band: the body band set through the panel before the default replay (the surface cases carry their own).
+async function trial(hz, surfaceCase, band) {
   const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
   const call = (method, params) => send(method, params, sessionId);
@@ -554,9 +573,13 @@ async function trial(hz, surfaceCase) {
       await pause(100);
     }
     await evaluate("document.querySelector('[data-frame=upper]')?.click()");
+    if (band) {
+      await evaluate("document.querySelector('#bands [data-v=\""+band+"\"]').click()");
+      assert.equal(await evaluate('__lab.params.band+__lab.params.braCup+" "+__lab.params.braBand+" "+__lab.bra.state'),band+'D '+band+' on','The replay must start in a worn, fitted '+band+'D.');
+    }
     if(surfaceCase?.pantyhose)return await pantyhoseTrial(evaluate,call);
     if(surfaceCase?.fixedSize)return await fixedSizeTrial(evaluate);
-    if (surfaceCase?.lift) return await liftTrial(evaluate,call);
+    if (surfaceCase?.lift) return await liftTrial(evaluate,call,band);
     if (surfaceCase?.cuffPressure) return await cuffPressureTrial(evaluate,call);
     if (surfaceCase?.lower) return await legwearTrial(evaluate,call,hz,surfaceCase.style);
     if (surfaceCase?.pinch) return await pinchTrial(surfaceCase.side,surfaceCase.profile,evaluate,call);
@@ -686,7 +709,7 @@ try {
   if(onlyPantyhose)await trial(60,{pantyhose:true});
   const onlySizing=process.argv.includes('--sizing-fit');
   if(onlySizing) await trial(60,{fixedSize:true});
-  if(onlyLift) await trial(60,{lift:true});
+  if(onlyLift) for(const band of [36,32]) await trial(60,{lift:true},band);
   if(onlyLower) {
     await trial(60,{cuffPressure:true});
     const reference=await trial(60,{lower:true});
@@ -726,9 +749,9 @@ try {
     const rows=[];
     for (const pinch of [false,true]) {
       if (pinch ? !pinchSurface : !onlySurface) continue;
-      // Include both sides of the default D: a tissue-chart seam only showed up
+      // Include both sides of the default D, and of a 36D: a tissue-chart seam only showed up
       // after the real 36 band and the independent garment size were combined.
-      for (const [cup,side] of [['C',1],['D',1],['D',-1],['G',1],['G',-1]]) rows.push(...await trial(60,{cup,side,pinchSurface:pinch}));
+      for (const [cup,side,band] of [['C',1],['D',1],['D',-1],['G',1],['G',-1],['D',1,36],['D',-1,36]]) rows.push(...await trial(60,{cup,side,pinchSurface:pinch,band}));
     }
     for (const row of rows) {
       assert.equal(row.invertedFaces,0,row.label + ': actual posed triangles are turned inside-out. Repair the joint rotations or skin weights.');
@@ -743,22 +766,25 @@ try {
       assert.ok(worst <= 1, row.label + ': final glove surface penetrates skin or fabric by ' + worst.toFixed(2) + ' mm. Resolve contact against the posed mesh.');
     }
   }
-  let reference;
-  for (const hz of (onlySurface || pinchSurface || onlyShell || onlyPinch || onlyLower || onlyLift || onlySizing || onlyPantyhose ? [] : [30, 60, 90, 144])) {
-    const { samples, squeezes, grasp, palmFollow, overlap, alignment } = await trial(hz);
-    let mismatch = 0, largest = null;
-    if (reference) for (let i = 0; i < samples.length; i++) {
-      for (const field of ['skin', 'cloth', 'trunk', 'peakTip', 'closing', 'thumb', 'finger','index','middle','ring','pinky','palm','palmFollow','padFollow']) {
-        if (!(field in samples[i])) continue;
-        const delta = Math.abs(samples[i][field] - reference[i][field]);
-        if (delta > mismatch) { mismatch = delta; largest = { sample:i, field, current:samples[i][field], baseline:reference[i][field] }; }
+  // The default replay on the 32D the page opens at and on a 36D, each band at four frame rates.
+  for (const band of (onlySurface || pinchSurface || onlyShell || onlyPinch || onlyLower || onlyLift || onlySizing || onlyPantyhose ? [] : [32, 36])) {
+    let reference;
+    for (const hz of [30, 60, 90, 144]) {
+      const { samples, squeezes, grasp, palmFollow, overlap, alignment } = await trial(hz, undefined, band);
+      let mismatch = 0, largest = null;
+      if (reference) for (let i = 0; i < samples.length; i++) {
+        for (const field of ['skin', 'cloth', 'trunk', 'peakTip', 'closing', 'thumb', 'finger','index','middle','ring','pinky','palm','palmFollow','padFollow']) {
+          if (!(field in samples[i])) continue;
+          const delta = Math.abs(samples[i][field] - reference[i][field]);
+          if (delta > mismatch) { mismatch = delta; largest = { sample:i, field, current:samples[i][field], baseline:reference[i][field] }; }
+        }
       }
+      reference ??= samples;
+      assert.ok(mismatch < .01, band + 'D ' + hz + ' Hz: equal simulated time diverged by ' + mismatch.toFixed(3) + ' mm. ' + JSON.stringify(largest));
+      const peakVolume=100*Math.max(...samples.map(row=>row.peakVolumeError??0));
+      console.log(band + 'D ' + hz + ' Hz; bounce peak ' + samples[0].peakTip.toFixed(2) + ' mm; exposed press ' + samples[6].skin.toFixed(2) + ' mm; through cloth ' + samples[8].skin.toFixed(2) +
+        ' mm (cloth ' + samples[8].cloth.toFixed(2) + ' mm); whole grasp closure ' + grasp.closing.toFixed(2) + ' mm, palm follow ' + palmFollow.toFixed(2) + ' mm, glove pad error ' + alignment.toFixed(3) + ' mm, mesh overlap ' + overlap.toFixed(3) + ' mm; squeeze closure exposed / covered / touch ' + squeezes.map(v => v.toFixed(2)).join(' / ') + ' mm; peak tissue volume error ' + peakVolume.toFixed(3) + '%; frame-rate difference ' + mismatch.toFixed(4) + ' mm');
     }
-    reference ??= samples;
-    assert.ok(mismatch < .01, hz + ' Hz: equal simulated time diverged by ' + mismatch.toFixed(3) + ' mm. ' + JSON.stringify(largest));
-    const peakVolume=100*Math.max(...samples.map(row=>row.peakVolumeError??0));
-    console.log(hz + ' Hz; bounce peak ' + samples[0].peakTip.toFixed(2) + ' mm; exposed press ' + samples[6].skin.toFixed(2) + ' mm; through cloth ' + samples[8].skin.toFixed(2) +
-      ' mm (cloth ' + samples[8].cloth.toFixed(2) + ' mm); whole grasp closure ' + grasp.closing.toFixed(2) + ' mm, palm follow ' + palmFollow.toFixed(2) + ' mm, glove pad error ' + alignment.toFixed(3) + ' mm, mesh overlap ' + overlap.toFixed(3) + ' mm; squeeze closure exposed / covered / touch ' + squeezes.map(v => v.toFixed(2)).join(' / ') + ' mm; peak tissue volume error ' + peakVolume.toFixed(3) + '%; frame-rate difference ' + mismatch.toFixed(4) + ' mm');
   }
   console.log('ok');
 } finally {
