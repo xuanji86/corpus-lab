@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
-import { accumulateNormals, footFrame, smooth } from './human.js';
+import { accumulateNormals, footFrame, footToes, smooth } from './human.js';
 import { applyRows } from './subdiv.js';
 import { rng } from './paint.js';
 
@@ -93,8 +93,8 @@ export function makeSkinNoise3D(S = 64, cells = 16) {
 
 // The feet, for the skin shader. Per drawn vertex (aSole): the plantar skin (facing the floor, near it) and where
 // it bears the weight standing (within millimetres of the floor). Per foot (uFoot): its frame on the floor
-// (human.js footFrame), and in that frame (along from the heel, lat outward) the toes found on the outline of
-// the forefoot: each toe's nail (uNailA: centre along and lat, half length and half width; uNailB: the height
+// (human.js footFrame), and in that frame (along from the heel, lat outward) the toes (human.js footToes):
+// each toe's nail (uNailA: centre along and lat, half length and half width; uNailB: the height
 // of the nail's centre, the slope of the toe there, the sag of the nail's sides, the toe's half width) and
 // the clefts between the toes (uToeCleft: lat, then along, per foot). The mean atlas UV of the soles is kept
 // for setSkinTone.
@@ -120,38 +120,12 @@ function setFeet(material, geometry, H, N) {
   const zero = n => ({ value: Array.from({ length: n }, () => new THREE.Vector4(0, 0, 0, 0)) });
   U.uNailA = zero(10); U.uNailB = zero(10); U.uToeCleft = zero(4);
   frames.forEach((f, fi) => {
-    const s = fi ? -1 : 1, [ox, oz] = f.origin, [ax, az] = f.axis, BIN = .001, LO = -.07, NB = 140;
-    const frame = i => { const dx = P[i] - ox, dz = P[i + 2] - oz; return [dx * ax + dz * az, s * (dx * az - dz * ax)]; };
-    const toes = [];
-    for (let i = 0; i < P.length; i += 3) if (s * P[i] > 0 && P[i + 1] < floorY + .045) { const [t, l] = frame(i); if (t > .6 * f.length) toes.push([t, l, P[i + 1]]); }
-    // the forefoot's outline: the farthest reach in each millimetre across; tips are its peaks, clefts its dips
-    const front = new Float32Array(NB).fill(-1);
-    for (const [t, l] of toes) { const b = Math.floor((l - LO) / BIN); if (b >= 0 && b < NB) front[b] = Math.max(front[b], t); }
-    // a cleft is a dip in the outline, or a step down toward the little toe (which tucks in behind its neighbour)
-    const valid = b => front[b] >= 0, reach = (b, dir) => { let m = -1; for (let k = 1; k <= 6; k++) if (valid(b + dir * k)) m = Math.max(m, front[b + dir * k]); return m; };
-    const clefts = [];
-    for (let b = 1; b < NB - 1; b++) {
-      if (!valid(b) || !valid(b - 1) || !valid(b + 1)) continue;
-      const dip = front[b] <= front[b - 1] && front[b] <= front[b + 1] && reach(b, -1) - front[b] > .002 && reach(b, 1) - front[b] > .002;
-      const step = front[b - 1] - front[b] > .004;
-      if ((dip || step) && !(clefts.length && b - clefts.at(-1) < 4)) clefts.push(b);
-    }
-    // lazy: five toes or none; a foot whose outline shows another count keeps its plain skin
-    if (clefts.length !== 4) return;
-    const tips = [0, 1, 2, 3, 4].map(k => {
-      let best = -1;
-      for (let b = k ? clefts[k - 1] + 1 : 0; b < (k < 4 ? clefts[k] : NB); b++) if (valid(b) && (best < 0 || front[b] > front[best])) best = b;
-      return best;
-    });
-    if (tips.some(b => b < 0)) return;
-    clefts.forEach((b, k) => { U.uToeCleft.value[2 * fi].setComponent(k, LO + (b + .5) * BIN); U.uToeCleft.value[2 * fi + 1].setComponent(k, front[b]); });
+    const toes = footToes(P, floorY, f, fi ? -1 : 1);
+    if (!toes) return;
+    toes.clefts.forEach((c, k) => { U.uToeCleft.value[2 * fi].setComponent(k, c.lat); U.uToeCleft.value[2 * fi + 1].setComponent(k, c.along); });
     // the top of the toe near (t, l): the highest skin within 1.5 mm
-    const top = (t, l) => { let y = -Infinity; for (const p of toes) if (Math.abs(p[0] - t) < .0015 && Math.abs(p[1] - l) < .0015) y = Math.max(y, p[2]); return y; };
-    tips.forEach((b, k) => {
-      const lat = LO + (b + .5) * BIN, tip = front[b];
-      // the toe's width: its part of the outline within 12 mm of its tip
-      let width = 0; for (let j = k ? clefts[k - 1] : 0; j < (k < 4 ? clefts[k] : NB); j++) if (front[j] > tip - .012) width++;
-      const half = .5 * BIN * width;
+    const top = (t, l) => { let y = -Infinity; for (const p of toes.points) if (Math.abs(p[0] - t) < .0015 && Math.abs(p[1] - l) < .0015) y = Math.max(y, p[2]); return y; };
+    toes.tips.forEach(({ along: tip, lat, half }, k) => {
       const big = k === 0, hw = (big ? .68 : .64) * half, hl = (big ? .92 : .82) * hw, c = tip - hl - .0012;
       const yc = top(c, lat), slope = (top(c + .7 * hl, lat) - top(c - .7 * hl, lat)) / (1.4 * hl);
       if (!Number.isFinite(yc) || !Number.isFinite(slope)) return;
@@ -381,11 +355,15 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
 				+ arch * vec3( 0.06, 0.07, 0.05 )
 				// standing on it: the centre of the contact blanched, its rim redder
 				+ blood * ( c * c * vec3( 0.02, 0.05, 0.05 ) + 4.0 * c * ( 1.0 - c ) * vec3( 0.03, - 0.04, - 0.04 ) ) );
-			// creases: across the root of the toes (the line the clefts lean on), a few broken folds along the arch
+			// creases: across the root of the toes (human.js toeRoot: the line through the clefts, 2 cm behind them
+			// underneath), a few broken folds along the arch
 			vec4 cl = uToeCleft[ 2 * fi ], ca = uToeCleft[ 2 * fi + 1 ];
-			float rootLean = ( ca.x - ca.w ) / min( cl.x - cl.w, - 1e-3 ), root = 0.25 * ( ca.x + ca.y + ca.z + ca.w ) + rootLean * ( lat - 0.25 * ( cl.x + cl.y + cl.z + cl.w ) );
+			float rl = clamp( lat, cl.x, cl.w );
+			vec2 ra = rl < cl.y ? vec2( cl.x, ca.x ) : rl < cl.z ? vec2( cl.y, ca.y ) : vec2( cl.z, ca.z );
+			vec2 rb = rl < cl.y ? vec2( cl.y, ca.y ) : rl < cl.z ? vec2( cl.z, ca.z ) : vec2( cl.w, ca.w );
+			float rootLean = ( rb.y - ra.y ) / ( abs( rb.x - ra.x ) > 1e-4 ? rb.x - ra.x : 1e-4 ), root = ra.y + rootLean * ( rl - ra.x );
+			rootLean *= step( cl.x, lat ) * step( lat, cl.w );
 			vec3 across = ax - rootLean * lt;
-			// (the clefts are measured on the outline, over the webbing: the plantar crease lies 2 cm behind them)
 			float x = along - root + 0.02;
 			// under each toe, not across the clefts
 			float toes = 0.0;
