@@ -133,6 +133,10 @@ try {
     ['罩杯 DD(自动配码换码)', () => evaluate(`click('#cups [data-v=DD]')`)],
     ['胸型预设「圆润」', () => evaluate(`click('#shapes [data-v=round]')`)],
     ['胸型细调「下垂」', () => evaluate(slider('input[data-k=sag]', .8))],
+    // the garment's own size (上衣 tab) and the automatic sizing switch: a size is not a redress either
+    ['文胸尺码:罩杯 C', () => evaluate(`click('#braCups [data-v=C]')`)],
+    ['文胸尺码:下围 34', () => evaluate(`click('#braBands [data-v="34"]')`)],
+    ['自动配码开关', () => evaluate(`autoBraSize.click()`)],
   ];
   const DESCRIBE = { state: '状态', tears: '撕裂数', openSeams: '开了的缝', damageFaces: '去掉的面数', runs: '抽丝处', draw: '绘制的三角形', shifted: '破损带来的图案偏移' };
 
