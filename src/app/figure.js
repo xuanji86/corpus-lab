@@ -20,7 +20,7 @@ import { softboxShadow } from '../studio-shadow.js';
 import { Reflex } from './reflex.js';
 import { renderer, scene, surfaces, key, body, renderTarget, invalidate, notify, fitStageTo } from './stage.js';
 
-export const params = { ...SHAPES.teardrop, size: CUPS.D, band:36, soft: .55, nipple: 'protrude', areola: .45, nippleSize: .5, areolaColor: '#c07c74', skin: '#e0b293', bra: '#23494d', shape: 'teardrop' };
+export const params = { ...SHAPES.teardrop, size: CUPS.D, band:32, soft: .55, nipple: 'protrude', areola: .45, nippleSize: .5, areolaColor: '#c07c74', skin: '#e0b293', bra: '#23494d', shape: 'teardrop' };
 
 // ---- geometry -------------------------------------------------------------
 // H: the MakeHuman-derived body. Level 1 is simulated (soft.*), level 3 is drawn.
@@ -30,7 +30,7 @@ fitStageTo(H);
 params.garment = H.garment.id;
 params.bodyStyle = H.styleId;
 params.braCup = 'D';
-params.braBand=36;
+params.braBand=32;
 params.autoBraSize=true;
 params.legs = Object.fromEntries(LEG_KEYS.map(k => [k, 0])); // lower-body sliders, -1..1 (human.js: withLegs)
 export const legwear = new Map();

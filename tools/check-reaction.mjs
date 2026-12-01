@@ -11,7 +11,10 @@
 //   - letting go springs back past rest and then returns exactly: posture idle, offsets gone, skin rows
 //     and the body transform bit-identical to rest;
 //   - a pull on the right cuff moves the right side; a pull on the bra leans the trunk, bends no knee
-//     and keeps both feet planted.
+//     and keeps both feet planted. The bra pull is laid out on a 36 body band (set through the panel): the trunk
+//     lean answers only the forward share of the pull, which the grip on a 32 cup is drawn along less (the same
+//     drag leans a 32D by 0.25°, a 36D by 0.42°, with equal tension, hip shift and twist).
+// The leg pulls do not depend on the body band: it grades the rib cage only (check-interaction --sizing-fit).
 // --legs: only the left thigh pull, on every body style at corners of the lower-body sliders (human.js: withLegs).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -165,6 +168,8 @@ try {
     console.log('right cuff pull: weights', JSON.stringify(peak));
   }
   if (!legsMode) {
+    await dress('standard', `click('#bands [data-v="36"]')`);
+    assert.equal(await evaluate("__lab.params.band + '/' + __lab.params.braBand + ' ' + __lab.bra.state"), '36/36 on', 'The bra pull is laid out on a worn 36 garment');
     let lean = 0, knees = 0;
     const { end } = await pull('bra', 0, 1, [.07, .02, .08], async i => {
       if (i % 4) return; const m = await evaluate('rp.measure(2)'); lean = Math.max(lean, Math.hypot(m.roll, m.pitch)); knees = Math.max(knees, Math.abs(m.left) + Math.abs(m.right));

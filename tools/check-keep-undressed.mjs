@@ -8,7 +8,8 @@
 // loose by choosing a band too small for the body (an open clasp: the straps hold, the cups hang).
 //   A: bra off, briefs torn open at one side seam, a stocking run;
 //   B: bra loose (in automatic sizing, so a cup change picks another size), briefs and suspender belt lying on
-//      the floor, a stocking cuff pulled down (intact);
+//      the floor, a stocking cuff pulled down (intact). B is laid out on a 36 body band (set through the panel
+//      first): the 32 garment band, the smallest there is, is too small only for a larger rib cage;
 //   C: bra on, pantyhose with a run.
 // Then every body control in turn: a leg slider, a leg preset, each body style, the body band, the body cup
 // (with the automatic size following it), a breast shape preset and a shape slider. After each, nothing may be
@@ -216,6 +217,8 @@ try {
     return base;
   });
   await scenario('B', async () => {
+    await evaluate(`click('#bands [data-v="36"]'); __lab.tick(2, 1/120); 0`); await lowerView();
+    assert.equal(await evaluate('__lab.params.band'), 36, 'B: the body band must be 36 for a 32 garment to be too small');
     const base = await intact([['briefChoices', 'sport-briefs'], ['hoseChoices', 'sheer-stockings'], ['beltChoices', 'none']]);
     await lowerCuff('sheer-stockings');
     const slip = (await evaluate('keepProbe.snap()')).lower['sheer-stockings'].slip;

@@ -6,6 +6,13 @@ const clamp = THREE.MathUtils.clamp;
 const vec = () => new THREE.Vector3();
 const thumbAzimuths=[47,72,96,118], thumbOppositions=[8,32,58], flatOpposition=[0];
 const graspYaw=[0,4,-1,2,6], palmArch=[0,0,1,5,9];
+// How far (m) a two-finger hand may lie inside the chest contour around the pinch (both breasts and the garment
+// on them), beyond the least any pose does, and still be posed there; deeper, the contact it resolves shoves
+// that tissue and cloth aside. HOLDING: the part of the hand within this of a working fingertip, which rests
+// on the cloth by design.
+// lazy: a coarse contour (9 mm cells, every 13th glove vertex) that reads about a third of the depth of the
+// posed glove; test the posed glove against the cloth itself (HandContact) per pose if one still shoves a cup.
+const SUNK = .005, HOLDING = .025;
 function readCommand(target,pad) {
   return target.set(pad.commandX??pad.x,pad.commandY??pad.y,pad.commandZ??pad.z);
 }
@@ -252,7 +259,8 @@ export class HandView {
     this.x = new THREE.Vector3(); this.y = new THREE.Vector3(); this.z = new THREE.Vector3();
     this.basis = new THREE.Matrix4(); this.view = new THREE.Vector3(); this.center = new THREE.Vector3();
   }
-  update(squeeze, inspection = false, tissue) {
+  // cover: world positions of a garment worn over the tissue (the glove contact pushes it too), or null.
+  update(squeeze, inspection = false, tissue, cover = null) {
     this.group.visible = Boolean(squeeze);
     if (!squeeze) { this.grip = null; this.solvedPads = null; this.activeMesh=null; return; }
     const material = this.hand.material;
@@ -289,12 +297,12 @@ export class HandView {
     }
     this.hand.name='MRTK pinch hand';this.depth.visible=inspection;
     this.activeMesh=this.hand;
-    this.posePinch(squeeze,tissue);
+    this.posePinch(squeeze,tissue,cover);
     this.group.parent?.updateWorldMatrix(true,false);this.group.updateMatrixWorld(true);
     this.hand.skeleton.update();
   }
 
-  posePinch(squeeze,tissue) {
+  posePinch(squeeze,tissue,cover) {
     const [thumb,index]=squeeze.contacts;
     readCommand(this.center,thumb);readCommand(this.view,index);
     const gap=this.x.subVectors(this.view,this.center).length();
@@ -312,7 +320,7 @@ export class HandView {
     this.localFrame.makeBasis(this.localX,this.localY,this.localZ).transpose();
     if(this.grip!==squeeze) {
       this.grip=squeeze;
-      this.choosePinchApproach(squeeze,tissue,gap);
+      this.choosePinchApproach(squeeze,tissue,gap,cover);
     }
     this.pinchFrame(this.pinchRoll,this.pinchSide);
     this.view.copy(this.pinchCenter).applyMatrix4(this.frame).negate().add(this.center);
@@ -345,7 +353,7 @@ export class HandView {
     return {points,view:vec().set(sight.dot(x),sight.dot(y),sight.dot(z))};
   }
 
-  choosePinchApproach(squeeze,tissue,gap) {
+  choosePinchApproach(squeeze,tissue,gap,cover) {
     const cameraDir=vec().subVectors(this.camera?.position??this.center,this.center).normalize();
     // Choose a roll once. The unused digits and the wrist must clear the local
     // chest contour as well as leave the working pads visible from the camera.
@@ -353,25 +361,32 @@ export class HandView {
     // into it would shove that breast aside when contact is resolved.
     const rig=this.rig, samples=[];
     const count=rig.mesh.geometry.attributes.position.count;
-    for(let i=0;i<count;i+=13)samples.push([rig.skinPoint(i,vec()),.0015]);
-    const cell=.009, heights=new Map(), local=vec();
-    if(tissue) for(const side of [1,-1]) for(const i of tissue.lists[side]) {
-      local.fromArray(tissue.pos,3*i).sub(this.center);
+    // [point, clearance, away from the working fingertips (the rest of the hand, which holds nothing)]
+    for(let i=0;i<count;i+=13){const p=rig.skinPoint(i,vec());samples.push([p,.0015,Math.min(p.distanceTo(rig.pads[0]),p.distanceTo(rig.pads[1]))>HOLDING]);}
+    // heights: the tissue's outer surface along the grip normal per cell; worn: the same with the garment on it
+    // (the cups and the gore between them stand off the skin), which the glove contact pushes as well.
+    const cell=.009, heights=new Map(), worn=new Map(), local=vec();
+    const raise=(map,P,o)=>{
+      local.fromArray(P,o).sub(this.center);
       const ix=Math.floor(local.dot(this.x)/cell), iy=Math.floor(local.dot(this.y)/cell), k=ix+256*iy;
-      heights.set(k,Math.max(heights.get(k)??-Infinity,local.dot(this.z)));
-    }
+      map.set(k,Math.max(map.get(k)??-Infinity,local.dot(this.z)));
+    };
+    if(tissue) for(const side of [1,-1]) for(const i of tissue.lists[side]) { raise(heights,tissue.pos,3*i); raise(worn,tissue.pos,3*i); }
+    if(cover) for(let o=0;o<cover.length;o+=3) raise(worn,cover,o);
     const v=vec(),wrist=vec(),screen=vec(),axis=vec();
     const candidates=[];
     for(const side of [-1,1])for(const roll of [-1.4,-1.2,-1,-.76,-.5,-.2,.2,.5,.76,1,1.2,1.4]){
       this.pinchFrame(roll,side);
-      let cost=0;
-      for(const [point,r] of samples) {
+      let cost=0,sunk=0;
+      for(const [point,r,away] of samples) {
         v.copy(point).sub(this.pinchCenter).applyMatrix4(this.frame);
         const depth=v.dot(cameraDir), off=screen.copy(v).addScaledVector(cameraDir,-depth).length();
         if(depth>.016)cost+=Math.max(0,.023-off)**2*4;
         const ix=Math.floor(v.dot(this.x)/cell),iy=Math.floor(v.dot(this.y)/cell);
-        const surface=heights.get(ix+256*iy)??-Infinity;
-        cost+=25*Math.max(0,surface-v.dot(this.z)+r)**2;
+        const k=ix+256*iy, inside=(heights.get(k)??-Infinity)-v.dot(this.z)+r;
+        cost+=25*Math.max(0,inside)**2;
+        // the working fingertips rest on the cloth by design; any other part of the hand only shoves it
+        sunk=Math.max(sunk,inside,away?(worn.get(k)??-Infinity)-v.dot(this.z)+r:0);
       }
       for(let f=0;f<2;f++) {
         axis.subVectors(rig.pads[f],rig.distal[f]).transformDirection(this.frame);
@@ -379,17 +394,21 @@ export class HandView {
       }
       wrist.copy(rig.forearm).sub(this.pinchCenter).applyMatrix4(this.frame);
       cost+=.17*Math.max(0,wrist.y+.035)**2;
-      candidates.push({cost,roll,side});
+      candidates.push({cost,roll,side,sunk});
     }
     candidates.sort((a,b)=>a.cost-b.cost);
-    let winner=candidates[0];
+    // A clear view of the pads must not be bought with a hand sunk into the chest: on a narrow chest every
+    // pose that shows a pinch at the cleavage lies in the other breast or the cups, and resolving that contact
+    // shoves them aside (the cup peels off). Only the poses that stay out (or sink least) compete for the view.
+    const shallowest=Math.min(...candidates.map(c=>c.sunk)), eligible=candidates.filter(c=>c.sunk<=shallowest+SUNK);
+    let winner=eligible[0];
     if(this.camera) {
       const windows=[0,.5,.8,1].map(amount=>this.pinchWindow(squeeze,amount));
       rig.poseGap(gap);
       const index=rig.mesh.geometry.index.array,ray=new THREE.Ray(),hit=vec();
       const graze=.35*Math.min(squeeze.contacts[0].r,squeeze.contacts[1].r);
       let least=Infinity;
-      for(const candidate of candidates){
+      for(const candidate of eligible){
         const {roll,side}=candidate,c=Math.cos(roll),s=Math.sin(roll);
         let obstruction=0;
         for(const {points,view} of windows) {
