@@ -17,7 +17,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
-// --no-lengths: without the leg length slider's ends (see package.json: the S-shaped stance is run so)
 const url = process.argv[2] || 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-feet-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
@@ -122,7 +121,7 @@ try {
   const styleLoaded = async id => { for (const end = Date.now() + 30000; await evaluate(`document.getElementById('styleStatus').hidden === false || __lab.humanData.styleId !== '${id}'`);) { assert.ok(Date.now() < end, 'Body style did not load'); await pause(100); } };
   for (const style of ['standard', 'full', 'mature']) {
     await evaluate(`feet.pick('bodyStyles', '${style}'); 0`); await styleLoaded(style);
-    for (const length of style === 'standard' && !process.argv.includes('--no-lengths') ? [0, -1, 1] : [0]) {
+    for (const length of style === 'standard' ? [0, -1, 1] : [0]) {
       await evaluate(`__lab.setLegs({ length: ${length} }); __lab.tick(4, 1 / 120); 0`);
       report.views[style + (length ? (length > 0 ? '-long' : '-short') : '')] = await framing();
     }

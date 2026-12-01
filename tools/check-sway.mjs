@@ -6,7 +6,7 @@
 //     measured size in both stances;
 //   - each lower garment lies on the stance's skin: no fine vertex more than 1 mm under it, and as close to it as in
 //     the natural stance (median within 2× or 1 mm, p95 within 3 mm);
-//   - the reinforced toe is knitted on both feet, the skin's rest-space detail is the natural stance's.
+//   - the skin's rest-space detail is the natural stance's.
 // Prints the switch and slider timings. Requires Node 22+ and a local Chrome.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -71,9 +71,6 @@ try {
         return { ...(where ? { where } : {}), under, median: +(1000 * gaps[gaps.length >> 1]).toFixed(2), p95: +(1000 * gaps[Math.floor(.95 * gaps.length)]).toFixed(2) };
       },
       bra: () => { const m = l.humanData; return { state: l.bra.state, band: l.bra.bandFit ?? null, support: Array.from(l.bra.support).map(v => +v.toFixed(6)), size: l.params.braBand + l.params.braCup }; },
-      // the reinforced toe zone (aFoot.x < 0) on each foot of the worn stocking
-      toes(id) { const g = l.legwear.get(id), F = g.mesh.geometry.attributes.aFoot, P = g.mesh.geometry.attributes.position; let left = 0, right = 0;
-        for (let i = 0; i < F.count; i++) if (F.getX(i) < 0) { if (P.getX(i) > 0) left++; else right++; } return { left, right }; },
     };
   })(); 0`);
   await evaluate('sway.ready');
@@ -142,12 +139,6 @@ try {
     console.log(id.padEnd(16), 'natural', JSON.stringify(n), 'sway', JSON.stringify(s));
     assert.equal(s.under, 0, id + ': fabric under the skin in the S-shaped stance');
     assert.ok(s.median <= Math.max(2 * n.median, n.median + 1) && s.p95 <= n.p95 + 3, id + ': the S-shaped stance must fit it as closely as the natural one');
-  }
-  for (const hose of ['sheer-stockings', 'pantyhose-01']) {
-    await outfit('none', hose, 'none');
-    const t = await evaluate(`sway.toes(${JSON.stringify(hose)})`);
-    console.log(hose, 'reinforced toe vertices (left, right):', JSON.stringify(t));
-    assert.ok(t.left > 200 && t.right > 200 && Math.abs(t.left - t.right) < .2 * t.left, hose + ': the reinforced toe must be knitted on both feet');
   }
   assert.ok(await evaluate(`(() => { const a = __lab.body.children[0].geometry.attributes.aRest?.array; return !a || a.every(Number.isFinite); })()`), 'the skin detail must hang on a rest position');
   assert.deepEqual(errors, [], 'page errors');

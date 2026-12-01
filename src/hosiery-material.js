@@ -28,7 +28,7 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
 import { fabricShader } from './fabric-detail.js';
-import { fitGarment } from './human.js';
+import { fitGarment, restOf } from './human.js';
 import { applyRows } from './subdiv.js';
 
 const WALE = .00065, COURSE = .00048; // metres per loop, slightly enlarged so close views resolve them
@@ -247,10 +247,12 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
 // Repainted: the texels under the triangles within 12 cm of the floor (the foot and the ankle as worn on the body
 // the stocking was fitted to: they stay with the fabric), and two texels round them.
 function plainFoot(layer, geometry, m) {
-  const H = layer.H, P = layer.fineRest, uv = geometry.attributes.uv, foot = new Uint8Array(layer.src.length);
+  // heights in the natural stance (human.js: restOf), where both feet stand on the floor: each fabric vertex moved by
+  // as much as the skin under it moves between the stances
+  const H = layer.H, N = restOf(H).base3, S = H.base3, seed = layer.fineSeed, P = layer.fineRest, uv = geometry.attributes.uv, foot = new Uint8Array(layer.src.length);
   let calf = -Infinity, plainUv = null;
   layer.src.forEach((v, i) => {
-    const up = P[3 * v + 1] - H.floorY, z = P[3 * v + 2];
+    const s = 3 * seed[v], up = P[3 * v + 1] + (N[s + 1] - S[s + 1]) - H.floorY, z = P[3 * v + 2] + (N[s + 2] - S[s + 2]);
     foot[i] = Number(up < .12);
     if (Math.abs(up - .2) < .02 && z > calf) { calf = z; plainUv = [uv.getX(i), uv.getY(i)]; }
   });
