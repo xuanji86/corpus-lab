@@ -252,8 +252,19 @@ STANCE.push(['gesture-hold', desktop, `${pick('hoseChoices', 'sheer-stockings')}
 for (const s of ['natural', 'sway']) STANCE.push([`${s}-front`, desktop, `${stanceOf(s)}; ${outfit0}; click("[data-frame=full]"); ` + later(aimAt(centre, 0, 2, 3.9), 1500), 2000],
   [`${s}-three-quarter`, desktop, aimAt(centre, 35, 4, 3.9)], [`${s}-side`, desktop, aimAt(centre, 90, 2, 3.9)], [`${s}-back`, desktop, aimAt(centre, 180, 2, 3.9)]);
 STANCE.push(['ui-phone-sway', phone, `${stanceOf('sway')}; click("[data-frame=full]"); click("[data-view=front]"); document.body.classList.contains("panel-closed") || closePanel.click()`, 1500]);
+// Every stance of the table:   node tools/shoot.mjs <url> <outDir> stances [prefix...]
+// Each in the default outfit (bra, briefs, stockings) from four sides and the lower body up close, then at the
+// fullest corner of the lower-body slider box from the front and the lower body up close.
+const STANCES = [];
+const fullest = '{hips:1,buttocks:1,thigh:1,calf:1,length:1}', plain = '{hips:0,buttocks:0,thigh:0,calf:0,length:0}';
+for (const s of ['natural', 'sway', 'wide', 'tiptoe', 'cross', 'stride']) STANCES.push(
+  [`${s}-front`, desktop, `${pick('bodyStyles', 'standard')}; __lab.setLegs(${plain}); ${stanceOf(s)}; ${outfit0}; document.body.classList.contains("panel-closed") || closePanel.click(); click("[data-frame=full]"); ` + later(aimAt(centre, 0, 2, 3.9), 1500), 2000],
+  [`${s}-side`, desktop, aimAt(centre, 90, 2, 3.9)], [`${s}-back`, desktop, aimAt(centre, 180, 2, 3.9)], [`${s}-three-quarter`, desktop, aimAt(centre, 35, 4, 3.9)],
+  [`${s}-lower`, desktop, aimAt(lowerCentre, 25, 2, 2.3)], [`${s}-lower-back`, desktop, aimAt(lowerCentre, 200, 2, 2.3)],
+  [`${s}-fullest-front`, desktop, `__lab.setLegs(${fullest}); ` + later(aimAt(centre, 0, 2, 3.9), 1000), 1500], [`${s}-fullest-lower`, desktop, aimAt(lowerCentre, 25, 2, 2.3)]);
+STANCES.push(['ui-phone-stances', phone, `__lab.setLegs(${plain}); document.body.classList.contains("panel-closed") && panelToggle.click(); click("[data-tab=build]"); document.getElementById("stances").scrollIntoView()`, 1500]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, stance: STANCE, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
+const picked = process.argv.slice(5), all = { pose: POSE, stance: STANCE, stances: STANCES, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]

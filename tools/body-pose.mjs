@@ -108,7 +108,7 @@ export function restPose({forearmOut=4,toeOut=4,legOut=0}={}) {
 }
 
 // The S-shaped stance (contrapposto), a second pass over restPose: the weight on the right leg, in the frame
-// of the chest (tools/build-body.mjs: swayField turns the whole figure by `shoulders` about the floor at run
+// of the chest (tools/build-body.mjs: stanceField turns the whole figure by `shoulders` about the floor at run
 // time, so the chest leans that way and the pelvis the other way by `pelvis`). Degrees:
 //   pelvis, shoulders   tilt of the hip line (left hip down) and of the shoulder line (right shoulder down)
 //   flex, abduct, twist the free (left) thigh forward, out, and turned in (the knee comes in)
@@ -116,6 +116,9 @@ export function restPose({forearmOut=4,toeOut=4,legOut=0}={}) {
 // Solved per style: stand (the standing leg in under the body), knee and plantar (the free forefoot
 // on the floor), armR / armL (each forearm swung out at the elbow, clear of the hip beside it).
 export const SWAY={pelvis:6,shoulders:3,flex:28,abduct:4,twist:12,psi:18,lean:.012};
+const toes=(side,angle)=>[1,2,3,4,5].map(t=>({bone:`toe${t}-1.${side}`,axis:[1,0,0],angle}));
+// each forearm turned sideways at the elbow (armR > 0 swings the right hand out, armL < 0 the left one)
+const forearms=({armR,armL})=>[{bone:'lowerarm01.R',axis:[0,0,1],angle:-armR},{bone:'lowerarm01.L',axis:[0,0,1],angle:-armL}];
 export function swayPose({pelvis,shoulders,flex,abduct,twist,psi,stand,knee,plantar,armR,armL}) {
   const bend=pelvis+shoulders;
   return [
@@ -124,10 +127,80 @@ export function swayPose({pelvis,shoulders,flex,abduct,twist,psi,stand,knee,plan
     {bone:'upperleg01.R',axis:[0,0,1],angle:pelvis+stand},{bone:'foot.R',axis:[0,0,1],angle:-stand},
     {bone:'upperleg01.L',axis:[0,0,1],angle:pelvis+abduct},{bone:'upperleg01.L',axis:[1,0,0],angle:-flex},
     {bone:'upperleg01.L',twist},{bone:'lowerleg01.L',bend:knee},{bone:'foot.L',axis:[1,0,0],angle:plantar},
-    ...[1,2,3,4,5].map(t=>({bone:`toe${t}-1.L`,axis:[1,0,0],angle:-psi})),
-    {bone:'lowerarm01.R',axis:[0,0,1],angle:-armR},{bone:'lowerarm01.L',axis:[0,0,1],angle:-armL},
+    ...toes('L',-psi),
+    ...forearms({armR,armL}),
   ];
 }
+// Feet apart: each leg out at the hip by `spread`, each foot rolled back flat and turned out by `toeOut` more.
+export function widePose({spread,toeOut,armR,armL}) {
+  return [...symmetric([
+    {bone:'upperleg01.L',axis:[0,0,1],angle:spread},
+    {bone:'foot.L',axis:[0,0,1],angle:-spread},{bone:'foot.L',axis:[0,1,0],angle:toeOut},
+  ]),...forearms({armR,armL})];
+}
+// On tiptoe: both feet pitched forward by psi (heels up, the toes back flat on the floor), both legs turned
+// back at the hip by `back` so the weight comes over the balls of the feet.
+export function tiptoePose({psi,plantar,back,armR,armL}) {
+  return [...symmetric([
+    {bone:'upperleg01.L',axis:[1,0,0],angle:back},{bone:'foot.L',axis:[1,0,0],angle:plantar},...toes('L',-psi),
+  ]),...forearms({armR,armL})];
+}
+// Legs crossed: the weight on the right leg (in under the body by `stand`, its foot flat); the left thigh
+// across in front of it (in by `cross`, forward by `flex`, turned by `twist`), the knee bent until the left
+// forefoot meets the floor beyond the right foot, pitched by psi.
+export function crossPose({stand,cross,flex,twist,psi,knee,plantar,armR,armL}) {
+  return [
+    {bone:'upperleg01.R',axis:[0,0,1],angle:stand},{bone:'foot.R',axis:[0,0,1],angle:-stand},
+    {bone:'upperleg01.L',axis:[0,0,1],angle:-cross},{bone:'upperleg01.L',axis:[1,0,0],angle:-flex},
+    {bone:'upperleg01.L',twist},{bone:'lowerleg01.L',bend:knee},
+    {bone:'foot.L',axis:[0,0,1],angle:cross},{bone:'foot.L',axis:[1,0,0],angle:plantar},...toes('L',-psi),
+    ...forearms({armR,armL}),
+  ];
+}
+// One foot before the other on a line (a model's step): the left leg forward by `reach`, the right one back by
+// `back`, both in toward the middle by `line`; each foot turned back flat on the floor (the inverse of its
+// thigh's turns, in reverse order).
+export function stridePose({reach,back,line,armR,armL}) {
+  const leg=flex=>[{bone:'upperleg01.L',axis:[0,0,1],angle:-line},{bone:'upperleg01.L',axis:[1,0,0],angle:-flex},
+    {bone:'foot.L',axis:[1,0,0],angle:flex},{bone:'foot.L',axis:[0,0,1],angle:line}];
+  return [...leg(reach),...leg(-back).map(mirror),...forearms({armR,armL})];
+}
+
+// The stances besides the natural one, in the order the page offers them (the first is the default). The
+// build solves each per body style (tools/build-body.mjs: stanceField); the runtime reads `feet` and `give`
+// from the asset, the checks (tools/check-stance.mjs) read this table. Each entry:
+//   label     the name on the page
+//   roll      the drawn figure's turn about the floor (degrees; the right shoulder down)
+//   pelvis    the hip line's tilt, as drawn (degrees; the left hip down)
+//   feet      {L, R}: 'flat' (the whole sole on the floor) or 'ball' (the forefoot on the floor, the heel up)
+//   give      the leg whose inner flesh gives way where the legs come nearer than their room standing naturally
+//   start     the pose parameters (degrees; the solved ones at a first guess) for pose(p)
+//   pitch     the foot whose pitch p.plantar sets to p.psi (the other ball foot, if any, mirrors it)
+//   level     {key, side, range(p)}: p[key] brings that foot's lowest point level with the other foot's
+//   balance   {key, axis, range, over, offset}: p[key] sets the centre of mass over the contact of the feet
+//             `over` (axis 0: x, 2: z; offset in metres)
+//   arms      {armR, armL: [from, to]}: each forearm swung from `from` toward `to` as little as keeps its hand
+//             as far off the hip and thigh as standing naturally
+export const STANCES={
+  sway:{label:'妩媚',roll:SWAY.shoulders,pelvis:SWAY.pelvis,feet:{L:'ball',R:'flat'},give:'L',
+    start:{...SWAY,press:0,stand:6,knee:35,plantar:0,armR:0,armL:0},pose:swayPose,
+    pitch:'L',level:{key:'knee',side:'L',range:p=>[p.flex,70]}, // from the shin upright back: the forefoot behind the knee
+    balance:{key:'stand',axis:0,range:[-2,16],over:['R'],offset:SWAY.lean},
+    // the right one from 2 degrees in, the left one from upright: the turn of the figure leans it out
+    arms:{armR:[-2,14],armL:[SWAY.shoulders,SWAY.shoulders-12]}},
+  wide:{label:'分腿',roll:0,pelvis:0,feet:{L:'flat',R:'flat'},give:null,
+    start:{spread:9,toeOut:6,armR:0,armL:0},pose:widePose,arms:{armR:[-6,16],armL:[6,-16]}},
+  tiptoe:{label:'踮脚',roll:0,pelvis:0,feet:{L:'ball',R:'ball'},give:null,
+    start:{psi:26,plantar:18,back:8,armR:0,armL:0},pose:tiptoePose,pitch:'L',
+    balance:{key:'back',axis:2,range:[-4,14],over:['L','R'],offset:0},arms:{armR:[-6,16],armL:[6,-16]}},
+  cross:{label:'交叉腿',roll:0,pelvis:0,feet:{L:'ball',R:'flat'},give:'L',
+    start:{stand:6,cross:11,flex:24,twist:-8,psi:45,knee:30,plantar:0,armR:0,armL:0},pose:crossPose,
+    pitch:'L',level:{key:'knee',side:'L',range:p=>[p.flex,70]},
+    balance:{key:'stand',axis:0,range:[-2,16],over:['R'],offset:-.01},arms:{armR:[-6,16],armL:[6,-16]}},
+  stride:{label:'模特步',roll:0,pelvis:0,feet:{L:'flat',R:'flat'},give:'L',
+    start:{reach:12,back:12,line:5,armR:0,armL:0},pose:stridePose,
+    level:{key:'back',side:'R',range:p=>[p.reach-5,p.reach+5]},arms:{armR:[-6,16],armL:[6,-16]}},
+};
 
 // Soft contact after posing: where skin that moves with a limb would pass into the body,
 // press it back out to `clear` off the body surface (the tissue flattens against it).
