@@ -166,6 +166,10 @@ try {
       await pick('stances', id); await evaluate('__lab.tick(120, 1/120); 0');
       assert.equal(await evaluate('__lab.params.stance + "/" + sway.chip()'), id + '/' + id, id + ': the chip must switch to it');
       assert.equal(await worn(), outfitWorn, id + ': switching the stance must leave what is worn as it was');
+      // as drawn, the figure stands on the floor: its lowest skin within 1.5 mm of it (a stance sunk into the floor
+      // hides the hosiery of the forefoot behind the floor; one above it floats over its shadow)
+      const stand = await evaluate(`(() => { const b = __lab.body.children[0], p = b.geometry.attributes.position, v = new __lab.THREE.Vector3(); b.updateWorldMatrix(true, false); let low = Infinity; for (let i = 0; i < p.count; i++) low = Math.min(low, v.fromBufferAttribute(p, i).applyMatrix4(b.matrixWorld).y); return 1000 * (low - __lab.humanData.floorY); })()`);
+      assert.ok(Math.abs(stand) < 1.5, `${id}: the drawn figure's lowest skin is ${stand.toFixed(1)} mm from the floor. figure.js (poseBody, stanceMatrix) must apply the stance's shift and lift in every stance, also one that does not roll the figure`);
       const f = await evaluate(`sway.fit(${JSON.stringify(g)})`); natural ??= f;
       console.log(g.padEnd(16), id.padEnd(8), JSON.stringify(f));
       assert.ok(near(f, natural), `${id}: ${g} passes under the skin or stands off it (${JSON.stringify(f)}, natural ${JSON.stringify(natural)})`);

@@ -107,7 +107,10 @@ export function regenerate(newBody = false, sameUpper=false) {
   soft = new Soft(human.sim, params.soft); soft.setLean(H.roll ?? 0);
   restLengths = new Float32Array(soft.ea.length); strainRestDirty = true;
   soft.setSupport(oldSup[0], oldSup[1], true);
-  body.updateMatrixWorld(); soft.place(body.matrixWorld);
+  // a new body stands where it will be drawn before the tissue is placed on it: a stance that lifts or shifts the
+  // figure must not jolt the tissue from where the last one stood
+  if (first) { reflex.hipY = (H.landmarks.leftHip.position[1] + H.landmarks.rightHip.position[1]) / 2; standBody(); } else body.updateMatrixWorld();
+  soft.place(body.matrixWorld);
   if (first) placeLow();
   proxyGeo.setAttribute('position', new THREE.BufferAttribute(soft.local, 3));
   if (first) proxyGeo.computeBoundingSphere();
@@ -156,7 +159,7 @@ export function regenerate(newBody = false, sameUpper=false) {
     if(bra.state==='on') { bra.dress(body.matrixWorld,soft); braView.fitted=false; }
   }
   writeSkin(first ? 'all' : 'wide');
-  if (first) { react.rest = null; reflex.hipY = (H.landmarks.leftHip.position[1] + H.landmarks.rightHip.position[1]) / 2; }
+  if (first) react.rest = null;
   react.stale = true; // the soft tissue (and with it the picking proxy) and possibly the body were replaced
   notify('sizing');
   if (first) {
@@ -441,6 +444,12 @@ function updateBody(dt) {
   motion.xV += (-motion.x * 120 - motion.xV * 10) * dt; motion.x += motion.xV * dt;
   if (held?.tension > 0) reflex.pull(held.at, held.dir, held.tension);
   reflex.step(dt);
+  standBody();
+  sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
+  return Math.abs(motion.yawV) + Math.abs(motion.yV) + Math.abs(motion.xV) > 1e-3 || reflex.moving;
+}
+// The body's transform now: where H stands (its stance on the floor) under the turn, the bounce and the reflex.
+function standBody() {
   if (H.reaction && H.fullBody && !reflex.idle) poseBody(reflex.posture);
   else {
     react.pose = null;
@@ -450,11 +459,9 @@ function updateBody(dt) {
     body.rotation.set(reflex.sway.z.v / lever, motion.yaw + reflex.twist.v, -reflex.sway.x.v / lever, 'YXZ');
     leanPivot.set(0, pivot, 0).applyEuler(body.rotation);
     body.position.set(motion.x, motion.y + pivot - leanPivot.y, -leanPivot.z); body.position.x -= leanPivot.x;
-    if (H.roll) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(stanceMatrix()).decompose(body.position, body.quaternion, body.scale); }
+    if (H.stance) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(stanceMatrix()).decompose(body.position, body.quaternion, body.scale); }
   }
   body.updateMatrixWorld();
-  sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
-  return Math.abs(motion.yawV) + Math.abs(motion.yV) + Math.abs(motion.xV) > 1e-3 || reflex.moving;
 }
 
 // ---- the pull reaction (reflex.posture → the drawn body) -----------------------------
@@ -474,7 +481,8 @@ const react = { pose: null, warp: null, version: 0, written: false, zero: false,
 const reactPose = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
 const leanEuler = new THREE.Euler(), leanMatrix = new THREE.Matrix4(), leanAt = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
 // The stance's own turn of the drawn figure (human.js: withStance): by roll about the floor point under the
-// origin, then shift and lift. Identity in the natural stance (H.roll unset).
+// origin, then shift and lift. Applied in every stance but the natural one (H.stance unset): a stance that does not
+// roll the figure still shifts and lifts it onto the floor.
 const stanceM = new THREE.Matrix4(), stanceT = new THREE.Matrix4();
 function stanceMatrix() {
   const F = H.floorY;
@@ -489,7 +497,7 @@ function poseBody(p) {
   reactPose.left = H.stance ? 0 : p.left; reactPose.right = H.stance ? 0 : p.right;
   // The lean turns the figure as drawn, the stance's own turn under it: in the body's frame its axis, the hips'
   // shift and the pivot at hip height are turned back by the stance's roll.
-  if (H.roll) {
+  if (H.stance) {
     const c = Math.cos(H.roll), s = Math.sin(H.roll), x = O[0], y = O[1], q = leanAt.set(0, cy, 0).applyMatrix4(stanceT.copy(stanceMatrix()).invert());
     O[0] = c * x + s * y; O[1] = -s * x + c * y; shift[0] *= c; pivot[0] = q.x; pivot[1] = q.y;
   }
@@ -512,7 +520,7 @@ function poseBody(p) {
   }
   const R = H.reaction, roll = O[2];
   // the lowest sole stays on the floor
-  const D0 = reactArrays().D0, P = H.base0, S = H.roll ? stanceMatrix() : null;
+  const D0 = reactArrays().D0, P = H.base0, S = H.stance ? stanceMatrix() : null;
   reactionOffsets(H, reactPose, D0, R.soles);
   leanMatrix.makeRotationFromEuler(leanEuler.set(p.pitch, p.twist, roll, 'YXZ'));
   let low = Infinity;

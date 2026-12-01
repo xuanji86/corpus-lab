@@ -62,7 +62,7 @@ function frameHome() {
 // soles from under the floor, toes up. The lower framing adds the backs of the knees.
 const marks = H => { const L = H.landmarks; return { ankle: Math.max(L.leftAnkle.position[1], L.rightAnkle.position[1]), heel: L.leftAnkle.position[2], knee: L.leftKnee.position }; };
 // The floor's height in the body's frame at x: the S-shaped stance turns the drawn figure (human.js: withStance).
-const floorAt = (H, x) => H.roll ? H.floorY - (Math.sin(H.roll) * x + H.poseLift) / Math.cos(H.roll) : H.floorY;
+const floorAt = (H, x) => H.stance ? H.floorY - (Math.sin(H.roll) * x + H.poseLift) / Math.cos(H.roll) : H.floorY;
 const feetOf = H => { const m = marks(H); return (x, y) => y < m.ankle + .03; };
 const AIMS = {
   feet: { pick: feetOf, yaw: .5, pitch: .4 },
@@ -90,7 +90,7 @@ function aimHome(yaw) {
   const half = (high - low) / 2, width = .9 * camera.aspect, lo = [Infinity, Infinity], hi = [-Infinity, -Infinity], p = new THREE.Vector3(), picked = [];
   let depth = 0;
   // as drawn: the S-shaped stance turns the figure by roll about the floor point under the origin and moves it
-  const c = Math.cos(H.roll ?? 0), s = Math.sin(H.roll ?? 0), F = H.floorY, drawn = i => H.roll ? p.set(c * P[i] - s * (P[i + 1] - F) + H.poseShift, s * P[i] + c * (P[i + 1] - F) + F + H.poseLift, P[i + 2]) : p.fromArray(P, i);
+  const c = Math.cos(H.roll ?? 0), s = Math.sin(H.roll ?? 0), F = H.floorY, drawn = i => H.stance ? p.set(c * P[i] - s * (P[i + 1] - F) + H.poseShift, s * P[i] + c * (P[i + 1] - F) + F + H.poseLift, P[i + 2]) : p.fromArray(P, i);
   for (let i = 0; i < P.length; i += 3) if (inside(P[i], P[i + 1], P[i + 2])) {
     picked.push(i); drawn(i); const a = p.dot(x), b = p.dot(y);
     lo[0] = Math.min(lo[0], a); hi[0] = Math.max(hi[0], a); lo[1] = Math.min(lo[1], b); hi[1] = Math.max(hi[1], b); depth += p.dot(o);
