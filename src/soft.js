@@ -337,9 +337,9 @@ export class Soft {
     const R0 = this.restW, T = this.restT, C = this.creep, m = M.elements, SET = .35;
     for (const i of this.statics) { const o = 3 * i; T[o] = R0[o]; T[o + 1] = R0[o + 1]; T[o + 2] = R0[o + 2]; }
     // The rest shape hangs as gravity pulls along the body's -y. A body standing turned (setLean) hangs each vertex
-    // further by the rest of gravity, as far as its own spring lets it (lean: body frame, m/s²).
+    // further by the rest of gravity, as far as its own spring lets it (lean: body frame, m/s²); a worn cup holds it.
     const G = this.lean;
-    for (const i of this.active) { const o = 3 * i, hold = this.kS[this.g.side[i] > 0 ? 0 : 1], hang = G ? 1 / (this.k[i] * hold) : 0;
+    for (const i of this.active) { const o = 3 * i, s = this.g.side[i] > 0 ? 0 : 1, hold = this.kS[s], hang = G ? Math.max(0, 1 - this.sup[s]) / (this.k[i] * hold) : 0;
       // Only tissue acquires a viscous set. The cup spring pulls towards the
       // original supported pose; its parallel stiffness divides the equilibrium offset.
       const fraction = SET / hold, x = C[o], y = C[o + 1], z = C[o + 2];
@@ -487,7 +487,7 @@ export class Soft {
     // (under a lean the set settles at a steady value, not at zero: there it keeps running while the set still moves)
     let moved = 0;
     for (const i of this.active) {
-      const o = 3 * i, hang = G ? 1 / (this.k[i] * kS[side[i] > 0 ? 0 : 1]) : 0;
+      const s = side[i] > 0 ? 0 : 1, o = 3 * i, hang = G ? Math.max(0, 1 - this.sup[s]) / (this.k[i] * kS[s]) : 0;
       for (let c = 0; c < 3; c++) { const step = (D[o + c] - (G ? G[c] * hang : 0) - C[o + c]) * set; C[o + c] += step; const a = Math.abs(C[o + c]); if (a > cmax) cmax = a; if (Math.abs(step) > moved) moved = Math.abs(step); }
     }
     if (G ? moved > .0003 * set : cmax > .0003) this.awake = Math.max(this.awake, .3); // keep running while the set is still relaxing
