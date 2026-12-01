@@ -37,7 +37,7 @@ export const legwear = new Map();
 export const lowerSelection = { briefs:'sport-briefs', hosiery:'sheer-stockings', belt:null };
 export const lowerDyes = new Map([['sport-briefs','#23494d'],['sheer-stockings','#22252a']]);
 let hoseDensity=.65;
-export const hoseLook = { pattern:'none', gloss:.5, toe:.5 }; // toe: the reinforced toe and heel, 0 sheer to 1 dense
+export const hoseLook = { pattern:'none', gloss:.5 };
 const sheerLayers = new THREE.Group();
 sheerLayers.matrixAutoUpdate = false; scene.add(sheerLayers);
 export let human, soft, bra;

@@ -27,7 +27,7 @@ const TONE = {
   environment: .30, sky: .22, // image-based and hemisphere ambient: how far the shadow side lifts
   key: 1.85, rim: 1.6, fill: .30,
   side: { rim: 1.8, fill: .18 }, // with the side light on (setSideLight)
-  under: .45, // the fill turned to come from below, in the sole view (setUnderLight)
+  under: .45, // the fill turned to come from below, with the camera under the floor (setUnderLight)
   glow: [260, 610, 10, 330, 520, 860],
   backdrop: [[0, '#6e848d'], [.3, '#586f76'], [.55, '#4d6069'], [.72, '#475a64'], [.88, '#3a4d56'], [1, '#34454e']],
 };
@@ -79,7 +79,7 @@ Object.assign(key.shadow.camera, { left: -.58, right: .58, top: .58, bottom: -.5
 key.shadow.bias = -.00024; key.shadow.normalBias = .0012;
 scene.add(key, key.target);
 const rim = new THREE.DirectionalLight('#daecff', TONE.rim); rim.position.set(.72, .86, -.95); scene.add(rim);
-const fill = new THREE.DirectionalLight('#e7ece8', TONE.fill); fill.position.set(.85, .34, .85); scene.add(fill);
+export const fill = new THREE.DirectionalLight('#e7ece8', TONE.fill); fill.position.set(.85, .34, .85); scene.add(fill);
 
 // The legged mesh stands directly on the shadow-catching floor.
 export const floor = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.ShadowMaterial({ opacity:.18 }));
@@ -124,17 +124,19 @@ export function fitStageTo(H) {
   }
 }
 
-let sideLit = false, underLit = false;
+let sideLit = false, under = 0;
 export function setSideLight(side) {
   sideLit = side;
   key.position.set(side ? -1.42 : -.85, key.target.position.y+(side ? .37 : 1.07), side ? .20 : .95);
   rim.intensity = (side ? TONE.side : TONE).rim; placeFill(); renderer.shadowMap.needsUpdate = true; invalidate();
 }
-// The soles face the floor, away from every light: the sole view (view.js) turns the fill to come softly from below.
-export function setUnderLight(on) { underLit = on; placeFill(); invalidate(); }
+// The soles face the floor, away from every light: as the camera goes under the floor (view.js) the fill turns,
+// smoothly, to come softly from below. amount: 0 above the floor to 1 well under it.
+const fillAbove = new THREE.Vector3(.85, .34, .85), fillBelow = new THREE.Vector3(.45, -1, .55);
+export function setUnderLight(amount) { if (amount !== under) { under = amount; placeFill(); invalidate(); } }
 function placeFill() {
-  if (underLit) { fill.position.set(.45, -1, .55); fill.intensity = TONE.under; }
-  else { fill.position.set(.85, .34, .85); fill.intensity = (sideLit ? TONE.side : TONE).fill; }
+  fill.position.lerpVectors(fillAbove, fillBelow, under);
+  fill.intensity = THREE.MathUtils.lerp((sideLit ? TONE.side : TONE).fill, TONE.under, under);
 }
 
 export function setStageSize(w, h) {
