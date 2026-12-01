@@ -450,10 +450,17 @@ export class Soft {
         for (let j = 0; j < list.length; j++) { const o = 3 * list[j], k = w[j]; P[o] = F[o] + k * tx; P[o + 1] = F[o + 1] + k * ty; P[o + 2] = F[o + 2] + k * tz; }
         this.contacts(e, this.pressureMobility, false);
       }
-      // what that moved of the tissue's volume comes back over the free surface; the piece rises on it as one
+      // what that moved of the tissue's volume comes back over the free surface (a few rounds: under a cup
+      // the contacts take part of it back each time); the piece rises on it as one
+      // lazy: 4 rounds; a covered D pinch keeps 0.5% short (the hand-surface gate is 1%), more rounds or a
+      // volume-aware piece match if that ever matters
       const free = this.pressureMobility, sd = this.squeeze.side;
-      free.set(this.squeeze.pressure); this.contacts(e, free);
-      this.solveVolume(sd, origins[sd], this.restVolume[sd], 1, free);
+      for (let pass = 0; pass < 4; pass++) {
+        if (pass) this.contacts(e, free);
+        free.set(this.squeeze.pressure); this.contacts(e, free);
+        const remaining = this.solveVolume(sd, origins[sd], this.restVolume[sd], 1, free);
+        if (remaining < .0000004) break;
+      }
       this.shapeMatch(list, 4 * sd, NAC_FIRM, 0, null, w);
       this.contacts(e, free);
     }

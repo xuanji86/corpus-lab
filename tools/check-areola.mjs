@@ -6,7 +6,8 @@
 //   - the largest and smallest principal stretch of its triangles and their total area against rest;
 //   - no triangle turned over;
 //   - the nipple still stands: its axis keeps its angle to the areola's mean normal, its height its height;
-//   - and the breast still came with the hand (the most-held skin moved), so no one passes by making it stiff.
+//   - the breast still came with the hand (the most-held skin moved), so no one passes by making it stiff;
+//   - held still, nothing hops from step to step, and the tissue keeps its volume.
 //   node tools/check-areola.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -19,7 +20,7 @@ import { HandContact } from '../src/hand-contact.js';
 import { nippleParams } from '../src/paint.js';
 
 // The bounds: a firm areola may be carried, turned and pressed, but stays within these of its rest shape.
-const LIMIT = { stretch: 1.8, squash: .4, area: [.9, 1.15], tilt: 8, height: [.8, 1.3], moved: .008, still: .0005 };
+const LIMIT = { stretch: 1.8, squash: .4, area: [.9, 1.15], tilt: 8, height: [.8, 1.3], moved: .008, still: .0005, volume: .01 };
 
 const read = f => JSON.parse(readFileSync(new URL('../public/' + f, import.meta.url)));
 const H0 = prepareHuman(read('body.json')), styles = { standard: H0 };
@@ -59,7 +60,9 @@ function grip({ style = 'standard', band = 32, cup = 'D', side = -1, offset = [-
     // held still for the last half second: nothing may keep hopping from step to step
     if (f >= frames - 60) for (const v of s.active) { const i = 3 * v; still = Math.max(still, Math.hypot(s.pos[i] - before[i], s.pos[i + 1] - before[i + 1], s.pos[i + 2] - before[i + 2])); }
   }
-  return { ...areola(H, body, s, side, np), moved: Math.hypot(s.pos[3 * held] - g0[0], s.pos[3 * held + 1] - g0[1], s.pos[3 * held + 2] - g0[2]), still, ms: ms / frames, onTip };
+  // the tissue's volume, against the volume it has over the chest wall (as tools/hand-surface.mjs counts it)
+  const O = s.origin[side], V0 = s.restVolume[side], volume = Math.abs(s.volume(side, s.local, O) - V0) / Math.abs(V0 - s.volume(side, s.g.base, O));
+  return { ...areola(H, body, s, side, np), volume, moved: Math.hypot(s.pos[3 * held] - g0[0], s.pos[3 * held + 1] - g0[1], s.pos[3 * held + 2] - g0[2]), still, ms: ms / frames, onTip };
 }
 
 // The refined surface within one areola radius of the nipple, against rest.
@@ -108,7 +111,7 @@ const CASES = [
   ['a whole hand, drawn out', { whole: true, offset: [0, -.01], pull: [-.05, .01, 0] }],
 ];
 const fail = [];
-console.log('grip'.padEnd(70) + 'stretch  squash  area  flipped  tilt   height  carried  still mm  ms/step');
+console.log('grip'.padEnd(70) + 'stretch  squash  area  flipped  tilt   height  carried  still mm  volume  ms/step');
 for (const [name, o] of CASES) {
   const r = grip(o), bad = [];
   if (r.stretch > LIMIT.stretch) bad.push('stretch ' + r.stretch.toFixed(2) + ' > ' + LIMIT.stretch);
@@ -119,9 +122,10 @@ for (const [name, o] of CASES) {
   if (r.height < LIMIT.height[0] || r.height > LIMIT.height[1]) bad.push('nipple height ' + r.height.toFixed(2) + ' of rest');
   if (r.moved < LIMIT.moved) bad.push('the breast came only ' + (1000 * r.moved).toFixed(1) + ' mm with the hand');
   if (r.still > LIMIT.still) bad.push('held still, the tissue still moves ' + (1000 * r.still).toFixed(2) + ' mm per step');
+  if (!(r.volume < LIMIT.volume)) bad.push('the tissue lost ' + (100 * r.volume).toFixed(2) + '% of its volume');
   if (bad.length) fail.push(name + ': ' + bad.join(', '));
   console.log(name.padEnd(70) + r.stretch.toFixed(2).padStart(7) + r.squash.toFixed(2).padStart(8) + r.area.toFixed(2).padStart(6) + String(r.flipped).padStart(9) +
-    (r.tilt.toFixed(1) + '°').padStart(7) + r.height.toFixed(2).padStart(8) + ((1000 * r.moved).toFixed(0) + ' mm').padStart(9) + (1000 * r.still).toFixed(3).padStart(10) + r.ms.toFixed(2).padStart(9));
+    (r.tilt.toFixed(1) + '°').padStart(7) + r.height.toFixed(2).padStart(8) + ((1000 * r.moved).toFixed(0) + ' mm').padStart(9) + (1000 * r.still).toFixed(3).padStart(10) + ((100 * r.volume).toFixed(2) + '%').padStart(8) + r.ms.toFixed(2).padStart(9));
 }
 assert.deepEqual(fail, [], 'The areola under the hand:\n  ' + fail.join('\n  '));
-console.log('ok: ' + CASES.length + ' grips; the areola stays within stretch ' + LIMIT.stretch + ', squash ' + LIMIT.squash + ', area ' + LIMIT.area.join('-') + ', no triangle turned over, the nipple within ' + LIMIT.tilt + '° and height ' + LIMIT.height.join('-') + ', the breast carried at least ' + LIMIT.moved * 1000 + ' mm');
+console.log('ok: ' + CASES.length + ' grips; the areola stays within stretch ' + LIMIT.stretch + ', squash ' + LIMIT.squash + ', area ' + LIMIT.area.join('-') + ', no triangle turned over, the nipple within ' + LIMIT.tilt + '° and height ' + LIMIT.height.join('-') + ', the breast carried at least ' + LIMIT.moved * 1000 + ' mm, still under ' + LIMIT.still * 1000 + ' mm per step, volume within ' + LIMIT.volume * 100 + '%');
