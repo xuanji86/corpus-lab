@@ -3,7 +3,7 @@
 // Adult female ("young" = 25 in MakeHuman's age scale), neck to feet, neck opening capped,
 // arms and hands kept and lowered to the sides. Breast modifiers are kept as sparse morph targets.
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process'; import os from 'node:os';
 import { graftPelvis } from './build-pelvis.mjs';
 import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
@@ -295,6 +295,29 @@ function onBody(r,x) {
 // one colour into the other along every edge (the bandeau's blue and brown turn purple); these ship
 // near-lossless instead (full-resolution colour, each channel within 2 levels of the source).
 const SHARP_PRINTS=new Set(['bandbikinibra.png','bikinibra2.png']);
+// The donor hosiery textures paint reinforcements on the foot (the stockings a denser toe edged with a seam, the
+// pantyhose a heel patch). The foot is knitted plain to the tip: the texels of the faces within 12 cm of the sole,
+// and a margin of one hundredth of the texture round them (the donor paints past the faces, which the mip levels
+// would bring back in), are painted with the plain knit's own texel, read on the front of the calf.
+const PLAIN_FOOT=new Set(['sheer-stockings','pantyhose-01']);
+const PAINT_FOOT=`import sys, json
+from PIL import Image, ImageDraw
+d = json.load(sys.stdin); im = Image.open(sys.argv[1]).convert('RGBA'); w, h = im.size
+at = lambda uv: (uv[0] * w, (1 - uv[1]) * h)
+plain = im.getpixel(tuple(min(int(c), n - 1) for c, n in zip(at(d['calf']), (w, h))))
+draw = ImageDraw.Draw(im)
+for f in d['faces']:
+    p = [at(uv) for uv in f]; draw.polygon(p, fill=plain); draw.line(p + p[:1], fill=plain, width=2 * (w // 100) + 1)
+im.save(sys.argv[2])`;
+function plainFoot(source,verts,gf,guv) {
+  const sole=Math.min(...verts.map(v=>v[1])); let calf=null, front=-Infinity; // decimetres
+  gf.forEach((f,fi)=>f.forEach((v,k)=>{ const [,y,z]=verts[v]; if (Math.abs(y-sole-2)<.2 && z>front) { front=z; calf=guv[fi][k]; } }));
+  const faces=guv.filter((_,fi)=>gf[fi].every(v=>verts[v][1]<sole+1.2));
+  if (!calf || !faces.length) throw Error('No foot or calf found for '+source);
+  const out=path.join(os.tmpdir(),'plain-foot-'+path.basename(source));
+  execFileSync('python3',['-c',PAINT_FOOT,source,out],{input:JSON.stringify({calf,faces})});
+  return out;
+}
 function garment(id, dir, label, profile, closure, author = 'punkduck', shell = 'bridge') {
   const D = path.join(MH, 'clothes', dir);
   const lines = fs.readFileSync(path.join(D, dir + '.mhclo'), 'utf8').split(/\r?\n/).map(l=>l.trim());
@@ -383,7 +406,7 @@ function garment(id, dir, label, profile, closure, author = 'punkduck', shell = 
     const filename=field(material,key)[0]; if (!filename) continue;
     if (maps[channel]) throw Error(dir+': two '+channel+' textures');
     const source=path.join(D,filename), served=path.join(here,'..','public/garments',id==='triangle'?'':id,filename.replace(/\.\w+$/,'.webp'));
-    if (fs.existsSync(source) && !fs.existsSync(served)) execFileSync('cwebp',['-quiet',...(SHARP_PRINTS.has(filename)?['-near_lossless','60','-q','100']:['-q','90','-alpha_q','100','-sharp_yuv']),'-exact','-m','6',source,'-o',served]);
+    if (fs.existsSync(source) && !fs.existsSync(served)) fs.mkdirSync(path.dirname(served),{recursive:true}), execFileSync('cwebp',['-quiet',...(SHARP_PRINTS.has(filename)?['-near_lossless','60','-q','100']:['-q','90','-alpha_q','100','-sharp_yuv']),'-exact','-m','6',PLAIN_FOOT.has(id)&&channel==='diffuse'?plainFoot(source,verts,gf,guv):source,'-o',served]);
     const local=[filename,filename.replace(/\.\w+$/,'.webp')].map(f=>path.posix.join('public/garments',id==='triangle'?'':id,f))
       .find(f=>fs.existsSync(path.join(here,'..',f)));
     if (!local) throw Error(dir+': missing '+channel+' texture '+filename);

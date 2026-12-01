@@ -70,13 +70,16 @@ try {
     const layer = () => [...l.legwear.values()].find(g => g.hose && g.mesh.visible);
     const tears = () => [...l.legwear.values()].reduce((n, g) => n + g.tears, 0);
     // The knit's density along each foot, as the stocking shades it (hosiery-material.js: the optical depth of the
-    // texture's alpha; on the foot the donor's painted reinforcements are painted over once the texture has loaded),
+    // texture's alpha; on the foot the donor's painted reinforcements are painted over when the texture is built),
     // relative to the plain knit on the front of the calf: down the top of the second toe and along under it (heel
     // to tip) and up the back of the heel, on the body it is worn on now.
     const knit = async () => {
       const { footFrame, footToes } = await import(new URL('src/human.js', location.href)), h = H(), L = h.landmarks, g = layer(), m = g.mesh.material;
-      for (let n = 0; n < 200 && !m.map.isDataTexture; n++) await new Promise(r => requestAnimationFrame(r));
-      const G = g.mesh.geometry, P = G.attributes.position, N = G.attributes.normal, UV = G.attributes.uv, { data, width: w, height: hh } = m.map.image;
+      for (let n = 0; n < 200 && !m.map.image?.width; n++) await new Promise(r => requestAnimationFrame(r));
+      // the texture's alpha as served (a 2D canvas keeps alpha exactly; only colour is rounded by premultiplying)
+      const G = g.mesh.geometry, P = G.attributes.position, N = G.attributes.normal, UV = G.attributes.uv, { width: w, height: hh } = m.map.image;
+      const canvas = new OffscreenCanvas(w, hh), ctx = canvas.getContext('2d'); ctx.drawImage(m.map.image, 0, 0);
+      const { data } = ctx.getImageData(0, 0, w, hh);
       const tau = i => -Math.log(Math.max(1 - data[4 * (Math.min(hh - 1, Math.floor((1 - UV.getY(i)) * hh)) * w + Math.min(w - 1, Math.floor(UV.getX(i) * w))) + 3] / 255, 1e-4));
       let calf = 0, z = -Infinity;
       for (let i = 0; i < P.count; i++) if (Math.abs(P.getY(i) - h.floorY - .2) < .02 && P.getZ(i) > z) { z = P.getZ(i); calf = tau(i); }
