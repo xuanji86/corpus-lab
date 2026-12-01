@@ -288,31 +288,57 @@ export function poseVertices(points, rig, pose) {
 
 // The arm poses besides the hanging arms (the runtime's 'down'), in the order the page offers them: a layer of
 // their own over any stance (src/human.js: withArms), posed in the frame of the chest. The build bakes each per
-// body style (tools/build-body.mjs: armField); the runtime holds the skin under the bust tapes and the breasts
-// still, so the tapes, the cup fit and the sizes stay those of the hanging arms. Each entry:
-//   label     the name on the page
-//   sides     the arms it moves ('L', 'R'); an arm it leaves hangs as the stance has it
-//   rest      the hand rests on the body: the runtime turns the arm at the shoulder until the hand lies a few
-//             millimetres off the skin under it, whatever the stance, style and sliders
-//   left()    the joint rotations of the left arm (a second pass over restPose); a right arm mirrors them
-//   from      a pose of both arms whose one arm this is (its offsets are shared: no left() of its own)
+// body style (tools/build-body.mjs: armField); the runtime holds the breasts' skin still, so the tapes, the cup fit
+// and the sizes stay those of the hanging arms. Each entry has a label (the name on the page) and, per arm it moves
+// (L, R; an arm it leaves hangs as the stance has it), one of:
+//   raise     {off, fwd, bend, bfwd, tw, droop}: the arm raised (raisedArm), the elbow soft, the wrist dropped
+//   hand      the joint angles of an arm whose hand rests on something (handArm), with
+//     rest      'body': the runtime seats the hand on the skin under it; 'hand': on the other hand (seated first)
+//     tips      how many fingertips (besides the palm) lie on what it rests on (tools/check-arms.mjs)
+//     wristMax  the wrist's largest bend (degrees; tools/check-arms.mjs)
+// The right arm's angles are those of a left arm, mirrored. Or `from`: a pose of both arms whose arms `sides` this one
+// takes (its offsets are shared).
 // lazy: the upper arm stays within about 150 degrees of hanging (MakeHuman's skinning crushes the shoulder beyond
 // 125 degrees: the build smooths the shoulder, tools/build-body.mjs: mushShoulders); overhead needs corrective shapes.
-const along=(x,y,z)=>{const l=Math.hypot(x,y,z);return [x/l,y/l,z/l];}, DEG=Math.PI/180;
-// the arm raised to `from` degrees off vertical (out to the side, a little forward), the forearm 7 degrees nearer it
-const raised=from=>()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(Math.sin(from*DEG),Math.cos(from*DEG),.08)},
-  {bone:'lowerarm01.L',to:'wrist.L',aim:along(Math.sin((from-7)*DEG),Math.cos((from-7)*DEG),.1)},{bone:'lowerarm01.L',twist:-30}];
-const akimbo=()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(.7,-.7,-.15)},{bone:'lowerarm01.L',to:'wrist.L',aim:along(-.82,-.56,.08)},
-  {bone:'lowerarm01.L',twist:-60},{bone:'wrist.L',curl:-30}];
+const DEG=Math.PI/180;
+// a direction `around` degrees from straight ahead toward the body's middle, `down` degrees below horizontal (left arm)
+const toward=(around,down)=>[-Math.sin(around*DEG)*Math.cos(down*DEG),-Math.sin(down*DEG),Math.cos(around*DEG)*Math.cos(down*DEG)];
+// the upper arm `off` degrees from hanging, the elbow `back` degrees behind the coronal plane (out to the side)
+const upperArm=(off,back)=>[Math.sin(off*DEG)*Math.cos(back*DEG),-Math.cos(off*DEG),-Math.sin(off*DEG)*Math.sin(back*DEG)];
+// fingers 2-5 flexed c1 at the knuckles and c2 (c2/2) at the middle (outer) joints, beyond the hanging hand's curl
+const fingerCurl=(c1,c2)=>[2,3,4,5].flatMap(f=>[{bone:`finger${f}-1.L`,curl:c1},{bone:`finger${f}-2.L`,curl:c2},{bone:`finger${f}-3.L`,curl:c2/2}]);
+// ua, ub: the upper arm (upperArm); fa, fe: the forearm (toward); tw: its twist; ha, he: the hand (toward); wt: its roll;
+// c1, c2: the fingers' curl; sp: how far the fingers close up (1 undoes the hanging hand's spread); ts, tc: the thumb
+const handArm=p=>[
+  {bone:'upperarm01.L',to:'lowerarm01.L',aim:upperArm(p.ua,p.ub)},{bone:'lowerarm01.L',to:'wrist.L',aim:toward(p.fa,p.fe)},
+  {bone:'lowerarm01.L',twist:p.tw/2},{bone:'lowerarm02.L',twist:p.tw/2},
+  {bone:'wrist.L',to:'finger3-1.L',aim:toward(p.ha,p.he)},{bone:'wrist.L',twist:p.wt},
+  ...fingerCurl(p.c1,p.c2),...[2,3,4,5].map(f=>({bone:`finger${f}-1.L`,spread:-p.sp*4*[0,1,.3,-.4,-1][f-1]})),
+  {bone:'finger1-1.L',spread:p.ts},{bone:'finger1-1.L',curl:p.tc}];
+// off, fwd: the upper arm from hanging and in front of the coronal plane; bend, bfwd: the forearm turned that much further
+// up and forward (the elbow soft); tw: the forearm's twist; droop: the wrist's flexion; the fingers curled a little more
+const raisedArm=p=>[
+  {bone:'upperarm01.L',to:'lowerarm01.L',aim:upperArm(p.off,-p.fwd)},{bone:'lowerarm01.L',to:'wrist.L',aim:upperArm(p.off+p.bend,-p.fwd-p.bfwd)},
+  {bone:'lowerarm01.L',twist:p.tw/2},{bone:'lowerarm02.L',twist:p.tw/2},{bone:'wrist.L',curl:p.droop},...fingerCurl(6,10)];
+const VEE={off:125,fwd:12,bend:16,bfwd:14,tw:-30,droop:16}, UP={off:150,fwd:12,bend:20,bfwd:14,tw:-30,droop:16};
+// the hand on the side of the waist, fingers forward over the hip, thumb behind, the elbow out and a little back
+const AKIMBO={ua:41.5,ub:24,fa:50.2,fe:42.5,tw:32.6,ha:16.8,he:40.1,wt:2.6,c1:7,c2:13.4,sp:.69,ts:62.3,tc:11.4};
+// the hand flat on the front of the thigh, toward its outside, the fingers along it, the elbow a little bent
+const THIGH={ua:13.1,ub:-70.7,fa:42.9,fe:68.9,tw:50.4,ha:-6.5,he:69.7,wt:-7,c1:4,c2:-8.9,sp:.87,ts:36.1,tc:-.7};
+// the hands crossed at the small of the back: the right palm on it, fingers toward the middle; the left hand over the
+// back of the right one, its fingers round it
+const BACK_R={ua:11.6,ub:68,fa:113,fe:46.9,tw:-66.9,ha:115,he:19,wt:-39.4,c1:-5,c2:11,sp:1,ts:0,tc:0};
+const BACK_L={ua:5.25,ub:48,fa:123,fe:44,tw:-45,ha:127.8,he:21.5,wt:-43.1,c1:11,c2:26.1,sp:1,ts:0,tc:0};
 export const ARMS={
-  vee:{label:'斜上举',sides:['L','R'],rest:false,left:raised(55)},
-  up:{label:'上举',sides:['L','R'],rest:false,left:raised(30)},
-  raise:{label:'单臂举',sides:['R'],rest:false,from:'vee'},
-  akimbo:{label:'叉腰',sides:['L','R'],rest:true,left:akimbo},
-  hip:{label:'单叉腰',sides:['L'],rest:true,from:'akimbo'},
-  thigh:{label:'搭腿',sides:['R'],rest:true,left:()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(.22,-.95,.28)},
-    {bone:'lowerarm01.L',to:'wrist.L',aim:along(-.1,-.8,.6)},{bone:'lowerarm01.L',twist:60},{bone:'wrist.L',curl:-35}]},
-  back:{label:'背手',sides:['L','R'],rest:true,left:()=>[{bone:'upperarm01.L',to:'lowerarm01.L',aim:along(.16,-1,-.25)},
-    {bone:'lowerarm01.L',to:'wrist.L',aim:along(-.32,-.82,-.32)},{bone:'lowerarm01.L',twist:70},{bone:'wrist.L',curl:-15}]},
+  vee:{label:'斜上举',L:{raise:VEE},R:{raise:VEE}},
+  up:{label:'上举',L:{raise:UP},R:{raise:UP}},
+  raise:{label:'单臂举',from:'vee',sides:['R']},
+  akimbo:{label:'叉腰',L:{hand:AKIMBO,rest:'body',tips:3,wristMax:30},R:{hand:AKIMBO,rest:'body',tips:3,wristMax:30}},
+  hip:{label:'单叉腰',from:'akimbo',sides:['L']},
+  thigh:{label:'搭腿',R:{hand:THIGH,rest:'body',tips:3}},
+  back:{label:'背手',R:{hand:BACK_R,rest:'body',tips:3},L:{hand:BACK_L,rest:'hand',tips:0}},
 };
-export const armPose=def=>def.sides.flatMap(side=>side==='L'?def.left():def.left().map(mirror));
+// one arm of a pose (its own, or the one it takes `from`), null if it hangs
+export const armOf=(def,side)=>def.from?(def.sides.includes(side)?ARMS[def.from][side]:null):def[side]??null;
+const armEntries=arm=>arm.raise?raisedArm(arm.raise):handArm(arm.hand);
+export const armPose=def=>['L','R'].flatMap(side=>{const arm=armOf(def,side);return !arm?[]:side==='L'?armEntries(arm):armEntries(arm).map(mirror);});

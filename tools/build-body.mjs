@@ -5,7 +5,7 @@
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { execFileSync } from 'node:child_process'; import os from 'node:os';
 import { graftPelvis } from './build-pelvis.mjs';
-import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES, ARMS, armPose } from './body-pose.mjs';
+import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES, ARMS, armPose, armOf } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
 import { catmullClark, applyRows } from '../src/subdiv.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
@@ -507,6 +507,17 @@ function measurements(pos,posed) {
   return {bounds:{min:min.map(meters),max:max.map(meters),height:meters(max[1]-min[1])},feetY:meters(min[1]),landmarks};
 }
 const baseline=measurements(P,V);
+// Marker vertices of each hand on the standard body (the same mesh on every style), for the checks of the arm poses
+// (tools/check-arms.mjs): the palm (nearest the point 2 cm off the palm's middle), the middle knuckle and the five
+// fingertips (thumb first).
+const handMarks=Object.fromEntries([['left','L',1],['right','R',-1]].map(([name,s,side])=>{
+  const at=j=>joint(V,j+'.'+s+'____head'), tail=j=>joint(V,j+'.'+s+'____tail'), sub=(a,b)=>a.map((v,k)=>v-b[k]);
+  const [a,b,c]=rig.skel.planes['wrist.'+s+'____plane'].map(j=>joint(V,j)), u=sub(b,a), w=sub(c,a);
+  let n=[u[1]*w[2]-u[2]*w[1],u[2]*w[0]-u[0]*w[2],u[0]*w[1]-u[1]*w[0]];const l=Math.hypot(...n);n=n.map(x=>x/l*(n[0]*side>0?-1:1)); // facing the thigh
+  const nearest=p=>{let best=Infinity,v=-1;for(let i=0;i<nSkin;i++){if(arm[i]<=.95||side*P[i][0]<=0)continue;const d=(P[i][0]-p[0])**2+(P[i][1]-p[1])**2+(P[i][2]-p[2])**2;if(d<best){best=d;v=i;}}return v;};
+  const middle=at('wrist').map((x,k)=>(x+at('finger3-1')[k])/2);
+  return [name,{palm:nearest(middle.map((x,k)=>x+.2*n[k])),knuckle:nearest(at('finger3-1')),tips:[1,2,3,4,5].map(f=>nearest(tail(`finger${f}-3`)))}];
+}));
 const leftLeg=weightOf(rig.chain('upperleg01.L')),rightLeg=weightOf(rig.chain('upperleg01.R'));
 const leg=new Array(P.length).fill(0);
 for(const [source,i] of remap)leg[i]=+Math.max(-1,Math.min(1,leftLeg[source]-rightLeg[source])).toFixed(4);
@@ -828,10 +839,15 @@ function armField(id,def) {
   }
   return {d,landmarks};
 }
+// What the runtime needs of a pose besides its offsets (src/human.js: decodeArms): per arm whether it moves and what
+// its hand rests on ('body', 'hand' or null).
+function armMeta(arms) {
+  const def=ARMS[arms], left=armOf(def,'L'), right=armOf(def,'R');
+  return {label:def.label,sides:{left:Boolean(left),right:Boolean(right)},rest:{left:left?.rest??null,right:right?.rest??null},...(def.from?{from:def.from}:{})};
+}
 function armAsset(arms,fields) {
-  const def=ARMS[arms], sparse=sparseFields(fields);
-  return {label:def.label,sides:{left:def.sides.includes('L'),right:def.sides.includes('R')},rest:def.rest,idx:sparse.idx,
-    of:id=>({landmarks:sparse.landmarks(id),d:sparse.d(id)})};
+  const sparse=sparseFields(fields);
+  return {...armMeta(arms),idx:sparse.idx,of:id=>({landmarks:sparse.landmarks(id),d:sparse.d(id)})};
 }
 for(const [id,profile]of Object.entries(profiles)) {
   if(id==='standard')continue;
@@ -922,7 +938,7 @@ const out = {
   source: 'MakeHuman base and targets (CC0); Adult female genitalia remapped, MTKnife/MHteam (CC0 OBJ, AGPL3 binding). See CREDITS.md.',
   pelvis: { firstVertex:pelvis.start, skinSeeds:pelvis.seeds, posterior:pelvis.posterior },
   pos: P.flatMap(p => p.map(x => +(x * SCALE).toFixed(5))),
-  arm, leg, ...baseline, ribTargets, bodyStyles, garment: bra, garments, lowerGarments, faces, uvs: fuv.map(f => f.map(q => [+q[0].toFixed(5), +q[1].toFixed(5)])), targets, reaction: reaction.asset,
+  arm, leg, ...baseline, ribTargets, bodyStyles, garment: bra, garments, lowerGarments, faces, uvs: fuv.map(f => f.map(q => [+q[0].toFixed(5), +q[1].toFixed(5)])), targets, reaction: reaction.asset, handMarks,
 };
 const file = path.join(here, '..', 'public', 'body.json');
 { // every directed edge must be used once and have its opposite: closed, consistently wound
@@ -951,7 +967,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
   // demand if the list grows.
   out.arms={}; for (const [,data] of styleFiles) data.arms={};
   for (const [arms,def] of Object.entries(ARMS)) {
-    if (def.from) { out.arms[arms]={label:def.label,sides:{left:def.sides.includes('L'),right:def.sides.includes('R')},rest:def.rest,from:def.from}; continue; }
+    if (def.from) { out.arms[arms]=armMeta(arms); continue; }
     const asset=armAsset(arms,Object.fromEntries(bodyStyleIds.map(id=>[id,armField(id,def)])));
     out.arms[arms]={label:asset.label,sides:asset.sides,rest:asset.rest,idx:asset.idx,...asset.of('standard')};
     for (const [,data] of styleFiles) data.arms[arms]=asset.of(data.id);

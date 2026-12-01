@@ -167,6 +167,7 @@ export function prepareHuman(j) {
   H.skinSeeds = new Map(j.pelvis?.skinSeeds);
   H.styleId = 'standard';
   H.stances = j.stances && j.reaction ? Object.fromEntries(Object.entries(j.stances).map(([id, a]) => [id, decodeStance(n0, a)])) : {};
+  H.handMarks = j.handMarks;
   H.armPoses = {}; for (const [id, a] of Object.entries(j.arms ?? {})) H.armPoses[id] = decodeArms(n0, a, null, H.armPoses);
   H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
   H.fullBody = Number.isFinite(j.feetY);
@@ -792,12 +793,12 @@ export function withStance(H, stance) {
 // ---- the arm poses (tools/body-pose.mjs: ARMS; built by tools/build-body.mjs: armField) ------------------
 // A layer over any stance: 'down' (the arms hang as the stance has them) or a pose of body.json (H.armPoses, in
 // the page's order). A pose's offsets of a style (level 0, in the frame of the chest) move the arms it names (sides)
-// from the natural stance's hanging arms; the stance's own turn of those forearms is dropped. A hand that rests on
-// the body (rest) is seated on the skin under it as the stance and sliders have it. A one-arm pose may take its arm
-// from a pose of both (from: its id, decoded before it into poses).
+// from the natural stance's hanging arms; the stance's own turn of those forearms is dropped. A hand that rests
+// (rest: {left, right}, 'body' or 'hand') is seated on the skin under it, or follows the other hand, as the stance and
+// sliders have them. A one-arm pose may take its arm from a pose of both (from: its id, decoded before it into poses).
 function decodeArms(n0, asset, base, poses) {
-  const { label, sides, rest, from } = base ?? asset;
-  if (typeof label !== 'string' || typeof sides?.left !== 'boolean' || typeof sides?.right !== 'boolean' || typeof rest !== 'boolean' || from && !poses[from]) throw new Error('Invalid arm pose in body asset');
+  const { label, sides, rest, from } = base ?? asset, resting = r => r === null || r === 'body' || r === 'hand';
+  if (typeof label !== 'string' || typeof sides?.left !== 'boolean' || typeof sides?.right !== 'boolean' || !resting(rest?.left) || !resting(rest?.right) || from && !poses[from]) throw new Error('Invalid arm pose in body asset');
   const offsets = from ? poses[from] : decodeOffsets(n0, asset, base);
   return { idx: offsets.idx, d: offsets.d, ints: offsets.ints, landmarks: offsets.landmarks, label, sides, rest, from };
 }
@@ -819,13 +820,15 @@ function armKeep(style) {
   armKeeps.set(style, keep);
   return keep;
 }
-// A resting hand (on the waist, a thigh, the back) is seated on the skin under it: the arm turns about the
-// shoulder in the plane of the hand and that skin's normal, first by the normal (level 1), then until the hand's
-// closest approach to the skin's faces is REST_GAP. base0 and the side's elbow and wrist markers in place;
-// moving: [vertex, share] of that arm.
+// A resting hand (on the waist, a thigh, the back) is seated on the skin under it: the arm turns
+// about the shoulder in the plane of the hand and that skin's normal, first by the normal (level 1), then until the
+// palm's closest approach to the skin's faces is REST_GAP, nothing of the arm nearer than CLEAR. onto(v): the level-1
+// skin it rests on (signed by its faces: behind one is inside).
+// base0 and the side's elbow and wrist markers in place; moving: [vertex, share] of that arm.
 // lazy: one turn about the shoulder (within 0.3 rad); the forearm and wrist keep their bend.
-const REST_GAP = .004;
-function seatHand(H, base0, marks, side, moving) {
+const REST_GAP = .004, CLEAR = .0015;
+function seatHand(H, base0, marks, side, moving, onto) {
+  const palm = H.handMarks?.[side > 0 ? 'left' : 'right'].palm;
   const s = side > 0 ? 'left' : 'right', sh = H.landmarks[s + 'Shoulder'].position, el = marks[s + 'Elbow'], wr = marks[s + 'Wrist'];
   const reach = Math.hypot(wr[0] - el[0], wr[1] - el[1], wr[2] - el[2]), hand = [];
   for (const [v] of moving) if (H.arm0[v] > .95 && Math.hypot(base0[3 * v] - el[0], base0[3 * v + 1] - el[1], base0[3 * v + 2] - el[2]) > .9 * reach) hand.push(v);
@@ -840,7 +843,7 @@ function seatHand(H, base0, marks, side, moving) {
     for (const h of hand) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], base0[3 * h + k] - radius); hi[k] = Math.max(hi[k], base0[3 * h + k] + radius); }
     for (let v = 0; v < H.n1; v++) {
       const o = 3 * v;
-      if (H.arm1[v] >= .05 || P1[o] < lo[0] || P1[o] > hi[0] || P1[o + 1] < lo[1] || P1[o + 1] > hi[1] || P1[o + 2] < lo[2] || P1[o + 2] > hi[2]) continue;
+      if (!onto(v) || P1[o] < lo[0] || P1[o] > hi[0] || P1[o + 1] < lo[1] || P1[o + 1] > hi[1] || P1[o + 2] < lo[2] || P1[o + 2] > hi[2]) continue;
       let d = Infinity;
       for (const h of hand) d = Math.min(d, (P1[o] - base0[3 * h]) ** 2 + (P1[o + 1] - base0[3 * h + 1]) ** 2 + (P1[o + 2] - base0[3 * h + 2]) ** 2);
       if (d > radius ** 2) continue;
@@ -875,11 +878,11 @@ function seatHand(H, base0, marks, side, moving) {
   // reaches past one normal), from their refined points there, to REST_GAP
   const pts = [], faces = [], a = (a0 + a1) / 2;
   const upper = Math.hypot(el[0] - sh[0], el[1] - sh[1], el[2] - sh[2]); // the forearm and the hand: past the elbow
-  for (let v = 0; v < H.n1; v++) if (H.arm1[v] > .95 && side * H.base1[3 * v] > 0 && Math.hypot(P1[3 * v] - sh[0], P1[3 * v + 1] - sh[1], P1[3 * v + 2] - sh[2]) > .9 * upper) pts.push(v);
+  for (let v = 0; v < H.n1; v++) if (v === palm || H.arm1[v] > .95 && side * H.base1[3 * v] > 0 && Math.hypot(P1[3 * v] - sh[0], P1[3 * v + 1] - sh[1], P1[3 * v + 2] - sh[2]) > .9 * upper) pts.push(v);
   const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]; // the points near the first turn, 5 cm around
   for (const v of pts) { at[0] = P1[3 * v]; at[1] = P1[3 * v + 1]; at[2] = P1[3 * v + 2]; turn(a, at, q); for (let k = 0; k < 3; k++) { box[k] = Math.min(box[k], q[k] - .05); box[k + 3] = Math.max(box[k + 3], q[k] + .05); } }
   const inBox = v => P1[3 * v] > box[0] && P1[3 * v] < box[3] && P1[3 * v + 1] > box[1] && P1[3 * v + 1] < box[4] && P1[3 * v + 2] > box[2] && P1[3 * v + 2] < box[5];
-  for (const f of H.faces1) if (f.every(v => H.arm1[v] < .05) && f.some(inBox)) for (let k = 1; k + 1 < f.length; k++) faces.push(f[0], f[k], f[k + 1]);
+  for (const f of H.faces1) if (f.every(onto) && f.some(inBox)) for (let k = 1; k + 1 < f.length; k++) faces.push(f[0], f[k], f[k + 1]);
   const A = [0, 0, 0], B = [0, 0, 0], C = [0, 0, 0], at3 = (i, p) => { p[0] = P1[3 * i]; p[1] = P1[3 * i + 1]; p[2] = P1[3 * i + 2]; };
   // per point, the faces whose centre lies within 5 cm of it near the first turn (the second moves it less)
   const start = [0], list = [];
@@ -891,8 +894,10 @@ function seatHand(H, base0, marks, side, moving) {
     }
     start.push(list.length);
   }
-  const approach = b => { // the forearm's and hand's closest approach, signed by the face (behind it: negative)
-    let g = Infinity;
+  // the forearm's and hand's closest approach, and the palm's, signed by the face (behind it: inside)
+  const palmAt = pts.indexOf(palm);
+  const approach = b => {
+    let g = Infinity, gp = Infinity;
     for (let p = 0; p < pts.length; p++) {
       if (start[p] === start[p + 1]) continue;
       const v = pts[p]; at[0] = P1[3 * v]; at[1] = P1[3 * v + 1]; at[2] = P1[3 * v + 2]; turn(b, at, q);
@@ -903,15 +908,37 @@ function seatHand(H, base0, marks, side, moving) {
         const ux = B[0] - A[0], uy = B[1] - A[1], uz = B[2] - A[2], wx = C[0] - A[0], wy = C[1] - A[1], wz = C[2] - A[2];
         best = d; sign = (q[0] - at[0]) * (uy * wz - uz * wy) + (q[1] - at[1]) * (uz * wx - ux * wz) + (q[2] - at[2]) * (ux * wy - uy * wx) < 0 ? -1 : 1;
       }
-      g = Math.min(g, sign * Math.sqrt(best));
+      g = Math.min(g, sign * Math.sqrt(best)); if (p === palmAt) gp = sign * Math.sqrt(best);
     }
-    return g;
+    return { g, gp };
   };
-  let b0 = a - .06, b1 = a + .2;
-  if (faces.length && pts.length) { for (let it = 0; it < 16; it++) { const m = (b0 + b1) / 2; if (approach(m) < REST_GAP) b0 = m; else b1 = m; } } else b0 = b1 = a;
+  // the palm as near as REST_GAP, nothing of the arm nearer than CLEAR: from well out, step in until either holds,
+  // then halve the last step (stepping keeps a thin hand from being met from inside)
+  const tooNear = b => { const r = approach(b); return r.gp < REST_GAP || r.g < CLEAR; };
+  let b0 = a - .12, b1 = a + .25;
+  if (faces.length && pts.length && palmAt >= 0) {
+    while (tooNear(b1) && b1 < a + .8) b1 += .05; // out of what it rests on, if the first turn left it inside
+    let b = b1; while (b > b0 && !tooNear(b - .01)) b -= .01;
+    b1 = b; b0 = b - .01;
+    for (let it = 0; it < 8; it++) { const m = (b0 + b1) / 2; if (tooNear(m)) b0 = m; else b1 = m; }
+  } else b1 = a;
   const final = b1; // the side that keeps the gap
   for (const [v, w] of moving) { const o = 3 * v; at[0] = base0[o]; at[1] = base0[o + 1]; at[2] = base0[o + 2]; turn(w * final, at, q); base0[o] = q[0]; base0[o + 1] = q[1]; base0[o + 2] = q[2]; }
   for (const p of [el, wr]) { turn(final, p, q); p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; }
+}
+// A hand that lies on the other one moves as far as that one's palm moved (d): its arm turns about the shoulder, the
+// turn that carries its own palm (vertex palm) by d. base0 and the side's elbow and wrist markers in place.
+function followHand(H, base0, marks, side, moving, d, palm) {
+  const sh = H.landmarks[(side > 0 ? 'left' : 'right') + 'Shoulder'].position, r = [0, 1, 2].map(k => base0[3 * palm + k] - sh[k]);
+  const ax = [r[1] * d[2] - r[2] * d[1], r[2] * d[0] - r[0] * d[2], r[0] * d[1] - r[1] * d[0]], l = Math.hypot(...ax), rl = Math.hypot(...r);
+  if (!(l > 1e-12)) return;
+  const a = Math.hypot(...d) / rl; for (let k = 0; k < 3; k++) ax[k] /= l;
+  const turn = (w, P, o) => {
+    const x = P[o] - sh[0], y = P[o + 1] - sh[1], z = P[o + 2] - sh[2], c = Math.cos(w * a), s = Math.sin(w * a), t = (ax[0] * x + ax[1] * y + ax[2] * z) * (1 - c);
+    P[o] = sh[0] + x * c + (ax[1] * z - ax[2] * y) * s + ax[0] * t; P[o + 1] = sh[1] + y * c + (ax[2] * x - ax[0] * z) * s + ax[1] * t; P[o + 2] = sh[2] + z * c + (ax[0] * y - ax[1] * x) * s + ax[2] * t;
+  };
+  for (const [v, w] of moving) turn(w, base0, 3 * v);
+  for (const name of ['Elbow', 'Wrist']) turn(1, marks[(side > 0 ? 'left' : 'right') + name], 0);
 }
 // The body H (any stance, band and lower-body sliders) with the given arm pose; 'down' and a body without arm
 // poses give H itself. Cached per H and pose; shares the topology, bindings and caches keyed on them.
@@ -934,7 +961,15 @@ export function withArms(H, arms) {
   }
   const marks = {};
   for (const [name, d] of Object.entries(A.landmarks)) if (name.startsWith('left') ? A.sides.left : A.sides.right) marks[name] = src.landmarks[name].position.map((x, c) => x + d[c] - (c === 1 ? drop : 0));
-  if (A.rest) for (const side of [1, -1]) if (side > 0 ? A.sides.left : A.sides.right) seatHand(H, base0, marks, side, moving[side]);
+  // hands on the body are seated on it; a hand on the other hand follows that hand's palm (it lies over it as built)
+  const body = v => H.arm1[v] < .05, palmOf = side => H.handMarks[side > 0 ? 'left' : 'right'].palm;
+  for (const side of [1, -1]) {
+    if ((side > 0 ? A.rest.left : A.rest.right) !== 'body') continue;
+    const p = palmOf(side), before = base0.slice(3 * p, 3 * p + 3);
+    seatHand(H, base0, marks, side, moving[side], body);
+    const other = -side;
+    if ((other > 0 ? A.rest.left : A.rest.right) === 'hand') followHand(H, base0, marks, other, moving[other], [0, 1, 2].map(k => base0[3 * p + k] - before[k]), palmOf(other));
+  }
   const landmarks = { ...H.landmarks };
   for (const [name, position] of Object.entries(marks)) landmarks[name] = { vertex: H.landmarks[name].vertex, position };
   const view = { ...H, base0, natural: X, arms, armsDown: H, landmarks };
