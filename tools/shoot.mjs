@@ -355,6 +355,9 @@ const profile = await mkdtemp(path.join(tmpdir(), 'corpus-shoot-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const browser = spawn(exe, ['--headless', '--no-first-run', '--hide-scrollbars', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
+// the headless Chrome goes with this process however it ends (an interrupt, a kill, a hang on the way out)
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { browser.kill('SIGKILL'); process.exit(128 + (signal === 'SIGINT' ? 2 : signal === 'SIGTERM' ? 15 : 1)); });
+process.on('exit', () => { if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL'); });
 try {
   let port;
   for (let attempt = 0; attempt < 100 && !port; attempt++) {
@@ -397,5 +400,5 @@ try {
     console.log(path.join(out, name + '.png'));
   }
 } finally {
-  browser.kill(); await exited; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  browser.kill(); await Promise.race([exited, pause(3000).then(() => browser.kill('SIGKILL'))]); await rm(profile, { recursive: true, force: true, maxRetries: 3 });
 }

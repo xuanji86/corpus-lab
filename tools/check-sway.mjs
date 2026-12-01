@@ -21,6 +21,9 @@ const profile = await mkdtemp(path.join(tmpdir(), 'corpus-sway-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
+// the headless Chrome goes with this process however it ends (an interrupt, a kill, a hang on the way out)
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { browser.kill('SIGKILL'); process.exit(128 + (signal === 'SIGINT' ? 2 : signal === 'SIGTERM' ? 15 : 1)); });
+process.on('exit', () => { if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL'); });
 let socket;
 try {
   let port;
@@ -150,5 +153,5 @@ try {
   assert.deepEqual(errors, [], 'page errors');
   console.log('ok');
 } finally {
-  socket?.close(); browser.kill(); await exited; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  socket?.close(); browser.kill(); await Promise.race([exited, pause(3000).then(() => browser.kill('SIGKILL'))]); await rm(profile, { recursive: true, force: true, maxRetries: 3 });
 }
