@@ -1,5 +1,6 @@
 // Open the donor's two real side seams from waistband to leg opening. Cut in
 // the cage (not just in its draw buffer) so that no shear spring spans a slit.
+// src: the donor vertex of each vertex of the cut pattern (a seam's twins repeat theirs).
 export function splitBriefSeams(G,fit) {
   const n=G.n, edges=new Map(), incident=Array.from({length:n},()=>[]);
   const adjacent=Array.from({length:n},()=>[]);
@@ -67,7 +68,7 @@ export function splitBriefSeams(G,fit) {
   const asset={...G,n:src.length,bind:Float32Array.from(bind),faces};
   const rest=new Float32Array(3*src.length);
   src.forEach((v,i)=>rest.set(fit.subarray(3*v,3*v+3),3*i));
-  return {asset,rest,seams};
+  return {asset,rest,seams,src:Uint32Array.from(src)};
 }
 
 // Layered lace has several separately modelled bands, front/back leaves and
@@ -111,7 +112,7 @@ function splitPanelSeams(G,fit,edges,incident,adjacent) {
     if(aa&&bb){add(a,b);add(aa.twin,bb.twin);}else add(aa&&fit[3*b+2]<aa.plane?aa.twin:a,bb&&fit[3*a+2]<bb.plane?bb.twin:b);
   }
   const rest=new Float32Array(3*src.length);src.forEach((v,i)=>rest.set(fit.subarray(3*v,3*v+3),3*i));
-  return {asset:{...G,n:src.length,faces,bind:Float32Array.from(bind),stitchPairs:stitches},rest,seams};
+  return {asset:{...G,n:src.length,faces,bind:Float32Array.from(bind),stitchPairs:stitches},rest,seams,src:Uint32Array.from(src)};
 }
 
 // Refined boundary samples have a counterpart along the other panel while it

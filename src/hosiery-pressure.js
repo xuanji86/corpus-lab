@@ -214,7 +214,7 @@ export class BriefPressure {
       const b=f[(j+1)%f.length];if(uses.get(key(a,b))!==1)return;
       next.set(a,b);const c=[0,1,2].map(k=>f.reduce((s,v)=>s+P[3*v+k],0)/f.length);inward.set(a,c); // toward the face it bounds
     }));
-    const hem=(a,b)=>!(joined.has(a)&&joined.has(b))&&Math.min(Math.abs(legs[layer.seed[a]]),Math.abs(legs[layer.seed[b]]))>.15;
+    const hem=(a,b)=>!(joined.has(a)&&joined.has(b))&&Math.min(Math.abs(legs[layer.wornSeed[a]]),Math.abs(legs[layer.wornSeed[b]]))>.15;
     const best={1:[],[-1]:[]};
     while(next.size){
       const start=next.keys().next().value,loop=[];let v=start;
@@ -225,7 +225,7 @@ export class BriefPressure {
       // a leg opening lies on one side, over leg tissue, along at least 8 edges
       const close=()=>{
         if(run.length>8){
-          const side=run.reduce((s,v)=>s+P[3*v],0)>0?1:-1,leg=run.reduce((s,v)=>s+Math.abs(legs[layer.seed[v]]),0)/run.length;
+          const side=run.reduce((s,v)=>s+P[3*v],0)>0?1:-1,leg=run.reduce((s,v)=>s+Math.abs(legs[layer.wornSeed[v]]),0)/run.length;
           if(leg>.3&&run.every(v=>side*P[3*v]>-.01)&&run.length>best[side].length)best[side]=run;
         }
         run=[];
