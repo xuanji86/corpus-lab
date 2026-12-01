@@ -9,8 +9,11 @@
 //                                (the bind frame, carried along by every ancestor rotation)
 //   {bone, aim:[x,y,z]}          shortest turn that points head->tail along a world direction
 //                                (with to:'otherBone', head->that bone's head instead)
-//   {bone, twist}                degrees about the bone's own head->tail axis (right hand;
-//                                on the left forearm a positive twist pronates)
+//   {bone, twist}                degrees about the bone's own head->tail axis (right hand); not on the forearm
+//                                or the wrist (it throws there)
+//   {bone:'lowerarm01.L', pronate}  the forearm's rotation, degrees (positive pronates, on either side) about the
+//                                elbow->wrist line: none of it at the elbow, all of it at the wrist and the hand,
+//                                rising evenly along the forearm. The wrist takes no turn about that line.
 //   {bone, bend}                 degrees of flexion in the bone's MakeHuman rotation plane
 //                                (knee, elbow: positive flexes; e.g. {bone:'lowerleg01.L',bend:25})
 //   {bone, curl} / {bone, spread} finger flexion toward the palm / abduction in the palm plane
@@ -90,7 +93,7 @@ export function restPose({forearmOut=4,toeOut=4,legOut=0}={}) {
   return symmetric([
     {bone:'upperarm01.L', to:'lowerarm01.L', aim:[Math.sin(H),-Math.cos(H),0], extra:{'shoulder01.L':.3}},
     {bone:'lowerarm01.L', to:'wrist.L', aim:[Math.sin(O)*Math.cos(F),-Math.cos(O)*Math.cos(F),Math.sin(F)]},
-    {bone:'lowerarm01.L', twist:10}, {bone:'lowerarm02.L', twist:10}, // 20 deg pronation, spread along the forearm
+    {bone:'lowerarm01.L', pronate:20},
     {bone:'wrist.L', curl:-6},
     // adduction split between the hip and mid-thigh keeps the groin from folding;
     // the knee turns the shin back out so the feet stay under the hips
@@ -240,9 +243,8 @@ export function poseVertices(points, rig, pose) {
   const live=new Map(); // does this subtree contain a posed bone?
   const hasPose=b=>{if(!live.has(b))live.set(b,byBone.has(b)||(children[b]??[]).some(hasPose));return live.get(b);};
   const heads={};
-  const turnAll=(P,bone,pivot,axis,ang,extra)=>{
+  const turnAll=(P,bone,pivot,axis,ang,extra,w=carry(bone))=>{
     if(Math.abs(ang)<1e-12)return;
-    let w=carry(bone);
     if(extra){w=w.slice();for(const [b,s] of Object.entries(extra)){const x=rig.W[b]??[];for(const [i,v] of x)w[i]=Math.min(1,w[i]+s*v/rig.total[i]);}}
     for(let i=0;i<P.length;i++){
       const a=ang*w[i];if(!a)continue;
@@ -253,12 +255,25 @@ export function poseVertices(points, rig, pose) {
   const visit=(P,bone,frame)=>{
     const head=joint(P,skel.bones[bone].head);heads[bone]=head;
     for(const e of byBone.get(bone)??[]){
-      let axis,ang;
+      let axis,ang,share;
       const along=()=>unit(sub(joint(P,e.to?skel.bones[e.to].head:skel.bones[bone].tail),joint(P,skel.bones[bone].head)));
-      if(e.aim){
+      if(e.pronate!==undefined){
+        // from none at the elbow to all of it at the wrist, linearly: the even ramp shears the forearm's skin least
+        // (a smoothstep ramp shears its middle half as much again)
+        const side=bone.match(SIDE)?.[1];
+        if(!/^lowerarm01\./.test(bone))throw Error(`${bone}: pronate turns the forearm; write it on lowerarm01.${side??'L'}`);
+        const d=sub(joint(P,skel.bones['wrist.'+side].head),head), length=Math.hypot(...d), c=carry(bone);
+        axis=d.map(x=>x/length);ang=(side==='L'?1:-1)*e.pronate*deg;
+        share=new Float32Array(P.length);
+        for(let i=0;i<P.length;i++)if(c[i])share[i]=c[i]*Math.min(1,Math.max(0,dot(sub(P[i],head),axis)/length));
+      }else if(e.aim){
         const from=along(),to=unit(e.aim),k=cross(from,to),l=Math.hypot(...k);
         axis=l>1e-9?k.map(x=>x/l):[0,0,1];ang=Math.atan2(l,dot(from,to));
-      }else if(e.twist!==undefined){axis=along();ang=e.twist*deg;}
+      }else if(e.twist!==undefined){
+        if(/^(lowerarm0[12]|wrist)\./.test(bone))throw Error(`${bone}: no twist here. The forearm's rotation is written on the forearm, `+
+          `{bone:'lowerarm01${bone.slice(-2)}', pronate}, spread from the elbow to the wrist; the wrist takes no turn about the forearm's axis`);
+        axis=along();ang=e.twist*deg;
+      }
       else if(e.bend!==undefined){
         const [a,b,c]=skel.planes[skel.bones[bone].rotation_plane].map(j=>joint(P,j));
         axis=unit(cross(sub(b,a),sub(c,a)));ang=-e.bend*deg; // MakeHuman's plane normals make flexion negative
@@ -269,7 +284,7 @@ export function poseVertices(points, rig, pose) {
         else {axis=unit(cross(palm,along()));ang=e.curl*deg;}
       }
       else {axis=unit(mulVec(frame,e.axis));ang=e.angle*deg;}
-      turnAll(P,bone,e.about?joint(P,skel.bones[e.about].head):head,axis,ang,e.extra);
+      turnAll(P,bone,e.about?joint(P,skel.bones[e.about].head):head,axis,ang,e.extra,share);
       frame=mulMat(axisMatrix(axis,ang),frame);
     }
     const next=(children[bone]??[]).filter(hasPose);
@@ -300,16 +315,25 @@ const DEG=Math.PI/180;
 const upperArm=(off,back)=>[Math.sin(off*DEG)*Math.cos(back*DEG),-Math.cos(off*DEG),-Math.sin(off*DEG)*Math.sin(back*DEG)];
 // off, fwd: the upper arm from hanging and turned forward about the vertical (its angle to the coronal plane is
 // asin(sin off sin fwd)); bend, bfwd: the forearm turned that much further up and forward (the elbow soft); tw: the
-// forearm's twist; droop: the wrist's flexion; the fingers keep the hanging hand's curl
+// forearm's rotation (pronate; negative supinates); droop: the wrist's flexion; the fingers keep the hanging hand's curl
 const raisedArm=p=>[
   {bone:'upperarm01.L',to:'lowerarm01.L',aim:upperArm(p.off,-p.fwd)},{bone:'lowerarm01.L',to:'wrist.L',aim:upperArm(p.off+p.bend,-p.fwd-p.bfwd)},
-  {bone:'lowerarm01.L',twist:p.tw/2},{bone:'lowerarm02.L',twist:p.tw/2},{bone:'wrist.L',curl:p.droop}];
+  {bone:'lowerarm01.L',pronate:p.tw},{bone:'wrist.L',curl:p.droop}];
 const VEE={off:125,fwd:14.5,bend:16,bfwd:14,tw:-30,droop:16}, UP={off:150,fwd:22.4,bend:20,bfwd:14,tw:-30,droop:16};
 export const ARMS={
   vee:{label:'斜上举',L:{raise:VEE},R:{raise:VEE}},
   up:{label:'上举',L:{raise:UP},R:{raise:UP}},
   raise:{label:'单臂举',from:'vee',sides:['R']},
 };
+// How far the forearm and the hand may turn from the hanging arm, in degrees, per pose entry ({bone:'lowerarm01.L',
+// pronate}, {bone:'wrist.L', curl}, {bone:'wrist.L', spread}): each alone keeps the skin of the forearm and hand
+// inside SKIN (tools/pose-metrics.mjs) on every body style, two to four degrees short of where it first leaves it;
+// tools/check-wrist.mjs sweeps them and prints where that is.
+// The forearm's rotation keeps its skin far beyond a real forearm's (past 200 degrees): its limit is anatomy's.
+// lazy: the wrist bends where MakeHuman's weights hand the skin from the forearm to the hand, within a few millimetres,
+// so the skin there folds at once and the wrist bends little; spread the bend over the wrist (as pronate spreads the
+// forearm's rotation) or add corrective shapes to open these up.
+export const JOINT_LIMITS={lowerarm01:{pronate:[-90,90]},wrist:{curl:[-12,20],spread:[-10,18]}};
 // one arm of a pose (its own, or the one it takes `from`), null if it hangs
 export const armOf=(def,side)=>def.from?(def.sides.includes(side)?ARMS[def.from][side]:null):def[side]??null;
 export const armPose=def=>['L','R'].flatMap(side=>{const arm=armOf(def,side);if(!arm)return [];const e=raisedArm(arm.raise);return side==='L'?e:e.map(mirror);});

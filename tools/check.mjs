@@ -21,7 +21,7 @@ const SETS = {
     ['legs', 'check-legs.mjs'], ['body-styles', 'check-body-styles.mjs'],
     ['lower-tissue', 'check-lower-tissue.mjs'], ['cup-sizes', 'check-cup-sizes.mjs'], ['cup-contact', 'check-cup-contact.mjs'],
     ['physics', 'check-physics.mjs'], ['cloth', 'check-cloth.mjs'], ['areola', 'check-areola.mjs'],
-    ['geometry', 'check-geometry.mjs'], ['shared-hand', 'check-shared-hand.mjs'], ['hand-contact', 'check-hand-contact.mjs'],
+    ['geometry', 'check-geometry.mjs'], ['wrist', 'check-wrist.mjs'], ['shared-hand', 'check-shared-hand.mjs'], ['hand-contact', 'check-hand-contact.mjs'],
     ['pelvis', 'check-pelvis.py'], ['webkit-step', 'check-webkit-step.mjs', 'solo'],
   ],
   browser: [
