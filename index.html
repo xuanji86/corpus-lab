@@ -25,9 +25,9 @@
   </header>
   <nav class="camera" aria-label="镜头">
     <div class="glass frame-picker" id="frames" role="group" aria-label="取景范围">
-      <button data-frame="full" aria-pressed="true">全身</button><button data-frame="upper" aria-pressed="false">上身</button><button data-frame="lower" aria-pressed="false">下身</button><button id="clothCamera" aria-pressed="false" hidden>上衣</button>
+      <button data-frame="full" aria-pressed="true">全身</button><button data-frame="upper" aria-pressed="false">上身</button><button data-frame="lower" aria-pressed="false">下身</button><button data-frame="feet" aria-pressed="false">足部</button><button id="clothCamera" aria-pressed="false" hidden>上衣</button>
     </div>
-    <div class="glass angles" role="group" aria-label="机位">
+    <div class="glass angles" id="angles" role="group" aria-label="机位">
       <button data-view="front">正面</button><button data-view="side">侧面</button><button data-view="back">背面</button><button data-view="detail">近景</button>
     </div>
   </nav>
@@ -144,6 +144,7 @@
         <div class="chips fifths" id="hosePattern" role="group" aria-label="丝袜花纹"></div>
         <label class="field">浓淡<input type="range" id="hoseDensity" min="0" max="1" step=".01" value=".65"></label>
         <label class="field">光泽<input type="range" id="hoseGloss" min="0" max="1" step=".01" value=".5"></label>
+        <label class="field">袜尖<input type="range" id="hoseToe" min="0" max="1" step=".01" value=".5"></label>
       </div>
       <div class="group">
         <h3>吊袜带</h3>
