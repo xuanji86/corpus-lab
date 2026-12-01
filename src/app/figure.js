@@ -447,7 +447,7 @@ function updateBody(dt) {
     body.rotation.set(reflex.sway.z.v / lever, motion.yaw + reflex.twist.v, -reflex.sway.x.v / lever, 'YXZ');
     leanPivot.set(0, pivot, 0).applyEuler(body.rotation);
     body.position.set(motion.x, motion.y + pivot - leanPivot.y, -leanPivot.z); body.position.x -= leanPivot.x;
-    if (H.roll) { body.updateMatrix(); body.matrix.multiply(stanceMatrix()).decompose(body.position, body.quaternion, body.scale); }
+    if (H.roll) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(stanceMatrix()).decompose(body.position, body.quaternion, body.scale); }
   }
   body.updateMatrixWorld();
   sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
@@ -528,7 +528,7 @@ function poseBody(p) {
   leanAt.set(0, cy, 0).applyMatrix4(leanMatrix);
   leanAt.set(p.shift.x - leanAt.x, react.rest.y - low + cy - leanAt.y, p.shift.z - leanAt.z).applyAxisAngle(up, motion.yaw);
   body.position.set(motion.x + leanAt.x, motion.y + leanAt.y, leanAt.z);
-  if (S) { body.updateMatrix(); body.matrix.multiply(S).decompose(body.position, body.quaternion, body.scale); }
+  if (S) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(S).decompose(body.position, body.quaternion, body.scale); }
   react.pose = reactPose;
 }
 // For the checks (debug.js): the posture drawn now, and the offsets it drew with (null at rest).

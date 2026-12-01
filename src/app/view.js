@@ -87,14 +87,16 @@ function aimHome(yaw) {
   const high = 1 - 2 * Math.min(.4 * h, Math.max(15, head.bottom - box.top + 8, nav.bottom - box.top + 8)) / h, low = -1 + 2 * Math.min(.35 * h, Math.max(30, box.bottom - foot.top + 16)) / h;
   const half = (high - low) / 2, width = .9 * camera.aspect, lo = [Infinity, Infinity], hi = [-Infinity, -Infinity], p = new THREE.Vector3(), picked = [];
   let depth = 0;
+  // as drawn: the S-shaped stance turns the figure by roll about the floor point under the origin and moves it
+  const c = Math.cos(H.roll ?? 0), s = Math.sin(H.roll ?? 0), F = H.floorY, drawn = i => H.roll ? p.set(c * P[i] - s * (P[i + 1] - F) + H.poseShift, s * P[i] + c * (P[i + 1] - F) + F + H.poseLift, P[i + 2]) : p.fromArray(P, i);
   for (let i = 0; i < P.length; i += 3) if (inside(P[i], P[i + 1], P[i + 2])) {
-    picked.push(i); p.fromArray(P, i); const a = p.dot(x), b = p.dot(y);
+    picked.push(i); drawn(i); const a = p.dot(x), b = p.dot(y);
     lo[0] = Math.min(lo[0], a); hi[0] = Math.max(hi[0], a); lo[1] = Math.min(lo[1], b); hi[1] = Math.max(hi[1], b); depth += p.dot(o);
   }
   const centre = x.clone().multiplyScalar((lo[0] + hi[0]) / 2).addScaledVector(y, (lo[1] + hi[1]) / 2).addScaledVector(o, depth / picked.length);
   let distance = 0;
   for (const i of picked) {
-    p.fromArray(P, i).sub(centre); const near = p.dot(o);
+    drawn(i).sub(centre); const near = p.dot(o);
     distance = Math.max(distance, near + Math.abs(p.dot(x)) / (tan * width), near + Math.abs(p.dot(y)) / (tan * half));
   }
   distance *= 1.04;

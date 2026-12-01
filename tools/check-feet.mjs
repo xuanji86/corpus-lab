@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
+// --no-lengths: without the leg length slider's ends (see package.json: the S-shaped stance is run so)
 const url = process.argv[2] || 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-feet-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
@@ -46,15 +47,18 @@ try {
     // body points (rest, level 0) in the world
     const world = p => l.body.localToWorld(new T.Vector3(...p)).toArray();
     const H = () => l.humanData, P = () => H().base0;
-    const extreme = (test, score) => { let best = null, s = -Infinity; const p = P(); for (let i = 0; i < p.length; i += 3) if (test(p[i], p[i + 1], p[i + 2]) && score(p[i], p[i + 1], p[i + 2]) > s) { s = score(p[i], p[i + 1], p[i + 2]); best = [p[i], p[i + 1], p[i + 2]]; } return best; };
+    // chosen on the natural stance (the same skin in either stance), placed as drawn
+    const N = () => H().natural ?? H();
+    const extreme = (test, score, natural = false) => { let best = null, s = -Infinity; const p = N().base0, q = natural ? p : P(); for (let i = 0; i < p.length; i += 3) if (test(p[i], p[i + 1], p[i + 2]) && score(p[i], p[i + 1], p[i + 2]) > s) { s = score(p[i], p[i + 1], p[i + 2]); best = [q[i], q[i + 1], q[i + 2]]; } return best; };
     // the body parts each view must show: points on the skin (rest, body frame)
     const parts = view => {
-      const L = H().landmarks, f = H().floorY, ankle = L.leftAnkle.position[1], knee = L.leftKnee.position[1];
-      const toe = s => extreme((x, y) => s * x > 0 && y < f + .03, (x, y, z) => z), heel = s => extreme((x, y) => s * x > 0 && y < ankle, (x, y, z) => -z);
+      const L = N().landmarks, f = H().floorY, ankle = L.leftAnkle.position[1], knee = L.leftKnee.position[1], drawn = H().landmarks;
+      const toe = (s, natural) => extreme((x, y) => s * x > 0 && y < f + .03, (x, y, z) => z, natural), heel = s => extreme((x, y) => s * x > 0 && y < ankle, (x, y, z) => -z);
       const instep = s => extreme((x, y) => s * x > 0 && Math.abs(y - ankle) < .01, (x, y, z) => z), under = s => extreme((x, y, z) => s * x > 0 && y < ankle && z < L.leftAnkle.position[2], (x, y) => -y);
       const hollow = s => extreme((x, y) => s * x > .03 && Math.abs(y - knee) < .01, (x, y, z) => -z);
+      // (in the S-shaped stance the free foot stands on its toes: the outermost point of the toes, not of the ball)
       return { feet: [instep(1), instep(-1), toe(1), toe(-1)], 'feet-side': [toe(1), heel(1)], heel: [heel(1), heel(-1)],
-        toes: [toe(1), extreme((x, y, z) => x > 0 && y < f + .03, x => x)], sole: [L.leftSole.position, L.rightSole.position, toe(1), toe(-1), under(1), under(-1)], knee: [hollow(1), hollow(-1)] }[view];
+        toes: [toe(1), extreme((x, y, z) => x > 0 && y < f + .03 && (!H().natural || z > toe(1, true)[2] - .045), x => x)], sole: [drawn.leftSole.position, drawn.rightSole.position, toe(1), toe(-1), under(1), under(-1)], knee: [hollow(1), hollow(-1)] }[view];
     };
     // in the frame, and the first surface on its line of sight within 2.5 cm of it
     const seen = view => parts(view).map(p => {
@@ -119,7 +123,7 @@ try {
   const styleLoaded = async id => { for (const end = Date.now() + 30000; await evaluate(`document.getElementById('styleStatus').hidden === false || __lab.humanData.styleId !== '${id}'`);) { assert.ok(Date.now() < end, 'Body style did not load'); await pause(100); } };
   for (const style of ['standard', 'full', 'mature']) {
     await evaluate(`feet.pick('bodyStyles', '${style}'); 0`); await styleLoaded(style);
-    for (const length of style === 'standard' ? [0, -1, 1] : [0]) {
+    for (const length of style === 'standard' && !process.argv.includes('--no-lengths') ? [0, -1, 1] : [0]) {
       await evaluate(`__lab.setLegs({ length: ${length} }); __lab.tick(4, 1 / 120); 0`);
       report.views[style + (length ? (length > 0 ? '-long' : '-short') : '')] = await framing();
     }
@@ -141,7 +145,7 @@ try {
   for (const hose of ['sheer-stockings', 'pantyhose-01']) {
     await evaluate(`feet.pick('hoseChoices', '${hose}'); feet.click('#toolPinch'); feet.click('[data-frame=feet]'); feet.click('[data-view=sole]'); __lab.tick(30, 1 / 120); 0`);
     // the ball of the left foot
-    const p = await evaluate(`(() => { const f = feet.H().floorY, tip = feet.extreme((x, y) => x > 0 && y < f + .03, (x, y, z) => z)[2];
+    const p = await evaluate(`(() => { const f = feet.H().floorY, tip = feet.extreme((x, y) => x > 0 && y < f + .03, (x, y, z) => z, true)[2];
       const ball = feet.extreme((x, y, z) => x > 0 && y < f + .02 && z > tip - .075 && z < tip - .045, (x, y) => -y), q = feet.pixel(feet.world(ball)); return { ...q, hit: __lab.pickAt(q.x, q.y) }; })()`);
     const r = { picked: p.hit?.kind === "legwear" && p.hit.layer === hose, at: p };
     await mouse('mousePressed', p); await evaluate('__lab.tick(4, 1 / 120); 0');

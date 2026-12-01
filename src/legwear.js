@@ -51,12 +51,12 @@ function nearestSeeds(H,skin,P,seeds) {
   }
 }
 
-// Which side of the body each fabric vertex lies on is read in the natural stance (human.js: restOf): its x
-// moved by as much as the skin under it (seed, level 3) moves between the stances. The x of P itself in the
-// natural stance.
-function naturalX(H,P,seeds) {
+// Which side of the body each fabric vertex lies on, and how far below its top edge, are read in the natural stance
+// (human.js: restOf): its x (c 0) or y (c 1) moved by as much as the skin under it (seed, level 3) moves between the
+// stances. The coordinate of P itself in the natural stance.
+function naturalX(H,P,seeds,c=0) {
   const X=new Float32Array(seeds.length),N=restOf(H).base3,S=H.base3;
-  for(let i=0;i<seeds.length;i++){const j=3*seeds[i];X[i]=P[3*i]+(N[j]-S[j]);}
+  for(let i=0;i<seeds.length;i++){const j=3*seeds[i]+c;X[i]=P[3*i+c]+(N[j]-S[j]);}
   return X;
 }
 
@@ -116,7 +116,7 @@ class BodySections {
         if(near!==undefined){this.radius[k]=near;break;}
       }
     }
-    this.coarse=this.coordinates(layer.worn,layer.wornX);this.fine=this.coordinates(layer.fineWorn,layer.fineWornX);
+    this.coarse=this.coordinates(layer.worn,layer.wornX,layer.below);this.fine=this.coordinates(layer.fineWorn,layer.fineWornX,layer.fineBelow);
   }
   center(y,out) {
     if(!this.side)return out.set(this.pelvis[0],this.pelvis[2]);
@@ -127,14 +127,14 @@ class BodySections {
     const row=THREE.MathUtils.clamp((y-this.low)/this.step,0,this.rows-1.0001),i=Math.floor(row)*this.bins+k,n=(k+1)%this.bins-k,t=row-Math.floor(row);
     return (1-t)*(this.radius[i]*(1-frac)+this.radius[i+n]*frac)+t*(this.radius[i+this.bins]*(1-frac)+this.radius[i+this.bins+n]*frac);
   }
-  coordinates(P,X) {
+  coordinates(P,X,B) {
     const info=[],center=new THREE.Vector2(),tau=2*Math.PI;
     for(let i=0;i<P.length;i+=3){
       const y=P[i+1];if(y<this.low || this.side*X[i/3]<0)continue;
       this.center(y,center);const x=P[i]-center.x,z=P[i+2]-center.y,r=Math.hypot(x,z);if(r<.005)continue;
       const u=((Math.atan2(z,x)/tau+1)%1)*this.bins,k=Math.floor(u),f=u-k;
       const surface=this.sample(y,k,f);if(!Number.isFinite(surface))continue;
-      info.push({o:i,y,r,x:x/r,z:z/r,k,f,surface});
+      info.push({o:i,y,r,x:x/r,z:z/r,k,f,surface,below:B[i/3]});
     }
     return info;
   }
@@ -142,7 +142,7 @@ class BodySections {
     const center=this.tmp ??= new THREE.Vector2();
     for(const q of data){
       const o=q.o, drop=this.slip[q.k]*(1-q.f)+this.slip[(q.k+1)%this.bins]*q.f;
-      const dist=this.top-q.y,zone=(this.leg?.095:.045)+1.9*drop;
+      const dist=q.below,zone=(this.leg?.095:.045)+1.9*drop; // below the top edge (a stance can tilt it)
       const t=THREE.MathUtils.clamp(1-dist/zone,0,1),y=q.y-drop*t*t*(3-2*t);
       if(t===0 && out[o]===canonical[o] && out[o+1]===q.y && out[o+2]===canonical[o+2])continue;
       this.center(y,center);
@@ -299,9 +299,7 @@ export class Legwear {
     this.worn=this.rest.slice();this.fineWorn=this.fineRest.slice();
     if(this.hose)this.runs=new StockingRuns(this);
     this.restSeed=this.seed.slice();this.wornSeed=this.seed.slice();this.fineWornSeed=this.fineSeed.slice();this.sections=new Map();
-    this.wornX=naturalX(H,this.worn,this.wornSeed);this.fineWornX=naturalX(H,this.fineWorn,this.fineWornSeed);
-    this.tops=this.legCuffs?[-Infinity,-Infinity]:[-Infinity];
-    for(let i=0;i<n;i++){const side=this.legCuffs&&this.wornX[i]<0?1:0;this.tops[side]=Math.max(this.tops[side],this.worn[3*i+1]);}
+    this.tops=this.legCuffs?[-Infinity,-Infinity]:[-Infinity];this.measureTops();
     this.rawDrag=new THREE.Vector3();this.surfaceRevision=0;this.dirty=true;this.update();
   }
   // The pattern on this.H, fitted: the source garment's fit to it (fitWornGarment), on the cut pattern. Its rest
@@ -334,9 +332,7 @@ export class Legwear {
     const fit=this.fitPattern(fitWornGarment(H,this.source.asset,shape)),n=this.asset.n;
     this.worn.set(fit.rest);this.wornSeed.set(fit.seed);this.fineWorn.set(fit.fineRest);this.fineWornSeed.set(fit.fineSeed);
     if(this.hose)restretch(this,fit.draft);
-    this.wornX=naturalX(H,this.worn,this.wornSeed);this.fineWornX=naturalX(H,this.fineWorn,this.fineWornSeed);
-    this.tops.fill(-Infinity);
-    for(let i=0;i<n;i++){const side=this.legCuffs&&this.wornX[i]<0?1:0;this.tops[side]=Math.max(this.tops[side],this.worn[3*i+1]);}
+    this.measureTops();
     const slips=[...this.sections].map(([part,s])=>[part,s.slip]);this.sections.clear();
     if(this.state==='detached'){this.legSurface=getLegCollider(H);this.freeAwake=true;this.quiet=0;return;}
     this.rest.set(this.worn);this.fineRest.set(this.fineWorn);this.restSeed.set(this.wornSeed);this.fineSeed.set(this.fineWornSeed);
@@ -357,6 +353,16 @@ export class Legwear {
     this.cuff=null;this.changedSection=null;this.reset();
   }
   unpress() {releasePressure(this.cuffPressure);this.cuffPressure=null;}
+  // Each part's top edge as worn (tops: highest point), each vertex's side (wornX, fineWornX) and its depth below
+  // its part's top edge (below, fineBelow), these and the tops there (restTops) in the natural stance (naturalX).
+  measureTops() {
+    const H=this.H,part=x=>this.legCuffs&&x<0?1:0,W=this.worn,F=this.fineWorn;
+    this.wornX=naturalX(H,W,this.wornSeed);this.fineWornX=naturalX(H,F,this.fineWornSeed);
+    const Y=naturalX(H,W,this.wornSeed,1),FY=naturalX(H,F,this.fineWornSeed,1),top=this.tops.map(()=>-Infinity);
+    this.tops.fill(-Infinity);
+    for(let i=0;i<W.length/3;i++){const p=part(this.wornX[i]);this.tops[p]=Math.max(this.tops[p],W[3*i+1]);top[p]=Math.max(top[p],Y[i]);}
+    this.below=Float32Array.from(Y,(y,i)=>top[part(this.wornX[i])]-y);this.fineBelow=Float32Array.from(FY,(y,i)=>top[part(this.fineWornX[i])]-y);this.restTops=top;
+  }
   joinSeams(P,open=this.openSeams) {
     for(const seam of this.fineSeams)if(!open.has(seam.side))for(const [a,b] of seam.pairs)for(let k=0;k<3;k++){
       const i=3*a+k,j=3*b+k;P[i]=P[j]=(P[i]+P[j])*.5;
@@ -451,7 +457,7 @@ export class Legwear {
     this.grabState=this.state;this.startedAtRim=this.runs?this.runs.grab(this,center,hit):Boolean(this.rim[center]);this.lastTear=0;
     if(this.state==='detached')this.wakeFreeGrip();
     const part=this.legCuffs&&this.wornX[center]<0?1:0;
-    const high=this.tops[part]-this.worn[3*center+1] < (this.legCuffs?.078:.034);
+    const high=this.below[center] < (this.legCuffs?.078:.034);
     this.cuff=high && (this.hose||this.briefs) && this.state!=='detached'?{part,center,top:this.tops[part],side:this.legCuffs?(part?-1:1):0}:null;
     this.rawDrag.set(0,0,0);this.holdAge=0;this.gripped=true;this.elapsed=0;return true;
   }

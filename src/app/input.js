@@ -141,10 +141,10 @@ function beginSqueeze(hit, covered=false, soft=figure.soft) {
     // Lying along the leg the wrist leaves up and to one side, which side a hair of the tangent decides. Keep
     // the first seat whose closed glove clears the hanging hands and the other leg, else the one that sinks
     // into them least.
-    // lazy: the plain seat and its two mirrors (a front-of-thigh grip can meet the other leg either way);
-    // search more turns of the hand, or score against the drawn skin, if that is still seen.
+    // lazy: the plain seat and its mirrors, turned further when those still meet something (the free thigh of the
+    // S-shaped stance comes in toward the other one); score against the drawn skin if a crowded seat is still seen.
     let best = null, last = null;
-    for (const turn of [0, .15, -.15]) {
+    for (const turn of [0, .15, -.15, .35, -.35, .6, -.6]) {
       if (!seat(turn)) continue;
       last = turn;
       const crowd = crowding(soft);

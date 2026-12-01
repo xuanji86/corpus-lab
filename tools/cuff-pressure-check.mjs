@@ -10,6 +10,8 @@ function recordLegs() {
   const l=window.__lab;let skin;
   l.camera.parent.traverseVisible(o=>{if(o.geometry?.attributes.aMask)skin=o;});
   const attr=skin.geometry.attributes,healthy=attr.position.array.slice(),normals=attr.normal.array.slice();
+  // which leg a drawn vertex is on, in the natural stance (in the S-shaped one the free thigh reaches past x = 0)
+  const H=l.humanData,X=(H.natural??H).base3,src=H.render.src,legOf=o=>X[3*src[o/3]]<0?1:0;
   const vertices=[],edges=[],neighbors=new Map(),chains=[],index=skin.geometry.index.array,signedDepth=new Float32Array(healthy.length/3);
   for(let i=0;i<healthy.length;i+=3)if(healthy[i+1]<-.05&&healthy[i+1]>-.78)vertices.push(i);
   for(let i=0;i<index.length;i+=3)for(let j=0;j<3;j++){
@@ -32,7 +34,7 @@ function recordLegs() {
     read(){
       const cur=attr.position.array,legs=[0,1].map(()=>({inward:0,bulge:0,slope:0,slopeJump:0,recovery:0,change:0,healed:0,moment:0,weight:0}));
       for(const i of vertices){
-        const leg=legs[healthy[i]<0?1:0],dx=cur[i]-healthy[i],dy=cur[i+1]-healthy[i+1],dz=cur[i+2]-healthy[i+2];
+        const leg=legs[legOf(i)],dx=cur[i]-healthy[i],dy=cur[i+1]-healthy[i+1],dz=cur[i+2]-healthy[i+2];
         const signed=1000*(dx*normals[i]+dy*normals[i+1]+dz*normals[i+2]);
         signedDepth[i/3]=signed;
         leg.inward=Math.max(leg.inward,-signed);leg.bulge=Math.max(leg.bulge,signed);
@@ -45,11 +47,11 @@ function recordLegs() {
         }
       }
       for(const [a,b,mm] of edges){
-        const leg=legs[healthy[3*a]<0?1:0];leg.slope=Math.max(leg.slope,Math.abs(signedDepth[a]-signedDepth[b])/mm);
+        const leg=legs[legOf(3*a)];leg.slope=Math.max(leg.slope,Math.abs(signedDepth[a]-signedDepth[b])/mm);
       }
       for(const [a,b,c,ab,bc]of chains){
         const jump=Math.abs((signedDepth[b]-signedDepth[a])/ab-(signedDepth[c]-signedDepth[b])/bc);
-        const leg=legs[healthy[3*b]<0?1:0];leg.slopeJump=Math.max(leg.slopeJump,jump);
+        const leg=legs[legOf(3*b)];leg.slopeJump=Math.max(leg.slopeJump,jump);
       }
       return legs.map(v=>({...v,height:v.weight?v.moment/v.weight:0}));
     }
@@ -85,7 +87,7 @@ export async function cuffPressureTrial(evaluate,call) {
       const [moved,remote]=await read(),far=await evaluate("wearProbe.slipRead('hosiery')");
       assert.ok(far.down>25 && moved.healed>40 && moved.inward>.15 && a.height-moved.height>8,
         'Pulling the stocking down must move real compression and restore skin at its former cuff. '+JSON.stringify({far,moved,oldHeight:a.height}));
-      assert.ok(remote.change<.05 && far.foot<.4,'The untouched thigh and foot must stay fitted during a single-cuff pull.');
+      assert.ok(remote.change<.05 && far.foot<.4,'The untouched thigh and foot must stay fitted during a single-cuff pull. '+JSON.stringify({remote:remote.change,foot:far.foot}));
       const mask=await evaluate("wearProbe.mask('hosiery','cuff',.22)");
       assert.ok(mask.largest<20 && mask.count/mask.total<.001,'The compressed skin must remain beneath the visible lace cuff: '+JSON.stringify(mask));
       console.log('Full cuff moved',far.down.toFixed(1),'mm; skin pressure center moved',(a.height-moved.height).toFixed(1),'mm; opposite leg',remote.change.toFixed(3),'mm.');

@@ -12,7 +12,7 @@
 //     whole hand meets neither hanging hand nor the other leg (app/input.js: crowding);
 //   - the same tools on a stocking over the calf (no soft tissue under it) take hold of nothing;
 // Only the pull (牵拉) takes hold of the lower wear (app/input.js: pick, pointerdown).
-// --only OUTFIT: one outfit (bare, briefs, stockings, pantyhose).
+// --only OUTFIT: one outfit (bare, briefs, stockings, pantyhose). --no-pull: without the stocking pull.
 //   - a bounce: the tissue swings, decays and falls asleep at rest within 4 s; the fabric follows it.
 // --shots DIR: also save the frames (gestures held, bounce peak and settled, back and side views, two leg presets).
 import assert from 'node:assert/strict';
@@ -106,7 +106,7 @@ try {
     assert.equal(held.under, 0, tag + ': worn fabric drawn under its skin. ' + JSON.stringify(held));
     if (at.covered) assert.ok(held.fabricDent > .6 * held.dent, tag + ': the fabric over the press must go in with the skin. ' + JSON.stringify(held));
     if (held.glove) assert.ok(held.inGlove.fabricMm < .5, tag + ': worn fabric drawn inside the glove. ' + JSON.stringify(held.inGlove));
-    if (tool === 'hold') assert.equal(held.inGlove.away, 0, tag + ': a hanging hand or the other leg inside the glove');
+    if (tool === 'hold') assert.equal(held.inGlove.away, 0, tag + ': a hanging hand or the other leg inside the glove ' + JSON.stringify(held.inGlove.where));
     assert.ok(after.asleep && !after.on && after.rows && after.residual === 0, tag + ': after letting go the tissue must come back exactly to rest. ' + JSON.stringify(after));
     assert.ok(held.cloth.drag === (tool === 'push' ? 'skin' : 'squeeze') && !held.cloth.gripped, tag + ': the gesture must hold the tissue, not the fabric. ' + JSON.stringify(held.cloth));
     assert.ok(after.cloth.moved === 0 && after.cloth.tears === 0 && after.cloth.worn, tag + ': the fabric must be drawn exactly where it was, untorn. ' + JSON.stringify(after.cloth));
@@ -152,7 +152,9 @@ try {
       console.log('stocking over the calf', tool, 'holds', held.drag, '· fabric moved', after.moved, 'mm');
     }
   }
-  if (!only) {
+  // --no-pull: without the stocking pull (the S-shaped stance answers a pull by leaning only; tools/check-reaction.mjs
+  // checks that there)
+  if (!only && !argv.includes('--no-pull')) {
     // a pull on the stocking: the body reacts (app/reflex.js) and the buttocks and thighs follow it
     await dress('stockings');
     await evaluate('click("#toolPinch"); slp.camera("thigh", 0, 1.3); __lab.tick(2, 1/120); slp.remember(); 0');
@@ -288,7 +290,7 @@ function setupSoftLowerProbe() {
         return votes >= 2;
       };
       const a = skin.geometry.attributes.position, H = l.humanData, arm = H.reaction.forearm.share3, { P3 } = l.lowerTissue, { start, list } = H.v3r, under = new T.Vector3();
-      let fabricMm = 0, fabric = 0, away = 0;
+      let fabricMm = 0, fabric = 0, away = 0; const where = [];
       for (const g of l.legwear.values()) {
         if (!g.mesh.visible) continue;
         const f = g.mesh.geometry.attributes.position;
@@ -300,12 +302,14 @@ function setupSoftLowerProbe() {
           fabric++; fabricMm = Math.max(fabricMm, 1000 * d);
         }
       }
-      const side = Math.sign(skin.worldToLocal(grip.clone()).x);
+      // which side a vertex is on is read in the natural stance (in the S-shaped one the free thigh reaches past x = 0)
+      const X3 = (H.natural ?? H).base3, gripAt = skin.worldToLocal(grip.clone()), seed = l.humanData.natural ? (() => { let b = 0, d = Infinity; for (let v = 0; v < P3.length / 3; v++) { const e = (P3[3 * v] - gripAt.x) ** 2 + (P3[3 * v + 1] - gripAt.y) ** 2 + (P3[3 * v + 2] - gripAt.z) ** 2; if (e < d) { d = e; b = v; } } return b; })() : -1;
+      const side = Math.sign(seed < 0 ? gripAt.x : X3[3 * seed]);
       for (let v = 0; v < P3.length / 3; v++) {
-        if (!(arm[v] > .5) && side * P3[3 * v] > -.01 || start[v] === start[v + 1]) continue;
-        if (inside(w.fromBufferAttribute(a, list[start[v]]).applyMatrix4(skin.matrixWorld))) away++;
+        if (!(arm[v] > .5) && side * X3[3 * v] > -.01 || start[v] === start[v + 1]) continue;
+        if (inside(w.fromBufferAttribute(a, list[start[v]]).applyMatrix4(skin.matrixWorld))) { away++; where.push([arm[v] > .5 ? 'hand' : 'leg', ...[0, 1, 2].map(k => +P3[3 * v + k].toFixed(3))]); }
       }
-      return { fabric, fabricMm: +fabricMm.toFixed(2), away };
+      return { fabric, fabricMm: +fabricMm.toFixed(2), away, where: where.slice(0, 6) };
     },
     // a visible point of the left stocking over the calf, facing the camera
     calf() {
@@ -320,11 +324,13 @@ function setupSoftLowerProbe() {
     // a visible point of the soft part on the left side, facing the camera: the crown of the buttock, the
     // front of the thigh
     target(part) {
-      const s = l.low, H = l.humanData, P = s.pos, M = skin.matrixWorld, hy = hipY(), ky = kneeY(), cam = l.camera.position;
+      // the same skin in either stance: chosen on the natural one (restOf)
+      const s = l.low, H = l.humanData, N = H.natural ?? H, B = N.base1, P = s.pos, M = skin.matrixWorld, cam = l.camera.position;
+      const hy = (N.landmarks.leftHip.position[1] + N.landmarks.rightHip.position[1]) / 2, ky = N.landmarks.leftKnee.position[1];
       const ids = [...s.lists[1]].filter(i => {
-        const y = H.base1[3 * i + 1], z = H.base1[3 * i + 2];
+        const y = B[3 * i + 1], z = B[3 * i + 2];
         return s.g.mob[i] > .5 && (part === 'buttock' ? z < -.02 && y > hy - .13 && y < hy + .02 : z > .02 && y < hy - .07 && y > ky + .16);
-      }).sort((a, b) => part === 'buttock' ? H.base1[3 * a + 2] - H.base1[3 * b + 2] : H.base1[3 * b + 2] - H.base1[3 * a + 2]);
+      }).sort((a, b) => part === 'buttock' ? B[3 * a + 2] - B[3 * b + 2] : B[3 * b + 2] - B[3 * a + 2]);
       const w = new T.Vector3(), n = new T.Vector3();
       for (const i of ids.slice(0, 160)) {
         w.fromArray(P, 3 * i); n.fromArray(s.g.baseN, 3 * i).transformDirection(M);
