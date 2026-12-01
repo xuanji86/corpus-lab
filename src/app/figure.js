@@ -4,7 +4,7 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, restOf, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withArms, restOf, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Legwear } from '../legwear.js';
 import { legOpenings } from '../hosiery-pressure.js';
 import { setHosieryLook } from '../hosiery-material.js';
@@ -28,7 +28,10 @@ export let rawBody=await loadHuman();
 // 'natural' or one of the body's stances (human.js: withStance; the first, 'sway', is the default); ?stance=<id> opens in it
 export const stanceIds=['natural',...Object.keys(rawBody.stances)];
 { const asked=new URLSearchParams(location.search).get('stance'); params.stance=stanceIds.includes(asked)?asked:stanceIds[1]??'natural'; }
-export let H=withStance(withBand(rawBody,params.band),params.stance);
+// 'down' (the arms hang, the default) or one of the body's arm poses (human.js: withArms), over any stance; ?arms=<id> opens in it
+export const armIds=['down',...Object.keys(rawBody.armPoses)];
+{ const asked=new URLSearchParams(location.search).get('arms'); params.arms=armIds.includes(asked)?asked:'down'; }
+export let H=withArms(withStance(withBand(rawBody,params.band),params.stance),params.arms);
 fitStageTo(H);
 params.garment = H.garment.id;
 params.bodyStyle = H.styleId;
@@ -249,12 +252,13 @@ function fitUpperBody() {
   regenerate(true);
 }
 // The lower body changed shape: the skin, its pull reaction and the lower wear are refitted to it. The
-// upper body is the same (or lifted with longer legs): the upper garment refits as for a breast slider.
+// upper body is the same (or lifted with longer legs): the upper garment refits as for a breast slider. A new arm
+// pose moves the shoulders under the straps: a worn upper garment is put on again, as on a new body style.
 // The view hears 'reshaped' once the new body is drawn.
-const bodyNow=()=>withStance(withLegs(withBand(rawBody,params.band),params.legs),params.stance);
+const bodyNow=()=>withArms(withStance(withLegs(withBand(rawBody,params.band),params.legs),params.stance),params.arms);
 function fitLegs() {
-  notify('release');H=bodyNow();
-  regenerate(true,true);notify('reshaped');
+  notify('release');const arms=H.arms;H=bodyNow();
+  regenerate(true,H.arms===arms);notify('reshaped');
 }
 
 function dressBra() {
@@ -909,6 +913,8 @@ export function setLegs(values) { Object.assign(params.legs, values); legsQueued
 // The stance (one of stanceIds): rebuilt at the next frame like a lower-body change; what is worn stays
 // as it is and is fitted again.
 export function setStance(stance) { if (params.stance === stance) return; params.stance = stance; legsQueued = true; }
+// The arm pose (one of armIds): rebuilt like a stance change.
+export function setArms(arms) { if (params.arms === arms) return; params.arms = arms; legsQueued = true; }
 export const loadStyle = id => loadBodyStyle(rawBody, id);
 export function useStyle(next) { rawBody = next; fitUpperBody(); }
 

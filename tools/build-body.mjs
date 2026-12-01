@@ -5,7 +5,7 @@
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { execFileSync } from 'node:child_process'; import os from 'node:os';
 import { graftPelvis } from './build-pelvis.mjs';
-import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES } from './body-pose.mjs';
+import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES, ARMS, armPose } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
 import { catmullClark, applyRows } from '../src/subdiv.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
@@ -770,17 +770,40 @@ function stanceField(id,def) {
     lowMm:{L:1000*(e.low.L-ground),R:1000*(e.low.R-ground)}};
   return {d:Float64Array.from(e.L,(v,i)=>fade[Math.floor(i/3)]?v-N[i]:0),roll,shift,lift,landmarks,solved:{...p},metrics};
 }
-// Shipped sparse: the vertices the stance moves (any style), standard offsets, a style's as differences; with
-// the feet and the giving leg the runtime needs (src/human.js: withStance). fields: {style id: stanceField}.
-function stanceAsset(stance,fields) {
-  const def=STANCES[stance], q=v=>Math.round(v*1e5), n=P.length, used=[];
+// Offsets shipped sparse (integers, 10 µm): the vertices they move on any style (gaps between vertex numbers),
+// per style its marker offsets and its offsets (a style's as differences from the standard ones).
+// fields: {style id: {d, landmarks}}.
+function sparseFields(fields) {
+  const q=v=>Math.round(v*1e5), n=P.length, used=[];
   for(let i=0;i<n;i++)if(bodyStyleIds.some(id=>[0,1,2].some(k=>q(fields[id].d[3*i+k]))))used.push(i);
   const ints=id=>used.flatMap(i=>[0,1,2].map(k=>q(fields[id].d[3*i+k])));
   const standard=ints('standard');
+  return {idx:used.map((v,k)=>k?v-used[k-1]:v),landmarks:id=>Object.fromEntries(Object.entries(fields[id].landmarks).map(([k,v])=>[k,v.map(x=>q(x))])),
+    d:id=>id==='standard'?standard:ints(id).map((v,j)=>v-standard[j])};
+}
+// A stance, with the feet and the giving leg the runtime needs (src/human.js: withStance). fields: {style id: stanceField}.
+function stanceAsset(stance,fields) {
+  const def=STANCES[stance], sparse=sparseFields(fields);
   const of=id=>{const s=fields[id];return {roll:+s.roll.toFixed(6),shift:+s.shift.toFixed(5),lift:+s.lift.toFixed(5),
-    landmarks:Object.fromEntries(Object.entries(s.landmarks).map(([k,v])=>[k,v.map(x=>q(x))])),solved:s.solved,
-    d:id==='standard'?standard:ints(id).map((v,j)=>v-standard[j])};};
-  return {idx:used.map((v,k)=>k?v-used[k-1]:v),feet:{left:def.feet.L,right:def.feet.R},give:def.give==='L'?1:def.give==='R'?-1:0,of};
+    landmarks:sparse.landmarks(id),solved:s.solved,d:sparse.d(id)};};
+  return {idx:sparse.idx,feet:{left:def.feet.L,right:def.feet.R},give:def.give==='L'?1:def.give==='R'?-1:0,of};
+}
+// One arm pose of the table (body-pose.mjs: ARMS) on one body style: the offsets of what it moves from the style's
+// natural stance (metres) and of the elbow and wrist markers. The hands that rest on the body are seated at run time.
+function armField(id,def) {
+  const profile=profiles[id], N=bodyPositions(id), n=N.length/3, pts=adult(profile,armPose(def)), Q=pack(pts,morph(profile)), natural=adult(profile);
+  const d=new Float64Array(3*n);for(let i=0;i<n;i++)for(let k=0;k<3;k++)d[3*i+k]=Q[i][k]*SCALE-N[3*i+k];
+  const landmarks={};
+  for(const [name,bone] of Object.entries(LANDMARK_BONES)){
+    const v=joint(pts,bone+'____head').map((x,k)=>(x-joint(natural,bone+'____head')[k])*SCALE);
+    if(v.some(x=>Math.abs(x)>=5e-6))landmarks[name]=v;
+  }
+  return {d,landmarks};
+}
+function armAsset(arms,fields) {
+  const def=ARMS[arms], sparse=sparseFields(fields);
+  return {label:def.label,sides:{left:def.sides.includes('L'),right:def.sides.includes('R')},rest:def.rest,idx:sparse.idx,
+    of:id=>({landmarks:sparse.landmarks(id),d:sparse.d(id)})};
 }
 for(const [id,profile]of Object.entries(profiles)) {
   if(id==='standard')continue;
@@ -878,10 +901,10 @@ const file = path.join(here, '..', 'public', 'body.json');
   const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
-export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset };
+export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset, armField };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
-  // The stances (body-pose.mjs: STANCES, in the page's order): body.json carries each one's support, labels and
+  // The stances and the arm poses (body-pose.mjs: STANCES, ARMS, in the page's order): body.json carries each one's support, labels and
   // standard offsets, a style file its own as differences.
   // lazy: every stance ships in body.json and the style files (about 0.26 MB a stance); load the ones not
   // chosen on demand if the list grows.
@@ -893,6 +916,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
     out.stances[stance]={label:def.label,idx:asset.idx,feet:asset.feet,give:asset.give,...asset.of('standard')};
     for (const [,data] of styleFiles) data.stances[stance]=asset.of(data.id);
     stanceLog.push(`${stance} support ${asset.idx.length} vertices, ${(JSON.stringify(out.stances[stance]).length/1024).toFixed(0)} KB + styles ${styleFiles.map(([,data])=>(JSON.stringify(data.stances[stance]).length/1024).toFixed(0)).join(' / ')} KB`);
+  }
+  // The arm poses (body-pose.mjs: ARMS, in the page's order), shipped as the stances are.
+  out.arms={}; for (const [,data] of styleFiles) data.arms={};
+  for (const [arms,def] of Object.entries(ARMS)) {
+    const asset=armAsset(arms,Object.fromEntries(bodyStyleIds.map(id=>[id,armField(id,def)])));
+    out.arms[arms]={label:asset.label,sides:asset.sides,rest:asset.rest,idx:asset.idx,...asset.of('standard')};
+    for (const [,data] of styleFiles) data.arms[arms]=asset.of(data.id);
+    stanceLog.push(`arms ${arms} support ${asset.idx.length} vertices, ${(JSON.stringify(out.arms[arms]).length/1024).toFixed(0)} KB + styles ${styleFiles.map(([,data])=>(JSON.stringify(data.arms[arms]).length/1024).toFixed(0)).join(' / ')} KB`);
   }
   // The standard ends ship in body.json; a style file stores its own as differences from them
   // (they differ mainly where the stance makes room differently).
