@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs';
 import { prepareHuman, applyBodyStyle, withBand, withLegs, withStance, withArms, restOf, buildBody, LEG_KEYS, LEG_PRESETS, SHAPES, CUPS, bodyBands } from '../src/human.js';
 import { bandInches, cupIndexFromInches, US_CUPS } from '../src/cup-size.js';
 import { ARMS, STANCES, armOf } from './body-pose.mjs';
-import { intrusion } from './pose-metrics.mjs';
+import { intrusion, forearmEdges, stretch, SKIN } from './pose-metrics.mjs';
 import { Soft } from '../src/soft.js';
 
 const read = name => JSON.parse(readFileSync(new URL('../public/' + name, import.meta.url)));
@@ -55,17 +55,7 @@ for (const [id, raw] of Object.entries(styles)) for (const band of bodyBands()) 
 // ---- forearms and hands against the body --------------------------------------------------------------
 const { forearm } = H0.reaction, a1 = H0.arm1, X1 = H0.base1;
 const ELBOW = [15, 25], FWD = [10, 15];
-// how far a pose may stretch or squeeze the skin of a forearm and hand (an edge's length against the hanging arm's):
-// a bent wrist and curled fingers stay well inside; a forearm's twist taken at the wrist alone, or a hand bent to
-// reach the body, balloons the wrist and collapses it on the other side (seen at 1.3 to 4.3 and .14 to .4)
-const SKIN = [.6, 1.25];
-const armEdges = { 1: [], [-1]: [] };
-{ const seen = new Set();
-  for (const f of H0.faces1) for (let k = 0; k < f.length; k++) {
-    const a = f[k], b = f[(k + 1) % f.length], key = a < b ? a + '/' + b : b + '/' + a, side = X1[3 * a] > 0 ? 1 : -1;
-    if (forearm.share1[a] > .9 && forearm.share1[b] > .9 && !seen.has(key)) { seen.add(key); armEdges[side].push(a, b); }
-  } }
-const edge = (P, a, b) => Math.hypot(P[3 * a] - P[3 * b], P[3 * a + 1] - P[3 * b + 1], P[3 * a + 2] - P[3 * b + 2]);
+const armEdges = forearmEdges(H0.faces1, forearm.share1, X1);
 const sub = (a, b) => a.map((v, i) => v - b[i]);
 const angle = (a, b) => Math.acos(Math.max(-1, Math.min(1, (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / Math.hypot(...a) / Math.hypot(...b)))) * 180 / Math.PI;
 const range = ([lo, hi], v, what) => v >= lo && v <= hi ? null : `${what} ${v.toFixed(1)}°, not ${lo}–${hi}° (${v < lo ? 'under' : 'over'} by ${(v < lo ? lo - v : v - hi).toFixed(1)}°)`;
@@ -91,9 +81,8 @@ for (const [id, raw] of Object.entries(styles)) for (const stance of stances) fo
       fail.push(range(ELBOW, elbow, 'the elbow is bent'), range(FWD, fwd, 'the upper arm is in front of the coronal plane by'));
       keep(w, 'elbow', [elbow, elbow]); keep(w, 'fwd', [fwd, fwd]);
       row[hand + ' elbow°'] = elbow.toFixed(1); row[hand + ' fwd°'] = fwd.toFixed(1);
-      const E = armEdges[side], R = restOf(V).base1; let lo = 1, hi = 1;
-      for (let k = 0; k < E.length; k += 2) { const l = edge(R, E[k], E[k + 1]); if (l > 1e-4) { const r = edge(P1, E[k], E[k + 1]) / l; lo = Math.min(lo, r); hi = Math.max(hi, r); } }
-      if (lo < SKIN[0] || hi > SKIN[1]) fail.push(`the skin of the forearm and hand is squeezed to ×${lo.toFixed(2)} and stretched to ×${hi.toFixed(2)} of the hanging arm's (allowed ×${SKIN[0]}–${SKIN[1]}): the wrist or a finger is deformed; spread a twist along the forearm instead of turning the hand at the wrist (tools/body-pose.mjs)`);
+      const { lo, hi } = stretch(P1, restOf(V).base1, armEdges[side]);
+      if (lo < SKIN[0] || hi > SKIN[1]) fail.push(`the skin of the forearm and hand is squeezed to ×${lo.toFixed(2)} and stretched to ×${hi.toFixed(2)} of the hanging arm's (allowed ×${SKIN[0]}–${SKIN[1]}): the wrist or a finger is deformed; keep the forearm's pronate and the wrist's curl and spread within JOINT_LIMITS (tools/body-pose.mjs)`);
       keep(w, 'skin', [lo, hi]);
       const why = fail.filter(Boolean);
       assert.ok(!why.length, `${name}, the ${hand} arm: ${why.join('; ')}`);
