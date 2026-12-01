@@ -28,7 +28,7 @@
 import * as THREE from 'three';
 import { applyStrainShader, patchShader } from './strain.js';
 import { fabricShader } from './fabric-detail.js';
-import { fitGarment, restOf } from './human.js';
+import { fitGarment } from './human.js';
 import { applyRows } from './subdiv.js';
 
 const WALE = .00065, COURSE = .00048; // metres per loop, slightly enlarged so close views resolve them
@@ -236,54 +236,7 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   m.customProgramCacheKey = () => 'hosiery-sheer' + (m.defines.HOSE_NET ? '-net' + m.defines.HOSE_NET : '');
   geometry.setAttribute('aStretch', new THREE.BufferAttribute(stretch, 1));
   if (laceTop) laceWelt(layer, geometry, m, laceTop, Math.min(perU, perV));
-  plainFoot(layer, geometry, m);
   return m;
-}
-
-// The donor textures paint reinforcements on the foot (the stockings a denser toe edged with a seam, the pantyhose a
-// heel patch): the foot is knitted plain to the tip, so on the foot the texture is painted over with the plain
-// knit's texel (read on the front of the calf) once it has loaded. The texels are read back as uploaded (unpremultiplied, uncorrected: a 2D canvas would
-// round them) and go back up the same way, so every other texel, and the knit drawn from it, is as before.
-// Repainted: the texels under the triangles within 12 cm of the floor (the foot and the ankle as worn on the body
-// the stocking was fitted to: they stay with the fabric), and two texels round them.
-function plainFoot(layer, geometry, m) {
-  // heights in the natural stance (human.js: restOf), where both feet stand on the floor: each fabric vertex moved by
-  // as much as the skin under it moves between the stances
-  const H = layer.H, N = restOf(H).base3, S = H.base3, seed = layer.fineSeed, P = layer.fineRest, uv = geometry.attributes.uv, foot = new Uint8Array(layer.src.length);
-  let calf = -Infinity, plainUv = null;
-  layer.src.forEach((v, i) => {
-    const s = 3 * seed[v], up = P[3 * v + 1] + (N[s + 1] - S[s + 1]) - H.floorY, z = P[3 * v + 2] + (N[s + 2] - S[s + 2]);
-    foot[i] = Number(up < .12);
-    if (Math.abs(up - .2) < .02 && z > calf) { calf = z; plainUv = [uv.getX(i), uv.getY(i)]; }
-  });
-  const index = geometry.index.array, repaint = map => {
-    const { width: w, height: h } = map.image, gl = new OffscreenCanvas(1, 1).getContext('webgl2');
-    const texture = gl.createTexture(), buffer = gl.createFramebuffer(), data = new Uint8Array(4 * w * h);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-    gl.bindTexture(gl.TEXTURE_2D, texture); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, map.image);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, buffer); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data); gl.getExtension('WEBGL_lose_context')?.loseContext();
-    // rows from the image's top; texel (u, v) at column u w, row (1 - v) h
-    const at = (u, v) => 4 * (Math.min(h - 1, Math.floor((1 - v) * h)) * w + Math.min(w - 1, Math.floor(u * w))), plain = data.slice(at(...plainUv), at(...plainUv) + 4);
-    for (let k = 0; k < index.length; k += 3) {
-      const t = [index[k], index[k + 1], index[k + 2]]; if (!t.every(i => foot[i])) continue;
-      const q = t.map(i => [uv.getX(i) * w, (1 - uv.getY(i)) * h]), [[x0, y0], [x1, y1], [x2, y2]] = q, area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-      if (Math.abs(area) < 1e-9) continue;
-      for (let y = Math.max(0, Math.floor(Math.min(y0, y1, y2)) - 2); y <= Math.min(h - 1, Math.ceil(Math.max(y0, y1, y2)) + 2); y++)
-        for (let x = Math.max(0, Math.floor(Math.min(x0, x1, x2)) - 2); x <= Math.min(w - 1, Math.ceil(Math.max(x0, x1, x2)) + 2); x++) {
-          // inside, or within two texels of an edge (the barycentric weights over the edge lengths)
-          const px = x + .5, py = y + .5, e = [[x1, y1, x2, y2], [x2, y2, x0, y0], [x0, y0, x1, y1]].map(([ax, ay, bx, by]) => ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / Math.hypot(bx - ax, by - ay) * Math.sign(area));
-          if (e.every(d => d > -2)) data.set(plain, 4 * (y * w + x));
-        }
-    }
-    const painted = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
-    for (const key of ['colorSpace', 'anisotropy', 'wrapS', 'wrapT', 'magFilter', 'minFilter', 'generateMipmaps']) painted[key] = map[key];
-    painted.flipY = true; painted.needsUpdate = true;
-    m.map = painted;
-  };
-  // lazy: the legwear's texture loader has no load callback; ask each frame until the image is there
-  if (m.map?.image) repaint(m.map);
-  else { const wait = () => m.map?.image ? repaint(m.map) : requestAnimationFrame(wait); requestAnimationFrame(wait); }
 }
 
 // The stockings' lace welt, up close: the texture filter of fabric-detail.js (its pattern is knitted in
