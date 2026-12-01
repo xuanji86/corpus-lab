@@ -134,6 +134,10 @@ try {
     ['罩杯 DD(自动配码换码)', () => evaluate(`click('#cups [data-v=DD]')`)],
     ['胸型预设「圆润」', () => evaluate(`click('#shapes [data-v=round]')`)],
     ['胸型细调「下垂」', () => evaluate(slider('input[data-k=sag]', .8))],
+    // the garment's own size (上衣 tab) and the automatic sizing switch: a size is not a redress either
+    ['文胸尺码:罩杯 C', () => evaluate(`click('#braCups [data-v=C]')`)],
+    ['文胸尺码:下围 34', () => evaluate(`click('#braBands [data-v="34"]')`)],
+    ['自动配码开关', () => evaluate(`autoBraSize.click()`)],
     ['姿势切换', () => evaluate(`click('#stances [aria-pressed=false]')`)],
     ['姿势切换回来', () => evaluate(`click('#stances [aria-pressed=false]')`)],
   ];

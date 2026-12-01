@@ -503,7 +503,8 @@ async function fixedSizeTrial(evaluate) {
   for(let n=0;n<100 && !await evaluate("__lab.humanData.styleId==='full'");n++){await pause(50);await evaluate('surfaceFrame()');}
   await evaluate("document.querySelector('#bands [data-v=\"34\"]').click();document.querySelector('#shapes [data-v=teardrop]').click();document.querySelector('#cups [data-v=H]').click();surfaceFrame();__lab.tick(4)");
   for(const [band,cup] of [[34,'H'],[36,'D']]){
-    await evaluate("document.querySelector('#braBands [data-v=\""+band+"\"]').click();document.querySelector('#braCups [data-v="+cup+"]').click();surfaceFrame();__lab.tick(12)");
+    await evaluate("document.querySelector('#braBands [data-v=\""+band+"\"]').click();document.querySelector('#braCups [data-v="+cup+"]').click();__lab.bra.state!=='on' && document.querySelector('#dress').click();surfaceFrame();__lab.tick(12)");
+    // a size chosen for a removed garment waits for 重新穿上 (the garment was released above): the redress is explicit
     const lower=await evaluate("(async()=>{const l=__lab,b=l.bra;return {wearer:sizeValue.value,garment:garmentSize.value,state:b.state,gap:await (await import('/tools/garment-shell.mjs')).measureVisibleUnderband()};})()");
     assert.equal(lower.wearer,'US 34H');assert.equal(lower.garment,'US '+band+cup);assert.equal(lower.state,'on');
     const max=Math.max(...lower.gap.flat());
