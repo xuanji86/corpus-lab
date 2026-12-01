@@ -91,6 +91,8 @@ export function makeSkinNoise3D(S = 64, cells = 16) {
   return t;
 }
 
+const NAVEL_UV = [.3809, .5679]; // the centre of the navel in MakeHuman's skin atlas (public/skins/*.jpg)
+
 // Per drawn vertex: the rest position the 3D detail hangs on, and body regions from the rig weights and
 // landmarks (x: knees and elbows, rough with creases; y: breasts and belly, fine; z: hands; w: thin skin
 // where veins show). Plus a sparse grid of moles and freckles at seeded surface points. The drawn mesh
@@ -144,7 +146,12 @@ export function setSkinBody(material, geometry, H) {
   }
   const spots = new THREE.Data3DTexture(grid, ...dim);
   spots.type = THREE.FloatType; spots.minFilter = spots.magFilter = THREE.NearestFilter; spots.unpackAlignment = 1; spots.needsUpdate = true;
-  Object.assign(material.userData.uniforms, { uSpots: { value: spots }, uSpotOrigin: { value: new THREE.Vector3(...lo) }, uSpotCell: { value: cell } });
+  // The navel: the mesh is flat there (within 0.3 mm over 6 mm) and the atlases only paint a soft blob, so the
+  // shader draws the pit. Its centre is where the atlases paint it; the drawn mesh shares their UV layout.
+  let navel = 0, best = Infinity;
+  for (let r = 0; r < NR; r++) { const d = (H.render.uv[2 * r] - NAVEL_UV[0]) ** 2 + (H.render.uv[2 * r + 1] - NAVEL_UV[1]) ** 2; if (d < best) { best = d; navel = src[r]; } }
+  Object.assign(material.userData.uniforms, { uSpots: { value: spots }, uSpotOrigin: { value: new THREE.Vector3(...lo) }, uSpotCell: { value: cell },
+    uNavel: { value: new THREE.Vector3().fromArray(P, 3 * navel) }, uNavelUv: { value: new THREE.Vector2(...NAVEL_UV) } });
 }
 
 // Physical skin over a photographed diffuse map (MakeHuman, CC0), tinted to the chosen tone.
@@ -203,15 +210,26 @@ export function makeSkinMaterial() {
     skinGrad += vZone.z * ( 0.15 + 0.15 * smoothstep( 0.3, 0.6, skinN2.b ) ) * ( skinFold( vRest.y + 0.8 * vRest.z, 720.0, warp2 ) * vec3( 0.0, 0.78, 0.62 )
       + 0.7 * skinFold( vRest.y - 0.8 * vRest.z, 610.0, warp * 2.0 + 0.5 ) * vec3( 0.0, 0.78, -0.62 ) );
   }
+  if ( dot( navelQ, navelQ ) < 0.0006 ) {
+    vec2 e = vec2( 0.0003, 0.0 );
+    skinGrad.xy += vec2( navelHeight( navelQ.xy + e ) - navelHeight( navelQ.xy - e ), navelHeight( navelQ.xy + e.yx ) - navelHeight( navelQ.xy - e.yx ) ) / 0.0006;
+  }
   vec3 skinGradV = normalMatrix * skinGrad * uDetail;
   normal = normalize( normal - ( skinGradV - dot( skinGradV, normal ) * normal ) );`]]);
     s.fragmentShader = patch(s.fragmentShader, [
       ['#include <common>', `#include <common>
 uniform vec3 uTint; uniform vec3 uAreola; uniform float uAreolaDepth; uniform sampler2D uSkinTone;
-uniform sampler3D uNoise3, uSpots; uniform vec3 uSpotOrigin; uniform float uSpotCell, uPale, uDetail; uniform mat3 normalMatrix;
+uniform sampler3D uNoise3, uSpots; uniform vec3 uSpotOrigin, uNavel; uniform vec2 uNavelUv; uniform float uSpotCell, uPale, uDetail; uniform mat3 normalMatrix;
 varying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone;
 vec3 skinSmoothNormal;
-float skinCavity, skinPx;
+float skinCavity, skinPx, skinNavel, skinNavelGloss;
+// The navel as a height field (metres) over the rest-space offset from its centre (x across, y up; it faces +z):
+// a broad soft dimple around an upright oval hole, and a fold over the upper edge that hides the top of the hole.
+float navelHeight( vec2 p ) {
+  float r = length( p / vec2( 0.0050, 0.0090 ) );
+  return -0.0030 * ( 1.0 - smoothstep( 0.0, 2.2, r ) ) - 0.0018 * ( 1.0 - smoothstep( 0.2, 0.95, r ) )
+    + 0.0010 * exp( -pow( ( p.y - 0.0058 ) / 0.0030, 2.0 ) - pow( p.x / 0.0042, 2.0 ) );
+}
 const mat3 SKIN_ROT = mat3( 0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64 );
 // slope of a row of thin grooves along x (metres), \`freq\` per metre; fades before the rows alias
 float skinFold( float x, float freq, float warp ) {
@@ -221,6 +239,30 @@ float skinFold( float x, float freq, float warp ) {
 vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); }`],
       ['#include <map_fragment>', `#include <map_fragment>
 	diffuseColor.rgb *= uTint;
+	// the navel (setSkinBody): the atlases paint it as a flat orange-brown blob (a second, fainter one below it in
+	// the light atlas, a photographed shadow beside it in the dark one). Fill a disc of the atlas over them from its
+	// edge (each point blends the edge points level with it and above and below it, nearer ones more), then shade the
+	// pit: darker and warmer inside, deepest under the upper fold.
+	vec3 navelQ = vRest - uNavel; skinNavel = 0.0; skinNavelGloss = 1.0;
+	if ( dot( navelQ, navelQ ) < 0.0006 ) {
+		#ifdef USE_MAP
+			const float R = 0.0135; // in UV: 14 mm across, 20 mm up and down
+			vec2 c = uNavelUv + vec2( 0.0, -0.0027 ), d = vMapUv - c; // centred 4 mm below the navel
+			if ( dot( d, d ) < R * R ) { // the edge at a 4-texel blur (an explicit level, also safe inside the branch)
+				float xr = sqrt( R * R - d.y * d.y ), yr = sqrt( R * R - d.x * d.x );
+				vec4 w = 1.0 / max( vec4( xr + d.x, xr - d.x, yr + d.y, yr - d.y ), 1e-5 );
+				vec3 fill = w.x * textureLod( map, vec2( c.x - xr, vMapUv.y ), 2.0 ).rgb + w.y * textureLod( map, vec2( c.x + xr, vMapUv.y ), 2.0 ).rgb
+					+ w.z * textureLod( map, vec2( vMapUv.x, c.y - yr ), 2.0 ).rgb + w.w * textureLod( map, vec2( vMapUv.x, c.y + yr ), 2.0 ).rgb;
+				diffuseColor.rgb *= mix( vec3( 1.0 ), fill / dot( w, vec4( 1.0 ) ) / max( sampledDiffuseColor.rgb, vec3( 0.002 ) ), uDetail * smoothstep( R, 0.8 * R, length( d ) ) );
+			}
+		#endif
+		float navelR = length( navelQ.xy / vec2( 0.0050, 0.0090 ) );
+		// the hole: a soft upright slit, darkest at the top where the fold hangs over it; the dimple around it a little darker
+		skinNavel = uDetail * ( 1.0 - smoothstep( 0.25, 1.0, length( ( navelQ.xy - vec2( 0.0, 0.0015 ) ) / vec2( 0.0036, 0.0088 ) ) ) );
+		skinNavel *= 0.5 + 0.5 * smoothstep( -0.005, 0.0035, navelQ.y );
+		skinNavelGloss = 1.0 - 0.8 * uDetail * ( 1.0 - smoothstep( 0.6, 2.0, navelR ) ); // no glints in the hole or on the dimple around it
+		diffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.48, 0.40, 0.42 ), skinNavel ) * ( 1.0 - 0.20 * uDetail * ( 1.0 - smoothstep( 0.3, 2.0, navelR ) ) );
+	}
 	vec4 skinDetail = texture2D( normalMap, vNormalMapUv );
 	vec4 skinRelief = texture2D( normalMap, vNormalMapUv * 0.293 + 0.31 );
 	vec4 skinMicro = texture2D( normalMap, vNormalMapUv * 2.71 + vec2( 0.13, 0.57 ) );
@@ -264,7 +306,7 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
     // drier knees, elbows and hands, smoother breasts and belly, oil varying over centimetres
     + uDetail * ( 0.07 * vZone.x - 0.02 * vZone.y + 0.04 * vZone.z + 0.10 * ( texture( uNoise3, SKIN_ROT * vRest * 1.3 ).b - 0.5 ) );`],
       ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
-  material.specularColor *= mix( 0.35, 1.0, skinCavity );`],
+  material.specularColor *= mix( 0.35, 1.0, skinCavity ) * skinNavelGloss;`],
     ]);
     applyStrainShader(s, m.userData.uShowStrain);
   };
