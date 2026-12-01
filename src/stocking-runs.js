@@ -1,61 +1,94 @@
-// A broken loop releases a run along its wale. The opening removes real triangles;
-// the still connected wales and occasional transverse strands shade at yarn scale.
-// Each run has its own frame at the break: t across the wales, s along them (the run), and the depth k = t x s.
-// On the leg the run is vertical and t horizontal; where the knit lies flat (the sole, the top of the foot) the
-// wale is the pattern's own v direction.
-import {BufferAttribute,DataTexture,FloatType,RGBAFormat,Vector3,Triangle} from '../public/vendor/three-r170/three.module.min.js';
+// Damage to a stocking, kept as a mask in the knit's own pattern (its texture coordinates), so it stays with the
+// stocking: on another body, lowered, pulled or lying on the floor it is the same damage in the same loops.
+// A broken loop opens a hole and releases a run along its wale. Each run has its own frame at the break: t across
+// the wales, s along them (the run), and the depth k = t x s. On the leg the run is vertical and t horizontal;
+// where the knit lies flat (the sole, the top of the foot) the wale is the pattern's own v direction.
+// The mask holds three fields of the damage, each a distance in metres about an edge at one half:
+//   R  the opening: the loops are broken and their yarn is gone. Its edge is torn, not drawn: uneven at every scale
+//   G  the ladder: the wales released above and below the opening; the floats between their neighbours remain
+//   B  the band between the two yarns left across the opening (they lie on its edges)
+// The shader reads the fields and draws what is finer than a texel itself, loop by loop: ragged ends, the floats
+// of a ladder, the yarn gathered beside an edge. The opening also removes real triangles.
+// The two legs are knitted from one pattern (the same texture coordinates), so the mask is two patterns wide:
+// the leg on -x in its left half, the leg on +x in its right half.
+import {BufferAttribute,DataTexture,LinearFilter,RGBAFormat,UnsignedByteType,Vector3,Triangle} from '../public/vendor/three-r170/three.module.min.js';
+
+// metres: across the opening's and the ladder's field, across the band's field
+const SPAN=.012,BAND=.006;
+// lazy: 1024 texels a side (about .9 mm on the stockings and the pantyhose); size it from knitScale for a pattern laid out much larger.
+const SIZE=1024,WIDE=2*SIZE;
 
 const phaseX=(r,y)=>r.rx*Math.exp(-.45*Math.abs(y/r.ry))*(.085*Math.sin(2.3*y/r.ry+r.seed)+.045*Math.sin(5.7*y/r.ry));
-function radius(r,x,y) {
-  const a=Math.atan2(y/r.ry,x/r.rx);
-  return Math.hypot(x/r.rx,y/r.ry)/(1+.048*Math.sin(3*a+r.seed)+.036*Math.sin(7*a-1.3*r.seed)+.018*Math.sin(13*a+r.seed));
+const lattice=(i,j,k)=>{let h=Math.imul(i,374761393)^Math.imul(j,668265263)^Math.imul(k,1274126177);h=Math.imul(h^h>>>13,1274126177);return ((h^h>>>16)>>>0)/4294967296;};
+const ease=t=>t*t*(3-2*t);
+// value noise in -1..1, one cell per `scale` metres
+function noise(p,scale) {
+  const x=p.x/scale,y=p.y/scale,z=p.z/scale,i=Math.floor(x),j=Math.floor(y),k=Math.floor(z),u=ease(x-i),v=ease(y-j),w=ease(z-k);
+  const row=(dj,dk)=>lattice(i,j+dj,k+dk)*(1-u)+lattice(i+1,j+dj,k+dk)*u;
+  return 2*((row(0,0)*(1-v)+row(1,0)*v)*(1-w)+(row(0,1)*(1-v)+row(1,1)*v)*w)-1;
 }
 const offset=new Vector3();
-function coords(r,p) {
+// The opening of run r at point p of the knit at rest, into out: hole (metres outside its edge, negative inside) and
+// band (metres inside the band between the two cross yarns). False where the run does not reach.
+function measure(r,p,out) {
   const d=offset.subVectors(p,r.c),y=d.dot(r.s);
-  if(p.x*r.c.x<=0 || Math.abs(d.dot(r.k))>.047)return null;
-  return [d.dot(r.t)-phaseX(r,y),y];
+  if(p.x*r.c.x<=0 || Math.abs(d.dot(r.k))>.047 || y>r.top+r.ry+.03 || y< -r.bottom-r.ry-.03)return false;
+  const x=d.dot(r.t)-phaseX(r,y);
+  if(Math.abs(x)>1.5*r.rx+.03)return false;
+  const u=x/r.rx,v=y/r.ry,a=Math.atan2(v,u);
+  const rho=Math.hypot(u,v)/(1+.048*Math.sin(3*a+r.seed)+.036*Math.sin(7*a-1.3*r.seed)+.018*Math.sin(13*a+r.seed));
+  // along the ray from the break; then the tear's own unevenness, which belongs to the place and stays as the hole
+  // grows (only looked up near the edge: further in or out the field is at its end either way)
+  const rough=.09*r.rx+.0018+.07*r.rx+.001;
+  out.hole=rho>1e-3?Math.hypot(x,y)*(1-1/rho):-Math.min(r.rx,r.ry);
+  if(Math.abs(out.hole)<SPAN/2+rough)out.hole+=.09*r.rx*noise(p,.022)+(.0018+.07*r.rx)*noise(p,.009)+.001*noise(p,.0035);
+  const lo=r.ry*(-.59+.065*Math.sin(x/r.rx+r.seed)),hi=r.ry*(.51+.054*Math.cos(1.6*x/r.rx-r.seed));
+  out.band=Math.min(y-lo,hi-y);
+  return true;
+}
+// The ladder of run r at (u, v) of the pattern: metres outside its edge, negative inside. Released wales follow the
+// pattern's v from each end of the opening: as wide as the opening where they leave it, then a few wales to a
+// pointed end. Straight in the pattern, so the mask holds a narrow one evenly along its length.
+function ladder(r,u,v) {
+  const across=Math.abs(u-r.u)*r.perU,along=(v-r.v)*r.perV,start=.66*r.ry,ay=Math.abs(along),length=along>0?r.top:r.bottom;
+  const t=Math.min(1,Math.max(0,(ay-start)/length));
+  const half=Math.max(r.narrow,r.rx*(.07+.65*Math.exp(-6*t)))*Math.min(1,Math.sqrt(10*(1-t)));
+  return Math.max(across-half,start-ay,ay-start-length);
 }
 const UP=new Vector3(0,1,0);
-// The run's frame at point c of the knit at rest, n the skin normal there.
+// The run's frame at point c of the knit at rest, n the skin normal there: s along the wale (the pattern's v
+// direction on the nearest triangle; up a leg, toward the toes on a foot), t across it, k their normal. And where c
+// lies in the pattern: (u, v) on a mask texel's centre line, the metres there per unit of u and of v (perV signed:
+// positive where v runs along s), and the half-width of the narrowest ladder the mask holds there.
 function runFrame(layer,c,n) {
-  let s=UP.clone();
-  if(Math.abs(n.y)>.7) {
-    // the wale: the pattern's v direction on the nearest triangle, along the surface
-    const I=layer.wholeIndex,P=layer.mesh.geometry.attributes.aKnitRest,uv=layer.mesh.geometry.attributes.uv,a=new Vector3(),b=new Vector3(),e=new Vector3();
-    let best=Infinity,face=0;
-    for(let k=0;k<I.length;k+=3){a.fromBufferAttribute(P,I[k]).add(b.fromBufferAttribute(P,I[k+1])).add(e.fromBufferAttribute(P,I[k+2])).multiplyScalar(1/3);const d=a.distanceToSquared(c);if(d<best){best=d;face=k;}}
-    const [i,j,k]=[I[face],I[face+1],I[face+2]],p0=new Vector3().fromBufferAttribute(P,i),e1=a.fromBufferAttribute(P,j).sub(p0),e2=b.fromBufferAttribute(P,k).sub(p0);
-    const du1=uv.getX(j)-uv.getX(i),dv1=uv.getY(j)-uv.getY(i),du2=uv.getX(k)-uv.getX(i),dv2=uv.getY(k)-uv.getY(i),det=du1*dv2-du2*dv1;
-    if(Math.abs(det)>1e-12) {
-      const wale=e2.clone().multiplyScalar(du1).addScaledVector(e1,-du2).divideScalar(det);
-      wale.addScaledVector(n,-wale.dot(n));
-      if(wale.lengthSq()>1e-12) s=wale.normalize().multiplyScalar(Math.abs(wale.y)>.3?Math.sign(wale.y):Math.sign(wale.z)||1);
-    }
+  const I=layer.wholeIndex,P=layer.mesh.geometry.attributes.aKnitRest,uv=layer.mesh.geometry.attributes.uv,a=new Vector3(),b=new Vector3(),e=new Vector3();
+  let best=Infinity,face=0;
+  for(let k=0;k<I.length;k+=3){a.fromBufferAttribute(P,I[k]).add(b.fromBufferAttribute(P,I[k+1])).add(e.fromBufferAttribute(P,I[k+2])).multiplyScalar(1/3);const d=a.distanceToSquared(c);if(d<best){best=d;face=k;}}
+  const [i,j,k]=[I[face],I[face+1],I[face+2]],p0=new Vector3().fromBufferAttribute(P,i),e1=a.fromBufferAttribute(P,j).sub(p0),e2=b.fromBufferAttribute(P,k).sub(p0);
+  const du1=uv.getX(j)-uv.getX(i),dv1=uv.getY(j)-uv.getY(i),du2=uv.getX(k)-uv.getX(i),dv2=uv.getY(k)-uv.getY(i),det=du1*dv2-du2*dv1;
+  let s=UP.clone(),u=uv.getX(i),v=uv.getY(i),perU=1,perV=1;
+  if(Math.abs(det)>1e-12) {
+    const wale=e2.clone().multiplyScalar(du1).addScaledVector(e1,-du2).divideScalar(det),course=e1.clone().multiplyScalar(dv2).addScaledVector(e2,-dv1).divideScalar(det);
+    // c in the triangle's own plane (least squares on its two edges), then in the pattern
+    const d=e.subVectors(c,p0),a11=e1.dot(e1),a12=e1.dot(e2),a22=e2.dot(e2),b1=d.dot(e1),b2=d.dot(e2),q=a11*a22-a12*a12;
+    if(q>1e-18){const f=(b1*a22-b2*a12)/q,g=(a11*b2-a12*b1)/q;u+=f*du1+g*du2;v+=f*dv1+g*dv2;}
+    perU=course.length();perV=wale.length();
+    wale.addScaledVector(n,-wale.dot(n));
+    if(wale.lengthSq()>1e-12){const sign=Math.abs(wale.y)>.3*wale.length()?Math.sign(wale.y):Math.sign(wale.z)||1;s=wale.normalize().multiplyScalar(sign);perV*=sign;}
   }
   const t=new Vector3().crossVectors(s,n);if(t.lengthSq()<1e-12)t.set(1,0,0);t.normalize();
-  return {t,s,k:new Vector3().crossVectors(t,s)};
+  return {t,s,k:new Vector3().crossVectors(t,s),u:(Math.floor(u*SIZE)+.5)/SIZE,v,perU,perV,narrow:Math.max(.0011,1.5*perU/SIZE)};
 }
+const blank=()=>{const t=new DataTexture(new Uint8Array(4),1,1,RGBAFormat,UnsignedByteType);t.needsUpdate=true;return t;};
 
 export class StockingRuns {
   constructor(layer) {
-    this.items=[];this.current=null;this.count={value:0};this.data={value:null};this.aim=new Vector3();
+    this.items=[];this.current=null;this.aim=new Vector3();this.mask={value:blank()};this.knit={value:null};
     // The knit's own frame: the stocking as first fitted. Runs stay put in it when the stocking is refitted to
     // another body (Legwear.refit), so their holes and ladders keep their faces and yarn.
     this.rest=new BufferAttribute(new Float32Array(3*layer.src.length),3);this.worn=layer.worn.slice();
     layer.src.forEach((v,i)=>{const k=3*v;this.rest.setXYZ(i,...layer.fineWorn.subarray(k,k+3));});
     layer.mesh.geometry.setAttribute('aKnitRest',this.rest);
-    this.sync();
-  }
-  sync() {
-    const n=this.items.length,tex=this.data.value;
-    if(!tex || tex.image.height<Math.max(1,n)) {
-      tex?.dispose();const rows=2**Math.ceil(Math.log2(Math.max(1,n)));
-      this.data.value=new DataTexture(new Float32Array(16*rows),4,rows,RGBAFormat,FloatType);
-    }
-    const image=this.data.value;
-    this.items.forEach((r,i)=>image.image.data.set([r.c.x,r.c.y,r.c.z,r.seed,r.t.x,r.t.y,r.t.z,r.rx,r.s.x,r.s.y,r.s.z,r.ry,r.top,r.bottom,0,0],16*i));
-    image.needsUpdate=true;this.count.value=n;
   }
   hitPoint(hit,out) {
     const f=hit.face;
@@ -63,10 +96,10 @@ export class StockingRuns {
   }
   grab(layer,center,hit) {
     if(hit)this.hitPoint(hit,this.aim);else this.aim.fromArray(this.worn,3*center);
-    let best=.011;this.current=null;
+    let best=.011;this.current=null;const m={};
     for(const r of this.items) {
-      const xy=coords(r,this.aim);if(!xy)continue;
-      const distance=Math.abs(radius(r,...xy)-1)*r.rx;
+      if(!measure(r,this.aim,m))continue;
+      const distance=Math.abs(m.hole);
       if(distance<best){this.current=r;best=distance;}
     }
     return Boolean(this.current);
@@ -82,18 +115,48 @@ export class StockingRuns {
       r.rx=Math.min(.033,r.rx+.0038);r.ry=Math.min(.058,r.ry+.007);
       r.top=Math.min(.22,r.top+.025);r.bottom=Math.min(.24,r.bottom+.029);
     }
-    this.sync();
+    this.paint(layer,r);
   }
-  reset(){this.items.length=0;this.current=null;this.sync();}
-  dispose(){this.data.value.dispose();}
+  // Run r into the mask: every texel under the pattern's triangles within its reach takes the larger of what it
+  // holds and r's fields at its own place in the knit. Damage only grows.
+  paint(layer,r) {
+    if(this.mask.value.image.width!==WIDE) {
+      this.mask.value.dispose();
+      const t=this.mask.value=new DataTexture(new Uint8Array(4*WIDE*SIZE),WIDE,SIZE,RGBAFormat,UnsignedByteType);
+      t.magFilter=t.minFilter=LinearFilter;
+    }
+    const data=this.mask.value.image.data,I=layer.wholeIndex,uv=layer.mesh.geometry.attributes.uv.array,P=this.rest.array,n=this.rest.count;
+    const near=new Uint8Array(n),p=new Vector3(),m={},half=r.c.x>0?SIZE:0;
+    for(let i=0;i<n;i++)near[i]=Number(measure(r,p.fromBufferAttribute(this.rest,i),m));
+    const byte=v=>Math.round(255*Math.min(1,Math.max(0,v)));
+    for(let f=0;f<I.length;f+=3) {
+      const a=I[f],b=I[f+1],c=I[f+2];if(!near[a]&&!near[b]&&!near[c])continue;
+      // the triangle in texels (centres at whole numbers)
+      const x0=uv[2*a]*SIZE-.5,y0=uv[2*a+1]*SIZE-.5,x1=uv[2*b]*SIZE-.5,y1=uv[2*b+1]*SIZE-.5,x2=uv[2*c]*SIZE-.5,y2=uv[2*c+1]*SIZE-.5;
+      const area=(x1-x0)*(y2-y0)-(x2-x0)*(y1-y0);if(Math.abs(area)<1e-9)continue;
+      // three quarters of a texel past each edge: the filter never reaches an unpainted texel at a seam of the pattern
+      const reach=.75/Math.abs(area),t0=reach*Math.hypot(x2-x1,y2-y1),t1=reach*Math.hypot(x0-x2,y0-y2),t2=reach*Math.hypot(x1-x0,y1-y0);
+      const left=Math.max(0,Math.floor(Math.min(x0,x1,x2)-.75)),right=Math.min(SIZE-1,Math.ceil(Math.max(x0,x1,x2)+.75));
+      const low=Math.max(0,Math.floor(Math.min(y0,y1,y2)-.75)),high=Math.min(SIZE-1,Math.ceil(Math.max(y0,y1,y2)+.75));
+      for(let y=low;y<=high;y++)for(let x=left;x<=right;x++) {
+        const w0=((x1-x)*(y2-y)-(x2-x)*(y1-y))/area,w1=((x2-x)*(y0-y)-(x0-x)*(y2-y))/area,w2=1-w0-w1;
+        if(w0< -t0 || w1< -t1 || w2< -t2)continue;
+        p.set(w0*P[3*a]+w1*P[3*b]+w2*P[3*c],w0*P[3*a+1]+w1*P[3*b+1]+w2*P[3*c+1],w0*P[3*a+2]+w1*P[3*b+2]+w2*P[3*c+2]);
+        if(!measure(r,p,m))continue;
+        const o=4*(y*WIDE+half+x);
+        data[o]=Math.max(data[o],byte(.5-m.hole/SPAN));data[o+1]=Math.max(data[o+1],byte(.5-ladder(r,(x+.5)/SIZE,(y+.5)/SIZE)/SPAN));
+        if(m.hole<SPAN/2)data[o+2]=Math.max(data[o+2],byte(.5+m.band/BAND));
+      }
+    }
+    this.mask.value.needsUpdate=true;
+  }
+  reset(){this.items.length=0;this.current=null;if(this.mask.value.image.width>1){this.mask.value.dispose();this.mask.value=blank();}}
+  dispose(){this.mask.value.dispose();}
+  // Whether the hit lies in an opening, off the yarns left across it.
   containsHole(hit) {
-    if(!this.items.length)return false;
-    const p=this.hitPoint(hit,new Vector3());
-    return this.items.some(r=>{
-      const xy=coords(r,p);if(!xy||radius(r,...xy)>=.97)return false;
-      const [x,y]=xy,lo=r.ry*(-.59+.065*Math.sin(x/r.rx+r.seed)),hi=r.ry*(.51+.054*Math.cos(1.6*x/r.rx-r.seed));
-      return Math.min(Math.abs(y-lo),Math.abs(y-hi))>.00030;
-    });
+    const image=this.mask.value.image;if(image.width<2 || !hit.uv)return false;
+    const clamp=v=>Math.min(SIZE-1,Math.max(0,Math.floor(v*SIZE))),o=4*(clamp(hit.uv.y)*WIDE+(this.hitPoint(hit,offset).x>0?SIZE:0)+clamp(hit.uv.x));
+    return image.data[o]>127 && Math.abs(image.data[o+2]-127.5)*BAND/255>.0003;
   }
   reindex(layer) {
     const g=layer.mesh.geometry,original=layer.wholeIndex,index=g.index.array,rim=g.attributes.aRun;
@@ -102,21 +165,19 @@ export class StockingRuns {
     else {
       // Remove triangles wholly in the opening. Leave narrow strips at the
       // two surviving cross-yarns; the fragment silhouette resolves partial triangles.
-      const removed=new Uint8Array(original.length/3),p=new Vector3(),n=this.rest.count;
+      const removed=new Uint8Array(original.length/3),p=new Vector3(),n=this.rest.count,m={};
       for(const r of this.items){
-        const inside=new Uint8Array(n),yNorm=new Float32Array(n);
+        const inside=new Uint8Array(n),band=new Float32Array(n);
         for(let i=0;i<n;i++){
-          p.fromBufferAttribute(this.rest,i);const xy=coords(r,p);
-          if(!xy || Math.abs(xy[1])>r.ry*1.4 || Math.abs(xy[0])>r.rx*1.4)continue;
-          const dist=radius(r,...xy);inside[i]=Number(dist<.985);
-          if(Math.abs(dist-1)<.29)rim.array[i]=1;
-          yNorm[i]=xy[1]/r.ry;
+          if(!measure(r,p.fromBufferAttribute(this.rest,i),m))continue;
+          inside[i]=Number(m.hole< -.0025);band[i]=m.band;
+          if(Math.abs(m.hole)<.29*r.rx)rim.array[i]=1;
         }
         for(let k=0;k<original.length;k+=3){
           const a=original[k],b=original[k+1],c=original[k+2];
           if(!inside[a]||!inside[b]||!inside[c])continue;
-          const low=Math.min(yNorm[a],yNorm[b],yNorm[c]),high=Math.max(yNorm[a],yNorm[b],yNorm[c]);
-          if(high<-.71 || low>-.47 && high<.39 || low>.62)removed[k/3]=1;
+          const low=Math.min(band[a],band[b],band[c]),high=Math.max(band[a],band[b],band[c]);
+          if(high< -.004 || low>.004)removed[k/3]=1;
         }
       }
       let dst=0;
@@ -127,41 +188,47 @@ export class StockingRuns {
     }
     g.index.needsUpdate=rim.needsUpdate=true;
   }
+  // Into a material drawn with the pattern's uv (vMapUv). The loops per unit of pattern are the hosiery material's
+  // (uKnit); another material compiled with this shader reads the same.
   shader(shader) {
-    shader.uniforms.uRunTable=this.data;shader.uniforms.uRunCount=this.count;
-    shader.vertexShader=shader.vertexShader.replace('#include <common>','#include <common>\nattribute vec3 aKnitRest; varying vec3 vKnitRest;')
-      .replace('#include <begin_vertex>','#include <begin_vertex>\nvKnitRest=aKnitRest;');
+    this.knit=shader.uniforms.uKnit??this.knit;
+    shader.uniforms.uDamage=this.mask;shader.uniforms.uDamageKnit=this.knit;
+    shader.vertexShader=shader.vertexShader.replace('#include <common>','#include <common>\nattribute vec3 aKnitRest; varying float vKnitSide;')
+      .replace('#include <begin_vertex>','#include <begin_vertex>\nvKnitSide=aKnitRest.x;');
     shader.fragmentShader=shader.fragmentShader.replace('#include <common>',`#include <common>
-      uniform highp sampler2D uRunTable; uniform int uRunCount; varying vec3 vKnitRest;
-      float yarnLine(float phase, float width) {
-        float aa=max(.012,.5*fwidth(phase));
-        float dist=abs(fract(phase+.5)-.5);
-        return mix(1.-smoothstep(width-aa,width+aa,dist),2.*width,smoothstep(.2,.6,aa));
-      }`).replace('#include <alphatest_fragment>',`
-      for(int i=0;i<uRunCount;i++){
-        vec4 a=texelFetch(uRunTable,ivec2(0,i),0),b=texelFetch(uRunTable,ivec2(1,i),0),s=texelFetch(uRunTable,ivec2(2,i),0),tails=texelFetch(uRunTable,ivec2(3,i),0);
-        vec3 d=vKnitRest-a.xyz;float y=dot(d,s.xyz),rx=b.w,ry=s.w,seed=a.w;
-        if(vKnitRest.x*a.x<=0. || abs(dot(d,cross(b.xyz,s.xyz)))>.047 || y>tails.x+ry || y< -tails.y-ry)continue;
-        float yy=y/ry, x=dot(d,b.xyz)-rx*exp(-.45*abs(yy))*(.085*sin(2.3*yy+seed)+.045*sin(5.7*yy));
-        if(abs(x)>rx*1.4)continue;
-        float angle=atan(yy,x/rx), bound=1.+.048*sin(3.*angle+seed)+.036*sin(7.*angle-1.3*seed)+.018*sin(13.*angle+seed);
-        float sd=(length(vec2(x/rx,yy))-bound)*rx, aa=clamp(fwidth(sd),.00010,.0025);
-        float opening=1.-smoothstep(-aa,aa,sd);
-        float tail=clamp((abs(y)-.66*ry)/(y>0.?tails.x:tails.y),0.,1.);
-        float width=rx*mix(.89,.018,pow(tail,.77));
-        float run=(1.-smoothstep(width-.001,width+.001,abs(x)))*(1.-smoothstep(.82,1.,tail));
-        float warp=yarnLine(x/.00132+.11*sin(y*135.+seed),.09);
-        float weft=yarnLine(y/.0034+.06*sin(x*310.+seed),.055);
-        float yarn=max(warp,.28*weft);
-        diffuseColor.a*=mix(1.,.12+.88*yarn,run);
-        float stripe1=abs(y-ry*(-.59+.065*sin(x/rx+seed)));
-        float stripe2=abs(y-ry*(.51+.054*cos(x/rx*1.6-seed)));
-        float crossYarn=1.-smoothstep(.00016,.00038+aa*.26,min(stripe1,stripe2));
-        float selvage=(1.-smoothstep(.00022,.00115+aa,abs(sd)))*(.62+.38*yarnLine(y/.0015,.2));
-        diffuseColor.a=mix(diffuseColor.a,.39*crossYarn,opening);
-        diffuseColor.a=max(diffuseColor.a,.46*selvage);
-        diffuseColor.rgb*=1.+.28*run*yarn+.20*selvage;
-        diffuseColor.rgb+=vec3(.022)*selvage;
+      uniform sampler2D uDamage; uniform vec2 uDamageKnit; varying float vKnitSide;
+      float damageHash(float n) { return fract(sin(n*127.1)*43758.5453); }
+      // how much of a pixel px wide, d from its middle, a yarn of half-width w covers
+      float damageYarn(float d, float w, float px) { return clamp((min(d+.5*px,w)-max(d-.5*px,-w))/px,0.,1.); }`).replace('#include <alphatest_fragment>',`
+      {
+        vec4 damage=texture2D(uDamage,vec2(.5*(clamp(vMapUv.x,0.,1.)+step(0.,vKnitSide)),vMapUv.y));
+        if(damage.r+damage.g>.003) {
+          vec2 loop=vMapUv*uDamageKnit, id=floor(loop); // wales, courses
+          float coursePx=max(fwidth(loop.y),1e-4), seen=1.-smoothstep(.35,.7,max(fwidth(loop.x),coursePx));
+          float hole=(.5-damage.r)*${SPAN}, ladder=(.5-damage.g)*${SPAN};
+          float holePx=clamp(fwidth(damage.r)*${SPAN},1e-5,.004), ladderPx=clamp(fwidth(damage.g)*${SPAN},1e-5,.004);
+          // broken ends draw back unevenly: every course ends at its own place
+          float ragged=hole+seen*.0005*(damageHash(id.y+31.)-.5);
+          float opening=1.-smoothstep(-.5*holePx,.5*holePx,ragged);
+          float run=(1.-smoothstep(-.5*ladderPx,.5*ladderPx,ladder+seen*.0005*(damageHash(id.y+7.)-.5)))*(1.-opening);
+          // the yarn the damage released gathers in the knit beside it: a dense lip at the opening, a firm wale
+          // each side of a ladder, a slacker knit a little further out
+          float lip=1.-smoothstep(0.,.0014,max(ragged,0.)), selvage=1.-smoothstep(0.,.0008,max(ladder,0.));
+          float slack=1.-smoothstep(0.,.006,max(min(hole,ladder+.003),0.));
+          float gathered=1.+2.4*lip+1.1*selvage*(1.-lip)+.3*slack;
+          diffuseColor.a=1.-pow(1.-min(diffuseColor.a,.999),gathered);
+          // a ladder: no loops, the floats from one wale to the next, one each course
+          float course=abs(fract(loop.y)-.5);
+          float floats=mix(1.,damageYarn(course,.16,coursePx)/.32,seen);
+          diffuseColor.a=mix(diffuseColor.a,min(.42*diffuseColor.a*floats,.97),run);
+          // across the opening: the two yarns left, and loose ends reaching in from the edge along some courses
+          float bandPx=clamp(fwidth(damage.b)*${BAND},1e-5,.004);
+          float across=damageYarn(abs(damage.b-.5)*${BAND},.00012,bandPx);
+          float reach=.0003+.004*pow(damageHash(id.y+3.),14.);
+          float ends=seen*damageYarn(course,.13,coursePx)*smoothstep(-reach-.0004,-reach,ragged);
+          diffuseColor.a=mix(diffuseColor.a,max(.5*across,.42*ends),opening);
+          diffuseColor.rgb*=1.+.22*opening*max(across,ends)+.12*run*floats;
+        }
       }
       #include <alphatest_fragment>`);
   }

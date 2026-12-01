@@ -115,8 +115,9 @@ try {
         assert.ok(torn.damageFaces>0&&torn.draw<intact.draw,'A run must remove actual stocking triangles');
         assert.equal(torn.remoteTrianglesMissing,0,'Tearing one stocking also removed triangles from the other leg');
         const yarn=await evaluate('damageProbe.yarn('+JSON.stringify(id)+')');
-        assert.ok(yarn.open>225 && yarn.warpRange>45 && yarn.thread+35<yarn.open && yarn.near>yarn.far*1.45,
-          'A run needs an open centre, surviving cross-yarns and a narrowing ladder of longitudinal yarn. '+JSON.stringify(yarn));
+        assert.ok(yarn.open>225 && yarn.floatRange>45 && yarn.thread+35<yarn.open && yarn.near>yarn.far*1.45 && yarn.far>0 && yarn.edgeRough>.12,
+          'A run needs an open centre with a torn (uneven) edge, surviving cross-yarns and a narrowing ladder of floats. '+JSON.stringify(yarn));
+        console.log(id,'run',JSON.stringify(yarn));
       }else assert.ok(torn.openSeams>0,id+' must open a real side seam');
       const difference=await evaluate('damageProbe.changed('+JSON.stringify(id)+')');
       assert.ok(difference.holePixels>=8,id+': rendered material did not leave a persistent visible opening. '+JSON.stringify(difference));
@@ -193,28 +194,43 @@ function setupDamageProbe(){
   }
   window.damageProbe={
     yarn(id){
-      // Inspect the production yarn shader in material coordinates, independently
-      // of leg lighting, original skin colour and the angle of the test camera.
-      const runs=layer(id).runs,r=runs.current??runs.items[0],gl=l.renderer,W=340,H=630;
-      const w=.084,h=2.45*(r.ry+Math.max(r.top,r.bottom));
-      const geometry=new T.PlaneGeometry(w,h),pos=geometry.attributes.position,rest=new Float32Array(3*pos.count);
-      // the run's own frame (stocking-runs.js): t across the wales, s along the run (vertical on a leg)
-      for(let i=0;i<pos.count;i++){const x=pos.getX(i),y=pos.getY(i);rest.set([0,1,2].map(k=>r.c.getComponent(k)+x*r.t.getComponent(k)+y*r.s.getComponent(k)),3*i);}
-      geometry.setAttribute('aKnitRest',new T.BufferAttribute(rest,3));
-      const material=new T.MeshBasicMaterial({color:0,transparent:true,opacity:.8,alphaTest:.01,toneMapped:false});
-      material.onBeforeCompile=shader=>runs.shader(shader);
-      const scene=new T.Scene();scene.add(new T.Mesh(geometry,material));
+      // Inspect the production damage shader on the stocking's own pattern, laid flat in the run's frame (t across
+      // the wales, s along them: stocking-runs.js), independently of leg lighting, skin colour and the test camera.
+      // Fabric draws dark, an opening white.
+      const g=layer(id),runs=g.runs,r=runs.current??runs.items[0],gl=l.renderer,source=g.mesh.geometry;
+      const w=.084,h=2.45*(r.ry+Math.max(r.top,r.bottom)),px=Math.max(.00012,h/4096),W=Math.ceil(w/px),H=Math.ceil(h/px);
+      const geometry=new T.BufferGeometry();for(const name of ['position','uv','aKnitRest'])geometry.setAttribute(name,source.attributes[name]);
+      geometry.setIndex(new T.BufferAttribute(g.wholeIndex,1));
+      const white=new T.DataTexture(new Uint8Array([255,255,255,255]),1,1);white.needsUpdate=true;
+      const material=new T.MeshBasicMaterial({color:0,map:white,transparent:true,opacity:.8,alphaTest:.01,toneMapped:false,side:T.DoubleSide});
+      material.onBeforeCompile=shader=>{
+        runs.shader(shader);Object.assign(shader.uniforms,{uRunC:{value:r.c},uRunT:{value:r.t},uRunS:{value:r.s}});
+        shader.vertexShader=shader.vertexShader.replace('#include <common>','#include <common>\nuniform vec3 uRunC,uRunT,uRunS;')
+          .replace('#include <project_vertex>',`vec3 rel=aKnitRest-uRunC;float deep=dot(rel,cross(uRunT,uRunS));
+            transformed=vec3(dot(rel,uRunT),dot(rel,uRunS),aKnitRest.x*uRunC.x<=0.||abs(deep)>.047?-5.:deep);\n#include <project_vertex>`);
+      };
+      const mesh=new T.Mesh(geometry,material);mesh.frustumCulled=false;
+      const scene=new T.Scene();scene.add(mesh);
       const camera=new T.OrthographicCamera(-w/2,w/2,h/2,-h/2,.01,2);camera.position.z=1;
       const rt=new T.WebGLRenderTarget(W,H),bytes=new Uint8Array(4*W*H),old=gl.getRenderTarget(),color=gl.getClearColor(new T.Color()),alpha=gl.getClearAlpha();
       try{gl.setRenderTarget(rt);gl.setClearColor(0xffffff,1);gl.clear();gl.render(scene,camera);gl.readRenderTargetPixels(rt,0,0,W,H,bytes);}
-      finally{gl.setRenderTarget(old);gl.setClearColor(color,alpha);rt.dispose();material.dispose();geometry.dispose();}
-      const read=(x,y)=>bytes[4*(Math.floor((y/h+.5)*H)*W+Math.floor((x/w+.5)*W))];
-      const width=y=>{let n=0;for(let x=-w*.44;x<w*.44;x+=w/W)if(read(x,y)>115)n++;return n;};
-      const tail=.66*r.ry+.20*r.top,far=.66*r.ry+.74*r.top;
-      const band=[];for(let x=-.004;x<=.004;x+=w/W)band.push(read(x,tail));
-      const crossing=r.ry*(-.59+.065*Math.sin(r.seed));
-      return {open:read(0,0),thread:Math.min(read(0,crossing),read(0,crossing-.0002),read(0,crossing+.0002)),
-        near:width(tail),far:width(far),warpRange:Math.max(...band)-Math.min(...band)};
+      finally{gl.setRenderTarget(old);gl.setClearColor(color,alpha);rt.dispose();material.dispose();white.dispose();geometry.dispose();}
+      const read=(x,y)=>bytes[4*(Math.min(H-1,Math.max(0,Math.floor((y/h+.5)*H)))*W+Math.min(W-1,Math.max(0,Math.floor((x/w+.5)*W))))];
+      // a ladder at height y: its open pixels in the row that shows most of them (a row can lie along a float), and their
+      // middle. Short of the sides, where the leg turns away from the frame and the picture is empty.
+      const across=y=>{let best={n:0,x:0};for(let dy=-.0006;dy<=.0006;dy+=px){let n=0,sum=0;for(let x=-w*.36;x<w*.36;x+=px)if(read(x,y+dy)>115){n++;sum+=x;}if(n>best.n)best={n,x:sum/n};}return best;};
+      const tail=.66*r.ry+.20*r.top,near=across(tail),far=across(.66*r.ry+.74*r.top);
+      const along=[];for(let y=tail-.0015;y<=tail+.0015;y+=px)along.push(read(near.x,y));
+      // the yarn left across the opening, where it passes the run's own axis
+      const crossing=r.ry*(-.59+.065*Math.sin(r.seed));let thread=255;for(let y=crossing-.0006;y<=crossing+.0006;y+=px)thread=Math.min(thread,read(0,y));
+      // the torn edge, on both sides of the opening: how far it strays (mm, rms) from itself smoothed over 13 degrees
+      const edge=[];
+      for(const side of [0,Math.PI]){
+        const radii=[];
+        for(let deg=-36;deg<=36;deg++){const a=side+deg*Math.PI/180;let d=.002;while(d<.05&&read(d*Math.cos(a),d*Math.sin(a))>115)d+=px;radii.push(1000*d);}
+        for(let i=6;i<radii.length-6;i++){let mean=0;for(let k=-6;k<=6;k++)mean+=radii[i+k]/13;edge.push(radii[i]-mean);}
+      }
+      return {open:read(0,0),thread,near:near.n,far:far.n,floatRange:Math.max(...along)-Math.min(...along),edgeRough:+Math.sqrt(edge.reduce((a,v)=>a+v*v,0)/edge.length).toFixed(3)};
     },
     target(id,rim=false){
       const g=layer(id),P=g.pos,r=canvas.getBoundingClientRect(),v=V(),pt=V(),height=g.tops[0]-(g.hose?.28:.059);
