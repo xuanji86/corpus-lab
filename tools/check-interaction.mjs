@@ -339,13 +339,13 @@ async function legwearTrial(evaluate,call,hz,style) {
   await evaluate('document.querySelector("[data-tab=lowerWear]").click(); document.querySelector("#briefChoices [data-v=sport-briefs]").click(); document.querySelector("#hoseChoices [data-v=sheer-stockings]").click(); document.querySelector("#closePanel").click(); document.querySelector("#toolPinch").click(); document.querySelector("[data-frame=lower]").click();surfaceFrame();__lab.tick(4,1/60)');
   await evaluate('('+setupLegwearProbe.toString()+')()');
   const actualDyes=await evaluate(`(() => {
-    const hose=__lab.legwear.get('sheer-stockings'), input=document.querySelector('#hoseDensity');
-    input.value='.20';input.dispatchEvent(new Event('input',{bubbles:true}));const low=hose.density.value;
-    input.value='.80';input.dispatchEvent(new Event('input',{bubbles:true}));const high=hose.density.value;
-    input.value='.65';input.dispatchEvent(new Event('input',{bubbles:true}));
+    const hose=__lab.legwear.get('sheer-stockings'), input=document.querySelector('#hoseDenier');
+    input.value='10';input.dispatchEvent(new Event('input',{bubbles:true}));const low=hose.density.value;
+    input.value='60';input.dispatchEvent(new Event('input',{bubbles:true}));const high=hose.density.value;
+    input.value='20';input.dispatchEvent(new Event('input',{bubbles:true}));
     return {low,high,hasAlpha:hose.mesh.material.transparent};
   })()`);
-  assert.ok(actualDyes.hasAlpha && actualDyes.high>actualDyes.low,'Stocking density must change the actual sheer material.');
+  assert.ok(actualDyes.hasAlpha && actualDyes.high>actualDyes.low,'The stocking\'s denier must change the actual sheer material.');
 
   for(const id of ['briefs','hosiery']) {
     const group=id==='briefs'?'briefChoices':'hoseChoices',choice=id==='briefs'?'sport-briefs':'sheer-stockings';

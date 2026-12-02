@@ -7,7 +7,7 @@ import {getLegCollider} from './bra.js';
 import {FINISH,textile} from './braView.js';
 import {splitBriefSeams,refinedSeams} from './legwear-tear.js';
 import {HosieryPressure,BriefPressure,releasePressure} from './hosiery-pressure.js';
-import {makeHosieryMaterial,knitScale,restretch} from './hosiery-material.js';
+import {makeHosieryMaterial,knitScale,restretch,DENIER} from './hosiery-material.js';
 import {fabricShader,fabricDefines} from './fabric-detail.js';
 
 const LOOP=[.001,.0008]; // metres per wale and per course of the briefs' jersey
@@ -295,7 +295,7 @@ export class Legwear {
     if(this.pantyhose)this.mesh.renderOrder=1;
     this.mesh.castShadow=!this.hose;this.mesh.receiveShadow=true;this.mesh.frustumCulled=false;
     this.dir=new THREE.Vector3();this.hand=new THREE.Vector3();this.localStart=new THREE.Vector3();this.worldStart=new THREE.Vector3();this.tmp=new THREE.Vector3();
-    this.setOpacity(.45);this.fineRest=fit.fineRest;this.finePos.set(this.fineRest);
+    this.setDenier(20);this.fineRest=fit.fineRest;this.finePos.set(this.fineRest);
     this.worn=this.rest.slice();this.fineWorn=this.fineRest.slice();
     if(this.hose){this.runs=new StockingRuns(this);this.pulls=[];this.pull=null;} // pulls: each tearing pull's steps, for undoTear
     this.restSeed=this.seed.slice();this.wornSeed=this.seed.slice();this.fineWornSeed=this.fineSeed.slice();this.sections=new Map();
@@ -396,7 +396,11 @@ export class Legwear {
     }
   }
   setColor(color) {this.mesh.material.color.set(color==='print'?'#ffffff':color);}
-  setOpacity(value) {this.opacity=THREE.MathUtils.clamp(value,0,1);this.density.value=.30+2.75*this.opacity*this.opacity;}
+  // The yarn's thickness, in denier: how dense the knit reads, how far a pull must go to break it (tearReach) and how
+  // far a break opens and runs (StockingRuns.open).
+  setDenier(value) {this.denier=value;this.density.value=value/DENIER;}
+  // how much further than a 20 D knit a pull goes before this one breaks
+  tearReach() {return THREE.MathUtils.clamp(.8+.01*this.denier,.85,1.6);}
   setStrainVisible(on) {this.strainUniform.value=on?1:0;}
   setVisible(on) {if(!on)this.redress();this.mesh.visible=on;}
   applyCuffPressure(skin,healthy) {
@@ -624,8 +628,8 @@ export class Legwear {
       return (p[a]-p[b])**2+(p[a+1]-p[b+1])**2+(p[a+2]-p[b+2])**2>(1.12*e.length)**2;
     }))return;
     if(this.hose){
-      const limit=this.startedAtRim?.105:.155;
-      if(len>limit && (!this.lastTear || len>this.lastTear+.065) && this.tearHose())this.lastTear=len;
+      const reach=this.tearReach(),limit=(this.startedAtRim?.105:.155)*reach;
+      if(len>limit && (!this.lastTear || len>this.lastTear+.065*reach) && this.tearHose())this.lastTear=len;
     }else if(this.seams.length && this.state!=='detached'){
       if(this.state==='worn' && len>.184)this.openSide(Math.sign(this.worn[3*this.grabVertex])||1);
       if(this.state==='torn' && len>(this.grabState==='torn'?.19:.288))this.detach();

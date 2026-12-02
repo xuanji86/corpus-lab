@@ -7,6 +7,8 @@
 //   R  the opening: the loops are broken and their yarn is gone. Its edge is torn, not drawn: uneven at every scale
 //   G  the ladder: the wales released above and below the opening; the floats between their neighbours remain
 //   B  the band between the two yarns left across the opening (they lie on its edges)
+// A piece the openings cut off from the rest, lying on one side of the leg, has nothing to hold it and is gone
+// (detach): its texels read as opening without yarns, its triangles are not drawn.
 // The shader reads the fields and draws what is finer than a texel itself, loop by loop: ragged ends, the floats
 // of a ladder, the yarn gathered beside an edge, the shadow of the edge on the skin. The opening also removes real
 // triangles.
@@ -17,6 +19,10 @@ import {BufferAttribute,DataTexture,LinearFilter,RGBAFormat,UnsignedByteType,Vec
 
 // metres: across the opening's and the ladder's field, across the band's field
 const SPAN=.012,BAND=.006;
+// metres outside an opening's edge where the loops no longer hold: a bridge of knit narrower than twice this parts.
+// And how one-sided a cut-off piece must lie to come away (|sum of its triangles' normals| / its area: 1 flat, .64 half
+// round a leg, 0 all round it).
+const FRAY=.0015,LOOSE=.5;
 // lazy: 1024 texels a side (about .9 mm on the stockings and the pantyhose); size it from knitScale for a pattern laid out much larger.
 const SIZE=1024,WIDE=2*SIZE;
 
@@ -94,6 +100,8 @@ export class StockingRuns {
     layer.src.forEach((v,i)=>{const k=3*v;this.rest.setXYZ(i,...layer.fineWorn.subarray(k,k+3));});
     layer.mesh.geometry.setAttribute('aKnitRest',this.rest);
     this.side=new BufferAttribute(new Float32Array(layer.src.length),1);layer.mesh.geometry.setAttribute('aKnitSide',this.side);
+    // per vertex of the knit (a drawn vertex's is layer.src): within FRAY of an opening; of a piece that came away
+    this.broken=new Uint8Array(layer.finePos.length/3);this.gone=new Uint8Array(this.broken.length);
   }
   // Each drawn vertex's leg, once the layer has measured its sides (after this is constructed).
   sides(layer) {
@@ -119,22 +127,95 @@ export class StockingRuns {
   wale(layer) {return this.current?this.current.s:runFrame(layer,this.aim,layer.dir).s;}
   open(layer) {
     let r=this.current;const made=!r,before=r&&{rx:r.rx,ry:r.ry,top:r.top,bottom:r.bottom};
+    // The yarn's thickness (20 D: 1 and 1): a finer knit opens a little wider and its wales run much further; a heavy
+    // one barely ladders.
+    const clamp=(v,lo,hi)=>Math.min(hi,Math.max(lo,v)),wide=clamp(1.08-.004*layer.denier,.76,1.06),far=clamp(1.3-.015*layer.denier,.25,1.25);
     if(!r) {
-      r={c:this.aim.clone(),...runFrame(layer,this.aim,layer.dir,this.sides(layer)),rx:.012,ry:.020,top:.067,bottom:.076,seed:(this.items.length+1)*2.39996};
+      r={c:this.aim.clone(),...runFrame(layer,this.aim,layer.dir,this.sides(layer)),rx:.012*wide,ry:.020*wide,top:.067*far,bottom:.076*far,seed:(this.items.length+1)*2.39996};
       this.items.push(r);this.current=r;
     }else{
-      r.rx=Math.min(.033,r.rx+.0038);r.ry=Math.min(.058,r.ry+.007);
-      r.top=Math.min(.22,r.top+.025);r.bottom=Math.min(.24,r.bottom+.029);
+      r.rx=Math.min(.033*wide,r.rx+.0038*wide);r.ry=Math.min(.058*wide,r.ry+.007*wide);
+      r.top=Math.min(.22*far,r.top+.025*far);r.bottom=Math.min(.24*far,r.bottom+.029*far);
     }
-    return {run:r,made,before,texels:this.paint(layer,r)};
+    const texels=this.paint(layer,r),fresh=this.stale?this.items:[r];this.stale=false;
+    return {run:r,made,before,texels,loose:this.detach(layer,fresh)};
+  }
+  // The pieces runs `fresh` (opened or grown since the last call) have cut off. The knit's whole loops (FRAY clear of
+  // every opening) fall into pieces; one that is only part of what was joined before any damage, and lies on one side
+  // of the leg (LOOSE), comes away with the frayed loops round it: its vertices are marked gone, its texels become
+  // opening. A piece that still goes round the leg (a band, the foot) stays on. Returns what restore() needs, null
+  // when nothing came away.
+  // lazy: the cloth and its pressure on the skin keep the lost piece (only the drawn knit and the pick lose it), and it
+  // vanishes at once; drop its coarse faces and let a scrap of it fall when that shows.
+  detach(layer,fresh) {
+    const n=this.rest.count,P=this.rest.array,I=layer.wholeIndex,src=layer.src,S=this.sides(layer),broken=this.broken,gone=this.gone,N=broken.length,p=new Vector3(),m={};
+    for(const r of fresh)for(let i=0;i<n;i++)if(!broken[src[i]]&&measure(r,p.fromBufferAttribute(this.rest,i),S[i],m)&&m.hole<FRAY)broken[src[i]]=1;
+    const pieces=held=>{
+      const root=new Int32Array(N);for(let v=0;v<N;v++)root[v]=v;
+      const find=v=>{while(root[v]!==v)v=root[v]=root[root[v]];return v;},join=(a,b)=>{if(held(a)&&held(b))root[find(a)]=find(b);};
+      for(let k=0;k<I.length;k+=3){const a=src[I[k]],b=src[I[k+1]],c=src[I[k+2]];join(a,b);join(b,c);join(c,a);}
+      for(let v=0;v<N;v++)root[v]=find(v);
+      return root;
+    };
+    this.joined??=pieces(()=>true);
+    const whole=v=>!broken[v]&&!gone[v],root=pieces(whole),joined=this.joined;
+    // per piece: its triangles' doubled area and the sum of their normals; how many whole vertices it and what it was joined with have
+    const area=new Float64Array(N),sum=new Float64Array(3*N),count=new Int32Array(N),total=new Int32Array(N);
+    for(let v=0;v<N;v++)if(whole(v)){count[root[v]]++;total[joined[v]]++;}
+    for(let k=0;k<I.length;k+=3){
+      const i=I[k],j=I[k+1],l=I[k+2],a=src[i],b=src[j],c=src[l];if(!whole(a)||!whole(b)||!whole(c))continue;
+      const ux=P[3*j]-P[3*i],uy=P[3*j+1]-P[3*i+1],uz=P[3*j+2]-P[3*i+2],vx=P[3*l]-P[3*i],vy=P[3*l+1]-P[3*i+1],vz=P[3*l+2]-P[3*i+2];
+      const x=uy*vz-uz*vy,y=uz*vx-ux*vz,z=ux*vy-uy*vx,o=3*root[a];
+      area[root[a]]+=Math.hypot(x,y,z);sum[o]+=x;sum[o+1]+=y;sum[o+2]+=z;
+    }
+    const lost=new Uint8Array(N);let any=false;
+    for(let v=0;v<N;v++){
+      if(!whole(v))continue;
+      const r=root[v];if(count[r]===total[joined[v]] || area[r]>0&&Math.hypot(sum[3*r],sum[3*r+1],sum[3*r+2])<=LOOSE*area[r])continue;
+      lost[v]=1;any=true;
+    }
+    if(!any)return null;
+    // the frayed loops round a lost piece go with it, unless a piece that stays holds them
+    const kept=new Uint8Array(N);
+    for(let k=0;k<I.length;k+=3){const a=src[I[k]],b=src[I[k+1]],c=src[I[k+2]];if(whole(a)&&!lost[a] || whole(b)&&!lost[b] || whole(c)&&!lost[c])kept[a]=kept[b]=kept[c]=1;}
+    for(let grew=true,pass=0;grew&&pass<64;pass++){
+      grew=false;
+      for(let k=0;k<I.length;k+=3){
+        const a=src[I[k]],b=src[I[k+1]],c=src[I[k+2]];if(!lost[a]&&!lost[b]&&!lost[c])continue;
+        for(const v of [a,b,c])if(!lost[v]&&!kept[v]&&broken[v]&&!gone[v]){lost[v]=1;grew=true;}
+      }
+    }
+    const before=gone.slice();for(let v=0;v<N;v++)if(lost[v])gone[v]=1;
+    // its texels: every one nearest a lost vertex of its triangle
+    const data=this.mask.value.image.data,uv=layer.mesh.geometry.attributes.uv.array,at=[],was=[];
+    for(let f=0;f<I.length;f+=3) {
+      const a=I[f],b=I[f+1],c=I[f+2],la=lost[src[a]],lb=lost[src[b]],lc=lost[src[c]];if(!la&&!lb&&!lc)continue;
+      const x0=uv[2*a]*SIZE-.5,y0=uv[2*a+1]*SIZE-.5,x1=uv[2*b]*SIZE-.5,y1=uv[2*b+1]*SIZE-.5,x2=uv[2*c]*SIZE-.5,y2=uv[2*c+1]*SIZE-.5;
+      const det=(x1-x0)*(y2-y0)-(x2-x0)*(y1-y0);if(Math.abs(det)<1e-9)continue;
+      const reach=.75/Math.abs(det),t0=reach*Math.hypot(x2-x1,y2-y1),t1=reach*Math.hypot(x0-x2,y0-y2),t2=reach*Math.hypot(x1-x0,y1-y0);
+      const west=Math.max(0,Math.floor(Math.min(x0,x1,x2)-.75)),east=Math.min(SIZE-1,Math.ceil(Math.max(x0,x1,x2)+.75));
+      const south=Math.max(0,Math.floor(Math.min(y0,y1,y2)-.75)),north=Math.min(SIZE-1,Math.ceil(Math.max(y0,y1,y2)+.75));
+      for(let y=south;y<=north;y++)for(let x=west;x<=east;x++) {
+        const w0=((x1-x)*(y2-y)-(x2-x)*(y1-y))/det,w1=((x2-x)*(y0-y)-(x0-x)*(y2-y))/det,w2=1-w0-w1;
+        if(w0< -t0 || w1< -t1 || w2< -t2 || !(w0>=w1&&w0>=w2?la:w1>=w2?lb:lc))continue;
+        const o=4*(y*WIDE+(w0*S[a]+w1*S[b]+w2*S[c]>0?SIZE:0)+x);
+        if(data[o]===255&&data[o+2]===255)continue;
+        at.push(o);was.push(data[o],data[o+2]);data[o]=data[o+2]=255;
+      }
+    }
+    this.mask.value.needsUpdate=true;
+    return {gone:before,at,was};
   }
   // Take back what open() returned (the latest one still standing): the run as it was, the mask's texels as they were.
   restore(step) {
     if(step.made)this.items.pop();else Object.assign(step.run,step.before);
     this.current=null;
     const t=step.texels,data=this.mask.value.image.data;
+    if(step.loose){const {gone,at,was}=step.loose;this.gone=gone;for(let i=0;i<at.length;i++){data[at[i]]=was[2*i];data[at[i]+2]=was[2*i+1];}}
     for(let y=0;y<t.height;y++)data.set(t.data.subarray(4*y*t.width,4*(y+1)*t.width),4*((t.y+y)*WIDE+t.x));
     this.mask.value.needsUpdate=true;
+    // the loops the standing runs fray, again: the run taken back had its share
+    this.broken.fill(0);this.stale=true;
   }
   // Run r into the mask: every texel under the pattern's triangles within its reach takes the larger of what it
   // holds and r's fields at its own place in the knit. Damage only grows. Returns the texels it could touch as they
@@ -176,7 +257,7 @@ export class StockingRuns {
     this.mask.value.needsUpdate=true;
     return {x:half+left,y:low,width,height,data:kept};
   }
-  reset(){this.items.length=0;this.current=null;if(this.mask.value.image.width>1){this.mask.value.dispose();this.mask.value=blank();}}
+  reset(){this.items.length=0;this.current=null;this.broken.fill(0);this.gone.fill(0);this.stale=false;if(this.mask.value.image.width>1){this.mask.value.dispose();this.mask.value=blank();}}
   dispose(){this.mask.value.dispose();}
   // Whether the hit lies in an opening, off the yarns left across it.
   containsHole(hit) {
@@ -192,7 +273,8 @@ export class StockingRuns {
     else {
       // Remove triangles wholly in the opening. Leave narrow strips at the
       // two surviving cross-yarns; the fragment silhouette resolves partial triangles.
-      const removed=new Uint8Array(original.length/3),p=new Vector3(),n=this.rest.count,m={},S=this.sides(layer);
+      const removed=new Uint8Array(original.length/3),p=new Vector3(),n=this.rest.count,m={},S=this.sides(layer),gone=this.gone,src=layer.src;
+      for(let k=0;k<original.length;k+=3)if(gone[src[original[k]]]&&gone[src[original[k+1]]]&&gone[src[original[k+2]]])removed[k/3]=1;
       for(const r of this.items){
         const inside=new Uint8Array(n),band=new Float32Array(n);
         for(let i=0;i<n;i++){

@@ -44,7 +44,7 @@ params.legs = Object.fromEntries(LEG_KEYS.map(k => [k, 0])); // lower-body slide
 export const legwear = new Map();
 export const lowerSelection = { briefs:'sport-briefs', hosiery:'sheer-stockings', belt:null };
 export const lowerDyes = new Map([['sport-briefs','#23494d'],['sheer-stockings','#22252a']]);
-let hoseDensity=.65;
+let hoseDenier=20;
 export const hoseLook = { pattern:'none', gloss:.5 };
 const sheerLayers = new THREE.Group();
 sheerLayers.matrixAutoUpdate = false; scene.add(sheerLayers);
@@ -198,7 +198,7 @@ function fitLower(id) {
     softboxShadow(key, layer.mesh.material);
   }
   layer.setColor(lowerDyes.get(id) ?? 'print'); layer.setStrainVisible(showStrain);
-  if (layer.hose) layer.setOpacity(hoseDensity);
+  if (layer.hose) layer.setDenier(hoseDenier);
   if (layer.hose) setHosieryLook(layer, hoseLook);
   layer.setVisible(true);
   if(layer.hose || layer.briefs){syncHosePressure(layer);layer.update();}
@@ -1079,9 +1079,10 @@ export function setLegOpeningMarks(on) {
   for(const layer of legwear.values())if(layer.briefs){syncHosePressure(layer);layer.update();}
   invalidate();
 }
-export function setHoseDensity(value) {
-  hoseDensity=value;
-  for (const layer of legwear.values()) if (layer.hose) layer.setOpacity(hoseDensity);
+// The hosiery's yarn, in denier (Legwear.setDenier).
+export function setHoseDenier(value) {
+  hoseDenier=value;
+  for (const layer of legwear.values()) if (layer.hose) layer.setDenier(hoseDenier);
   invalidate();
 }
 // key: 'pattern' (a HOSE_PATTERNS id) or 'gloss' (0..1).

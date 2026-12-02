@@ -1,7 +1,7 @@
 // Sheer knit hosiery: a thin layer of nylon loops over the skin.
 //
 // Optical depth. The texture alpha a0 is one layer's coverage seen face-on, so
-// its optical depth is -ln(1 - a0); the density slider scales it. A line of
+// its optical depth is -ln(1 - a0); the yarn's thickness (denier) scales it. A line of
 // sight through the layer at angle θ to the normal crosses 1/cosθ as much yarn,
 // so the coverage seen is 1 - exp(-τ / cosθ): sheer where the leg faces the
 // camera, dense toward the silhouette. The 1/cosθ path averages π/2 across a
@@ -42,7 +42,9 @@ export const HOSE_PATTERNS = {
   large: { net: 1, cells: 22, yarn: .0005, ply: 11 },
   lace: { net: 2, cells: 200, yarn: .00006, ply: 0 },
 };
-const CALF = .36, DENSITY = .30 + 2.75 * .65 * .65; // circumference of a square cell; the density the yarn widths are given at
+// Denier per unit of density (uDensity): the plain knit's texture is a 13.7 D layer.
+export const DENIER = 20 / (.30 + 2.75 * .65 * .65);
+const CALF = .36, DENSITY = 20 / DENIER; // circumference of a square cell; the density (20 D) the yarn widths are given at
 // The pattern starts below the welt each asset's texture draws (lace top, waistband): the texture v
 // where it turns plain, and a second v for the u range of a panel whose band was laid out lower
 // (the pantyhose's centre panel).

@@ -4,7 +4,8 @@
 // Patterns (fishnet, lace) and gloss: every pattern compiles on both hosiery types, the plain
 // knit renders exactly as it did before patterns existed (on the calves and on the feet), the nets open the leg in order of
 // mesh size, gloss raises the highlight, cells widen with the leg, a run still tears through
-// a pattern, and a patterned stocking still renders only on demand.
+// a pattern, a patterned stocking still renders only on demand, a patch of knit cut off by openings comes away
+// (and comes back when the opening is taken back), and the yarn's thickness sets how the knit tears.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -171,6 +172,45 @@ try {
     return out;
   })()`);
 
+  // Pieces the openings cut off (StockingRuns.detach), and the yarn's thickness. Eight openings round a patch on the
+  // front of a thigh free it with the last one, and it is gone; that opening taken back brings it back, to the texel.
+  // Openings all the way round the leg leave both parts on: each still goes round the leg. A heavier knit opens
+  // smaller, runs less far and takes a longer pull to break.
+  const cut = await evaluate(`(() => {
+    const P = hoseProbe; P.pick('hoseChoices', 'sheer-stockings'); P.pick('hosePattern', 'none');
+    const g = P.layer(), R = g.runs, A = R.rest, S = R.sides(g), T = __lab.THREE, count = a => a.reduce((s, v) => s + v, 0), up = new T.Vector3(0, 1, 0);
+    let top = -Infinity, topAt = 0, lowAt = 0; for (let i = 0; i < A.count; i++) if (S[i] < 0) { if (A.getY(i) > top) { top = A.getY(i); topAt = i; } if (A.getY(i) < A.getY(lowAt) || S[lowAt] >= 0) lowAt = i; }
+    // the leg's axis at height y and the knit's vertex furthest from it toward (x, z)
+    const ring = y => { let x = 0, z = 0, n = 0; const at = []; for (let i = 0; i < A.count; i++) if (S[i] < 0 && Math.abs(A.getY(i) - y) < .008) { x += A.getX(i); z += A.getZ(i); n++; at.push(i); }
+      x /= n; z /= n; return { x, z, toward: (dx, dz) => at.reduce((b, i) => (A.getX(i) - x) * dx + (A.getZ(i) - z) * dz > (A.getX(b) - x) * dx + (A.getZ(b) - z) * dz ? i : b) }; };
+    const open = (p, axis, times) => { g.dir = new T.Vector3(p.x - axis.x, 0, p.z - axis.z).normalize(); R.aim.copy(p); R.current = null; const steps = []; for (let k = 0; k < times; k++) steps.push(R.open(g)); return steps; };
+    const out = { lost: [] }, y = top - .14, thigh = ring(y), c = thigh.toward(0, 1), centre = new T.Vector3().fromBufferAttribute(A, c);
+    const across = new T.Vector3().crossVectors(up, new T.Vector3(centre.x - thigh.x, 0, centre.z - thigh.z).normalize());
+    let last, mask;
+    for (let k = 0; k < 8; k++) {
+      if (k === 7) mask = R.mask.value.image.data.slice();
+      const a = k * Math.PI / 4; last = open(centre.clone().addScaledVector(across, .027 * Math.cos(a)).addScaledVector(up, .038 * Math.sin(a)), thigh, 2);
+      out.lost.push(count(R.gone));
+    }
+    out.vertices = R.gone.length; out.centreGone = R.gone[g.src[c]]; out.endsGone = R.gone[g.src[topAt]] + R.gone[g.src[lowAt]];
+    const whole = g.mesh.geometry.drawRange.count; g.drawRemainingFaces(); out.dropped = whole - g.mesh.geometry.drawRange.count;
+    for (const s of last.reverse()) R.restore(s);
+    out.back = count(R.gone); const data = R.mask.value.image.data; out.maskBack = 0; for (let i = 0; i < data.length; i++) if (data[i] !== mask[i]) out.maskBack++;
+    // all the way round, lower on the thigh
+    R.reset(); const low = ring(y - .10); out.round = { cut: 0 };
+    for (let k = 0; k < 20; k++) { const a = k * Math.PI / 10; open(new T.Vector3().fromBufferAttribute(A, low.toward(Math.cos(a), Math.sin(a))), low, 3); }
+    for (let k = 0; k < 90; k++) { const a = k * Math.PI / 45, v = g.src[low.toward(Math.cos(a), Math.sin(a))]; if (R.broken[v] || R.gone[v]) out.round.cut++; }
+    out.round.lost = count(R.gone); out.round.endsGone = R.gone[g.src[topAt]] + R.gone[g.src[lowAt]];
+    // thickness
+    R.reset(); const denier = g.denier, at = new T.Vector3().fromBufferAttribute(A, c);
+    g.setDenier(5); const fine = { ...open(at, thigh, 1)[0].run, reach: g.tearReach(), density: g.density.value }; R.reset();
+    g.setDenier(80); const heavy = { ...open(at, thigh, 1)[0].run, reach: g.tearReach(), density: g.density.value }; R.reset();
+    g.setDenier(denier); g.drawRemainingFaces();
+    out.fine = { rx: fine.rx, top: fine.top, reach: fine.reach, density: fine.density }; out.heavy = { rx: heavy.rx, top: heavy.top, reach: heavy.reach, density: heavy.density };
+    P.pick('hoseChoices', 'sheer-stockings');
+    return out;
+  })()`);
+
   // On-demand rendering: idle frames draw nothing, with or without a pattern; a change draws again.
   const idle = await evaluate(`(async () => {
     const info = __lab.renderer.info.render, frames = n => new Promise(r => { const f = () => --n ? requestAnimationFrame(f) : r(); requestAnimationFrame(f); }), out = {};
@@ -218,6 +258,12 @@ try {
   for (const [p, r] of Object.entries(runs)) assert.ok(r.opened && r.faces > 0 && r.drawn && r.changed > 50 && r.runnable && r.error === 0, `${p}: a run must open real triangles through the pattern. ` + JSON.stringify(r));
   for (const [p, r] of Object.entries(idle)) assert.ok(r.still === 0 && r.poked > 0, `${p}: an idle patterned stocking must not redraw every frame (and a change must redraw). ` + JSON.stringify(r));
   assert.ok(carried.net === 1 && carried.tube, 'A rebuilt figure must keep the chosen pattern');
+  assert.ok(cut.lost.slice(0, 7).every(n => n === 0) && cut.lost[7] > 20 && cut.centreGone === 1, 'A patch of knit ringed by openings must come away with the opening that closes the ring, not before. ' + JSON.stringify(cut.lost));
+  assert.ok(cut.lost[7] < .05 * cut.vertices && cut.endsGone === 0 && cut.dropped > 0, 'Only the patch comes away (its triangles are no longer drawn); the welt and the foot stay on. ' + JSON.stringify(cut));
+  assert.ok(cut.back === 0 && cut.maskBack === 0, 'Taking back the opening that freed a patch brings the patch back, to the texel. ' + JSON.stringify({ back: cut.back, maskBack: cut.maskBack }));
+  assert.ok(cut.round.cut === 90 && cut.round.endsGone === 0 && cut.round.lost < .05 * cut.vertices, 'Openings all the way round a leg leave both parts on: each still goes round the leg. ' + JSON.stringify(cut.round));
+  assert.ok(cut.heavy.rx < cut.fine.rx && cut.heavy.top < .5 * cut.fine.top && cut.heavy.reach > 1.3 * cut.fine.reach && cut.heavy.density > 10 * cut.fine.density,
+    'An 80 D knit must open smaller, run less far, take a longer pull and read denser than a 5 D one. ' + JSON.stringify({ fine: cut.fine, heavy: cut.heavy }));
   assert.deepEqual(consoleErrors, [], 'Console errors (shader compile failures report here)');
   console.log('ok');
 } finally {

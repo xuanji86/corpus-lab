@@ -166,15 +166,15 @@ for (const [kind, group] of [['briefs','briefChoices'],['hosiery','hoseChoices']
 }
 swatches($('briefColors'),['print','#23494d','#192432','#642e49','#d3b49c'],'briefs',false);
 swatches($('hoseColors'),['print','#22252a','#463324','#6e4a45','#304259','#cfb595'],'hosiery',false);
-chips($('hosePattern'),{none:'素面',small:'小网',medium:'中网',large:'大网',lace:'蕾丝'},k=>{figure.setHoseLook('pattern',k);density.oninput();});
-const density=$('hoseDensity'), gloss=$('hoseGloss');
-// A plain knit reads as an approximate denier (optical depth grows with yarn mass); a net or lace as a percentage.
-density.oninput=()=>{
-  figure.setHoseDensity(+density.value);
-  const fill=showFill(density);
-  density.setAttribute('aria-valuetext',figure.hoseLook.pattern==='none'?'约 '+Math.round(13.7*(.3+2.75*density.value**2))+' D':fill);
+chips($('hosePattern'),{none:'素面',small:'小网',medium:'中网',large:'大网',lace:'蕾丝'},k=>figure.setHoseLook('pattern',k));
+const denier=$('hoseDenier'), gloss=$('hoseGloss');
+// The yarn's thickness; its value is the field's label.
+denier.oninput=()=>{
+  figure.setHoseDenier(+denier.value);
+  showFill(denier);
+  denier.setAttribute('aria-valuetext',$('hoseDenierValue').textContent=denier.value+' D');
 };
-density.oninput();
+denier.oninput();
 gloss.oninput=()=>{
   figure.setHoseLook('gloss',+gloss.value);
   gloss.setAttribute('aria-valuetext',showFill(gloss));
