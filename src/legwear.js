@@ -196,6 +196,10 @@ function layOver(outer,inner,innerPos) {
   outer.drawSurface(out);return out;
 }
 
+// m, what the fabric under a holding hand keeps over its skin (bend), within the 1.4 mm the skin leaves under
+// the glove. Nearer the skin, it shows between the fabric's vertices at the flanks of the hand (at 0.7 mm in
+// patches); further, the fabric stands in the glove where two fingers pinch (at 1 mm by 0.6 mm).
+const HELD=.00085;
 const CLOSED=new Set(); // no seam open (joinSeams)
 // Each edge of a face list once, as vertex pairs.
 function fineEdges(faces){
@@ -855,39 +859,40 @@ export class Legwear {
       const c=ax*bx+ay*by+az*bz,wx=ay*bz-az*by,wy=az*bx-ax*bz,wz=ax*by-ay*bx,f=(wx*x+wy*y+wz*z)/(1+Math.max(c,-.9));
       out[o]=R3[j]+c*x+wy*z-wz*y+wx*f;out[o+1]=R3[j+1]+c*y+wz*x-wx*z+wy*f;out[o+2]=R3[j+2]+c*z+wx*y-wy*x+wz*f;
     }
-    // A hand holding the tissue under the fabric (figure.js): what stands into the glove goes under it, into
-    // the 1.4 mm the skin leaves there, and the fabric around follows each push by 0.6 a ring, as cloth drapes
-    // over a fingertip; never under its own skin (where that skin is itself inside a fingertip, so is the fabric).
+    // A hand holding the tissue under the fabric (figure.js): the skin leaves 1.4 mm under the glove. The fabric
+    // that stands into the glove comes down its own skin's normal to HELD over that skin, and the fabric around
+    // follows by 0.6 a ring, as cloth drapes over a fingertip: nearer its skin, never along it (pushed out of the
+    // fingers' way along the hand's axis, it folds beside them and bares the skin). Only what then still stands in
+    // the glove itself (over skin the hand does not press, nearer the glove than HELD) leaves it along that axis, by
+    // the nearer side (a fingertip in the other leg has that leg's fabric beyond it), and never under its own skin.
     // lazy: a 4-ring falloff over the mesh, not a cloth solve; drape it with the cloth step if the folds look stiff.
     if(hand){
-      const before=this.unheld??=new Float32Array(out.length);before.set(out);
-      if(hand.contact.project(out,null,hand.body,.0007,null,true)){
-        let push=this.push??=new Float32Array(seed.length),next=this.pushNext??=new Float32Array(seed.length),dx=0,dy=0,dz=0;
+      const probe=this.probe??=new Float32Array(out.length);probe.set(out);
+      if(hand.contact.project(probe,null,hand.body,.0007,null,true)){
+        // room: how far each vertex may come down; drop: how far it does
+        let drop=this.drop??=new Float32Array(seed.length),next=this.dropNext??=new Float32Array(seed.length);
+        const room=this.room??=new Float32Array(seed.length),own=[];
         for(let i=0,o=0;i<seed.length;i++,o+=3){
-          const x=before[o]-out[o],y=before[o+1]-out[o+1],z=before[o+2]-out[o+2];push[i]=Math.hypot(x,y,z);dx+=x;dy+=y;dz+=z;
+          const s=seed[i],j=3*s;
+          room[i]=mask[s]?Math.max(0,(out[o]-R3[j])*NR3[j]+(out[o+1]-R3[j+1])*NR3[j+1]+(out[o+2]-R3[j+2])*NR3[j+2]-HELD):0;
+          drop[i]=0;if(mask[s]&&(probe[o]!==out[o]||probe[o+1]!==out[o+1]||probe[o+2]!==out[o+2])){drop[i]=room[i];own.push(i);}
         }
-        const l=Math.hypot(dx,dy,dz);dx/=l;dy/=l;dz/=l;
         if(this.fineEdges?.faces!==this.fine.faces)this.fineEdges={faces:this.fine.faces,pairs:fineEdges(this.fine.faces)};
         const E=this.fineEdges.pairs;
         for(let ring=0;ring<4;ring++){
-          next.set(push);
-          for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];next[a]=Math.max(next[a],.6*push[b]);next[b]=Math.max(next[b],.6*push[a]);}
-          [push,next]=[next,push];
+          next.set(drop);
+          for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];next[a]=Math.max(next[a],.6*drop[b]);next[b]=Math.max(next[b],.6*drop[a]);}
+          [drop,next]=[next,drop];
         }
-        this.push=push;this.pushNext=next;
-        // the glove's own pushes stay as they are; the fabric beside them goes the mean way, unless that takes it
-        // into a finger
-        const beside=[];
-        for(let i=0,o=0;i<seed.length;i++,o+=3)if(push[i]&&out[o]===before[o]&&out[o+1]===before[o+1]&&out[o+2]===before[o+2]){
-          out[o]-=dx*push[i];out[o+1]-=dy*push[i];out[o+2]-=dz*push[i];beside.push(i);
-        }
-        const probe=this.probe??=new Float32Array(out.length);probe.set(out);
-        if(hand.contact.project(probe,beside,hand.body,.0007,null,true))for(const i of beside){
-          const o=3*i;if(probe[o]!==out[o]||probe[o+1]!==out[o+1]||probe[o+2]!==out[o+2]){out[o]=before[o];out[o+1]=before[o+1];out[o+2]=before[o+2];}
-        }
+        this.drop=drop;this.dropNext=next;
         for(let i=0,o=0;i<seed.length;i++,o+=3){
-          if(!push[i])continue;
-          const j=3*seed[i];if(!mask[seed[i]])continue;
+          const by=Math.min(drop[i],room[i]);if(!by)continue;
+          const j=3*seed[i];out[o]-=by*NR3[j];out[o+1]-=by*NR3[j+1];out[o+2]-=by*NR3[j+2];
+        }
+        probe.set(out);
+        if(hand.contact.project(probe,own,hand.body,0,null,false,true))for(const i of own){
+          const o=3*i,j=3*seed[i];if(probe[o]===out[o]&&probe[o+1]===out[o+1]&&probe[o+2]===out[o+2])continue;
+          out[o]=probe[o];out[o+1]=probe[o+1];out[o+2]=probe[o+2];
           const d=(out[o]-R3[j])*NR3[j]+(out[o+1]-R3[j+1])*NR3[j+1]+(out[o+2]-R3[j+2])*NR3[j+2];
           if(d<.0001){out[o]+=(.0001-d)*NR3[j];out[o+1]+=(.0001-d)*NR3[j+1];out[o+2]+=(.0001-d)*NR3[j+2];}
         }

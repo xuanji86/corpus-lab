@@ -315,7 +315,8 @@ export class HandContact {
 
   // Apply to world-space physical particles/cloth or to rigid body-local rendered skin.
   // During volume projection, reserve the constrained particles so free tissue takes the load.
-  project(P, vertices=null, toWorld=null, clearance=0, free=null, towardBody=false) {
+  // solid: out of the glove itself only, not from under the roof it spans over the tissue between its fingers.
+  project(P, vertices=null, toWorld=null, clearance=0, free=null, towardBody=false, solid=false) {
     if (!this.mesh) return false;
     const {t,b,n,w,h}=this, e=toWorld?.elements ?? toWorld;
     const dx=(e?.[12]??0)-this.ox, dy=(e?.[13]??0)-this.oy, dz=(e?.[14]??0)-this.oz;
@@ -333,7 +334,7 @@ export class HandContact {
       // larger pressure boost used with pad-only contact would double-count it.
       if(free && !this.grasp.wholeHand && this.soft)free[i]=Math.min(free[i],2*this.soft.g.mob[i]);
       const particleZ=nx*x+ny*y+nz*z+z0;
-      const materialSide=free&&this.soft ? this.soft.g.side[i]===this.grasp.side : null;
+      const materialSide=solid ? false : free&&this.soft ? this.soft.g.side[i]===this.grasp.side : null;
       const F=this.materialFloor,lower=materialSide ? F[o]+u*F[o+1]+v*F[o+2] : -Infinity;
       const push=this.correction(u,v,particleZ,clearance,materialSide,lower,towardBody);
       if (free && this.gap < .004) {

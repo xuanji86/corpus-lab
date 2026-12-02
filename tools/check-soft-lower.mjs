@@ -4,7 +4,7 @@
 //   - each outfit (bare, briefs, briefs + stockings, pantyhose): a press (按压), the whole hand (整手握) and
 //     two fingers (双指捏), on the buttock (from behind) and on the front of the thigh, through the lower wear
 //     where it covers them: the drawn skin dents by millimetres and bulges beside the contact, the tissue
-//     keeps its volume (1 %), no worn fabric vertex is drawn under the skin it lies on, fabric pressed through
+//     keeps its volume (1 %), no worn fabric vertex is drawn under the skin it lies on or (unless the glove leaves no more) within 0.8 mm of it, fabric pressed through
 //     goes in with the skin, nothing takes hold of the fabric (the pointer holds the tissue, no layer is
 //     gripped), and after letting go the tissue falls asleep exactly at rest (drawn rows bit-identical to
 //     before) with the fabric drawn exactly where it was, untorn;
@@ -107,13 +107,16 @@ try {
     assert.ok(held.bulge > .2, tag + ': the displaced tissue must bulge beside the contact. ' + JSON.stringify(held) + await evaluate('JSON.stringify(lastHist)'));
     assert.ok(held.volume < .01, tag + ': the tissue lost volume. ' + JSON.stringify(held));
     assert.equal(held.under, 0, tag + ': worn fabric drawn under its skin. ' + JSON.stringify(held));
+    // nearer than this the skin shows between the fabric's vertices beside the hand (legwear.js: HELD); only under
+    // the glove, where the glove itself is that near the skin, may the fabric be nearer
+    if (held.checked) assert.ok(held.glove ? held.inGlove.thin === 0 : held.least > .8, tag + ': worn fabric drawn within 0.8 mm of its skin with room for more, where the skin shows through it. ' + JSON.stringify({ least: held.least, inGlove: held.inGlove }));
     if (at.covered) assert.ok(held.fabricDent > .6 * held.dent, tag + ': the fabric over the press must go in with the skin. ' + JSON.stringify(held));
     if (held.glove) assert.ok(held.inGlove.fabricMm < .5, tag + ': worn fabric drawn inside the glove. ' + JSON.stringify(held.inGlove));
     if (tool === 'hold') assert.equal(held.inGlove.away, 0, tag + ': a hanging hand or the other leg inside the glove ' + JSON.stringify(held.inGlove.where));
     assert.ok(after.asleep && !after.on && after.rows && after.residual === 0, tag + ': after letting go the tissue must come back exactly to rest. ' + JSON.stringify(after));
     assert.ok(held.cloth.drag === (tool === 'push' ? 'skin' : 'squeeze') && !held.cloth.gripped, tag + ': the gesture must hold the tissue, not the fabric. ' + JSON.stringify(held.cloth));
     assert.ok(after.cloth.moved === 0 && after.cloth.tears === 0 && after.cloth.worn, tag + ': the fabric must be drawn exactly where it was, untorn. ' + JSON.stringify(after.cloth));
-    results.push({ tag, covered: at.covered, dentMm: +held.dent.toFixed(2), fabricDentMm: +held.fabricDent.toFixed(2), bulgeMm: +held.bulge.toFixed(2), volumeError: +held.volume.toExponential(1), fabricUnder: held.under, fabricChecked: held.checked, glove: held.glove, inGlove: held.inGlove, restSeconds: after.seconds, restored: after.rows });
+    results.push({ tag, covered: at.covered, dentMm: +held.dent.toFixed(2), fabricDentMm: +held.fabricDent.toFixed(2), bulgeMm: +held.bulge.toFixed(2), volumeError: +held.volume.toExponential(1), fabricUnder: held.under, fabricLeastMm: held.checked ? +held.least.toFixed(2) : null, fabricChecked: held.checked, glove: held.glove, inGlove: held.inGlove, restSeconds: after.seconds, restored: after.rows });
     console.log(tag, JSON.stringify(results.at(-1)));
   }
 
@@ -131,9 +134,6 @@ try {
     let peak = 0, peakAt = -1, under = 0, checked = 0, partial = 0, differing = 0;
     for (let k = 0; k < 60; k++) {
       await tick(2); const m = await evaluate('slp.swing()');
-      if (m.disp > peak) { peak = m.disp; peakAt = k; if (shots && k < 20) await capture(`${outfit}-bounce-peak`); }
-      under = Math.max(under, m.under); checked = Math.max(checked, m.checked);
-    }
       // the fabric as drawn against a whole redraw of the same frame
       const redrawn = await evaluate(`(() => { let partial = 0, differing = 0;
         for (const layer of __lab.legwear.values()) {
@@ -146,14 +146,17 @@ try {
         }
         return { partial, differing }; })()`);
       partial += redrawn.partial; differing += redrawn.differing;
+      if (m.disp > peak) { peak = m.disp; peakAt = k; if (shots && k < 20) await capture(`${outfit}-bounce-peak`); }
+      under = Math.max(under, m.under); checked = Math.max(checked, m.checked);
+    }
     const settled = await settle(); await capture(`${outfit}-bounce-settled`);
     assert.ok(peak > 1.5, outfit + ': a bounce must swing the buttocks and thighs by millimetres (' + peak.toFixed(2) + ' mm)');
     assert.equal(under, 0, outfit + ': fabric drawn under the swinging skin');
+    assert.equal(differing, 0, outfit + ': a partial redraw of the fabric must equal the whole redraw to the bit');
+    if (COVERS[outfit].length) assert.ok(partial > 20, outfit + ': the swinging tissue must redraw its fabric in part (' + partial + ' frames)');
     assert.ok(settled.asleep && !settled.on && settled.rows && settled.residual === 0 && settled.seconds < 5, outfit + ': the bounce must settle exactly at rest. ' + JSON.stringify(settled));
     console.log(outfit, 'bounce: peak', peak.toFixed(2), 'mm at', (peakAt * 2 / 120).toFixed(2), 's, fabric vertices checked', checked, ', under skin', under, ', partial redraws', partial, ', asleep exactly at rest', (1 + settled.seconds).toFixed(1), 's after the bounce');
   }
-    assert.equal(differing, 0, outfit + ': a partial redraw of the fabric must equal the whole redraw to the bit');
-    if (COVERS[outfit].length) assert.ok(partial > 20, outfit + ': the swinging tissue must redraw its fabric in part (' + partial + ' frames)');
   if (!only || only === 'stockings') {
     // the hand tools on a stocking over the calf, with no soft tissue under it: nothing takes hold, as on the
     // bra away from the breasts
@@ -221,18 +224,22 @@ function setupSoftLowerProbe() {
   let rest = null;
   // fabric vertices drawn under the drawn skin of their own skin vertex (the legs' warp, or the rest skin)
   function under() {
-    const o = l.reaction.offsets; let count = 0, checked = 0;
+    const o = l.reaction.offsets, thin = []; let count = 0, checked = 0, least = Infinity;
     for (const g of l.legwear.values()) {
       if (!g.mesh.visible || g.state === 'detached') continue;
       const a = g.mesh.geometry.attributes.position.array, S = o && g.warp ? o.R3 : g.skin, N = o && g.warp ? o.NR3 : g.skinNormals;
       for (let i = 0; i < g.src.length; i++) {
         const s = g.fineSeed[g.src[i]], j = 3 * s; if (!l.low.g.mob || !dyn.has(s)) continue;
         const d = (a[3 * i] - S[j]) * N[j] + (a[3 * i + 1] - S[j + 1]) * N[j + 1] + (a[3 * i + 2] - S[j + 2]) * N[j + 2];
-        checked++; if (d < 0) count++;
+        checked++; if (d < 0) count++; if (d < least) least = d;
+        if (d < .0008) { const up = .00085 - d; thin.push(new T.Vector3(a[3 * i] + up * N[j], a[3 * i + 1] + up * N[j + 1], a[3 * i + 2] + up * N[j + 2]).applyMatrix4(g.mesh.matrixWorld)); }
       }
     }
-    return { count, checked };
+    // least: the closest any of them is drawn to its skin (mm); thin: where those within 0.8 mm of it would be at the
+    // 0.85 mm the fabric keeps under a hand (legwear.js: HELD), world
+    return { count, checked, least: 1000 * least, thin };
   }
+  const nearSkin = under; // (glove() has an `under` of its own)
   let dyn = new Set(), fabric = new Map();
   window.slp = {
     camera(part, yaw, d = .95) {
@@ -326,7 +333,9 @@ function setupSoftLowerProbe() {
         if (!(arm[v] > .5) && side * X3[3 * v] > -.01 || start[v] === start[v + 1]) continue;
         if (inside(w.fromBufferAttribute(a, list[start[v]]).applyMatrix4(skin.matrixWorld))) { away++; where.push([arm[v] > .5 ? 'hand' : 'leg', ...[0, 1, 2].map(k => +P3[3 * v + k].toFixed(3))]); }
       }
-      return { fabric, fabricMm: +fabricMm.toFixed(2), away, where: where.slice(0, 6) };
+      // fabric nearer its skin than the hand leaves it elsewhere, though the glove left it room
+      const thin = nearSkin().thin.filter(p => !inside(p)).length;
+      return { fabric, fabricMm: +fabricMm.toFixed(2), thin, away, where: where.slice(0, 6) };
     },
     // a visible point of the left stocking over the calf, facing the camera
     calf() {
@@ -383,7 +392,7 @@ function setupSoftLowerProbe() {
       let volume = 0; for (const sd of [1, -1]) volume = Math.max(volume, Math.abs(s.volume(sd, s.local, s.origin[sd]) / s.restVolume[sd] - 1));
       const u = under();
       let glove = false; l.camera.parent.getObjectByName('Examination glove')?.traverseVisible(m => { if (m.isSkinnedMesh) glove = true; });
-      return { engaged, dent: 1000 * dent, bulge: 1000 * bulge, volume, under: u.count, checked: u.checked, glove };
+      return { engaged, dent: 1000 * dent, bulge: 1000 * bulge, volume, under: u.count, checked: u.checked, least: u.least, glove };
     },
     swing() {
       const s = l.low, D = s.disp; let m = 0;
