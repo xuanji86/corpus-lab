@@ -1,0 +1,103 @@
+// Dragging an arm in the running preview, with real pointer events: node tools/check-arm-drag-page.mjs [URL]
+//   - pressing the hand starts an arm drag (whatever the tool); dragged up, the wrist follows the pointer (within FOLLOW
+//     pixels of where the pointer leads it while it can reach);
+//   - let go: the arms are the dragged angles (no arm chip pressed), the drawn skin as it was dragged (within RELEASE);
+//     the 垂手 chip gives back the body as it was, bit for bit;
+//   - on the breasts each tool still takes the breast (hold, squeeze: the hand's grip; pinch, push: the skin), and a drag on
+//     the background still turns the view;
+//   - no error on the console.
+// Prints the drawn frame's time while the arm moves, at the page's own speed and with the CPU slowed four times.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+
+const url = process.argv[2] ?? 'http://localhost:5178/', FOLLOW = 4, RELEASE = 1e-4;
+const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
+async function session(rate) {
+  const profile = await mkdtemp(path.join(tmpdir(), 'corpus-arm-drag-'));
+  const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+  const exited = once(browser, 'close');
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { browser.kill('SIGKILL'); process.exit(1); });
+  process.on('exit', () => { if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL'); });
+  try {
+    let port; for (let i = 0; i < 100 && !port; i++) { try { port = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]; } catch { await pause(50); } }
+    assert.ok(port, 'Chrome did not open its debugging socket');
+    const socket = new WebSocket((await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(p => p.type === 'page').webSocketDebuggerUrl);
+    await once(socket, 'open');
+    const pending = new Map(), errors = []; let seq = 0;
+    socket.addEventListener('message', ({ data }) => {
+      const r = JSON.parse(data);
+      if (r.method === 'Runtime.exceptionThrown') errors.push(r.params.exceptionDetails.exception?.description ?? r.params.exceptionDetails.text);
+      if (r.method === 'Runtime.consoleAPICalled' && r.params.type === 'error') errors.push(r.params.args.map(a => a.value ?? a.description).join(' '));
+      const f = pending.get(r.id); if (f) { pending.delete(r.id); f(r); }
+    });
+    const call = async (method, params = {}) => { const id = ++seq, p = new Promise(r => pending.set(id, r)); socket.send(JSON.stringify({ id, method, params })); const r = await p; if (r.error) throw Error(method + ': ' + r.error.message); return r.result; };
+    const evaluate = async expression => { const r = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text); return r.result.value; };
+    const mouse = (type, p) => call('Input.dispatchMouseEvent', { type, x: p.x, y: p.y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+    await call('Page.enable'); await call('Runtime.enable'); await call('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+    // the frames are stepped by the check
+    await call('Page.addScriptToEvaluateOnNewDocument', { source: 'let clock=0;const queue=[];window.requestAnimationFrame=fn=>queue.push(fn);window.stepScreen=()=>{clock+=1000/60;queue.splice(0).forEach(fn=>fn(clock));};' });
+    await call('Page.navigate', { url: url + (url.includes('?') ? '&' : '?') + 'stance=natural' });
+    for (const end = Date.now() + 45000; !await evaluate('Boolean(window.__lab) && (stepScreen(), document.getElementById("loading").hidden)');) { assert.ok(Date.now() < end, 'the page did not load'); await pause(100); }
+    const frames = n => evaluate(`(()=>{const t=[];for(let i=0;i<${n};i++){const s=performance.now();stepScreen();t.push(performance.now()-s);}return t;})()`);
+    await evaluate('window.click = s => document.querySelector(s).click(); click("#closePanel"); click("[data-frame=full]"); 0'); await frames(60);
+    // the pixel of a body point
+    await evaluate(`window.px = p => { const l = __lab, c = document.querySelector('#scene'), r = c.getBoundingClientRect(), v = new l.THREE.Vector3(...p).applyMatrix4(l.body.matrixWorld).project(l.camera); return { x: r.x + (1 + v.x) * r.width / 2, y: r.y + (1 - v.y) * r.height / 2 }; }; 0`);
+    const base0 = await evaluate('Array.from(__lab.humanData.base0)');
+    if (rate > 1) await call('Emulation.setCPUThrottlingRate', { rate });
+    // ---- drag the left hand up ------------------------------------------------------------------------------------
+    const idle = (await frames(30)).sort((a, b) => a - b)[15];
+    const grip = await evaluate(`(()=>{ const w = __lab.humanData.landmarks.leftWrist.position; return px([w[0] + .005, w[1] - .06, w[2] + .02]); })()`);
+    await mouse('mouseMoved', grip); await mouse('mousePressed', grip); await frames(2);
+    assert.equal(await evaluate('__lab.dragKind'), 'arm', 'pressing the hand must take the arm');
+    const wrist0 = await evaluate('px(__lab.armDrag.joints().wrist)'), times = [];
+    let off = 0;
+    for (let k = 1; k <= 24; k++) {
+      const p = { x: grip.x + 8 * k, y: grip.y - 8 * k };
+      await mouse('mouseMoved', p); times.push(...await frames(1));
+      const w = await evaluate('px(__lab.armDrag.joints().wrist)');
+      off = Math.max(off, Math.hypot(w.x - (wrist0.x + p.x - grip.x), w.y - (wrist0.y + p.y - grip.y)));
+    }
+    times.push(...await frames(4));
+    const state = await evaluate('__lab.armDrag.state');
+    const sorted = times.slice().sort((a, b) => a - b), median = sorted[sorted.length >> 1], p95 = sorted[Math.floor(.95 * (sorted.length - 1))];
+    console.log(`CPU ×${rate}: while the arm moves, a frame takes ${median.toFixed(1)} ms (median), ${p95.toFixed(1)} ms (95th percentile; ${idle.toFixed(1)} ms with nothing held); the wrist within ${off.toFixed(1)} px of where the pointer leads it`);
+    if (rate > 1) { await call('Emulation.setCPUThrottlingRate', { rate: 1 }); return; }
+    assert.ok(off <= FOLLOW, `the wrist strays ${off.toFixed(1)} px from where the pointer leads it`);
+    // ---- let go ---------------------------------------------------------------------------------------------------
+    await evaluate('window.skin0 = Float32Array.from(__lab.body.children[0].geometry.attributes.position.array); 0');
+    await mouse('mouseReleased', { x: grip.x + 192, y: grip.y - 192 }); await frames(3);
+    const after = await evaluate(`(()=>{ const P = __lab.body.children[0].geometry.attributes.position.array; let w = 0; for (let i = 0; i < P.length; i++) w = Math.max(w, Math.abs(P[i] - skin0[i])); return { moved: w, arms: __lab.params.arms, pressed: [...document.querySelectorAll('#arms [aria-pressed=true]')].length }; })()`);
+    console.log(`let go: the drawn skin moves ${(1000 * after.moved).toFixed(3)} mm; the arms ${JSON.stringify(after.arms.L, (k, x) => typeof x === 'number' ? +x.toFixed(1) : x)}`);
+    assert.ok(typeof after.arms === 'object' && after.arms.L && after.arms.R === null, 'letting go must make the dragged angles the arm pose');
+    for (const k of Object.keys(state)) assert.ok(Math.abs(after.arms.L[k] - state[k]) < 1e-9, 'the arm pose must be the angles dragged');
+    assert.equal(after.pressed, 0, 'no arm chip is pressed for a dragged pose');
+    assert.ok(after.moved <= RELEASE, `the drawn skin jumps ${(1000 * after.moved).toFixed(2)} mm when the arm is let go`);
+    // 垂手: the body as it was
+    await evaluate(`document.body.classList.contains("panel-closed") && panelToggle.click(); click("[data-tab=build]"); click('#arms [data-v="down"]'); 0`); await frames(3);
+    const same = await evaluate(`(()=>{ const B = __lab.humanData.base0, A = ${JSON.stringify(base0)}; for (let i = 0; i < B.length; i++) if (B[i] !== Math.fround(A[i])) return i; return -1; })()`);
+    assert.equal(same, -1, '垂手 must give back the body as it was, bit for bit');
+    assert.equal(await evaluate(`document.querySelector('#arms [aria-pressed=true]')?.dataset.v`), 'down', 'the 垂手 chip must be pressed again');
+    await evaluate('click("#closePanel"); 0'); await frames(30);
+    // ---- the breasts and the background ----------------------------------------------------------------------------
+    for (const [tool, kind] of [['toolHold', 'squeeze'], ['toolSqueeze', 'squeeze'], ['toolPinch', 'bra'], ['toolPush', 'skin']]) {
+      await evaluate(`click("#${tool}"); 0`); await frames(2);
+      const tip = await evaluate(`px(Array.from(__lab.soft.pos.subarray(3 * __lab.humanData.tip[1], 3 * __lab.humanData.tip[1] + 3)).map((v, i) => v + [-.015, .02, 0][i]))`);
+      await mouse('mouseMoved', tip); await mouse('mousePressed', tip); await frames(3);
+      const held = await evaluate('__lab.dragKind'); await mouse('mouseReleased', tip); await frames(10);
+      assert.equal(held, kind, `${tool} on the breast must take the breast (${held})`);
+    }
+    await evaluate('click("#toolHold"); 0');
+    const bg = { x: 120, y: 450 }; await mouse('mouseMoved', bg); await mouse('mousePressed', bg); await frames(1);
+    assert.equal(await evaluate('__lab.dragKind'), 'view', 'a drag on the background must turn the view');
+    await mouse('mouseMoved', { x: 200, y: 450 }); await frames(2); await mouse('mouseReleased', { x: 200, y: 450 }); await frames(2);
+    assert.deepEqual(errors, [], 'console errors');
+    console.log('arm drag in the page ok');
+  } finally { browser.kill(); await Promise.race([exited, pause(3000).then(() => browser.kill('SIGKILL'))]); await rm(profile, { recursive: true, force: true, maxRetries: 3 }); }
+}
+await session(1);
+await session(4);

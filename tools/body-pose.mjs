@@ -8,6 +8,7 @@
 import fs from 'node:fs'; import path from 'node:path';
 import { nearestOnSurface } from './pose-metrics.mjs';
 import { poseEntry, armEntries, IDENTITY } from '../src/pose.js';
+export { JOINT_LIMITS } from '../src/pose.js';
 const deg=Math.PI/180;
 
 export function loadRig(MH, vertexCount) {
@@ -246,22 +247,13 @@ export function poseVertices(points, rig, pose) {
 // arms whose arms `sides` this one takes.
 // lazy: the upper arm stays within about 150 degrees of hanging (MakeHuman's skinning crushes the shoulder beyond
 // 125 degrees: the page smooths the shoulder, src/pose.js: mush); overhead needs corrective shapes.
-const VEE={off:125,fwd:14.5,bend:16,bfwd:14,pronate:-30,curl:16,spread:0}, UP={off:150,fwd:22.4,bend:20,bfwd:14,pronate:-30,curl:16,spread:0};
+// (the upper arm turned out as it rises, as a shoulder does, the forearm pronated back so the palm keeps facing the head)
+const VEE={off:125,fwd:14.5,roll:90.3,bend:6.2,swing:0,pronate:61.3,curl:16,spread:0}, UP={off:150,fwd:22.4,roll:110.3,bend:7.6,swing:0,pronate:82.2,curl:16,spread:0};
 export const ARMS={
   vee:{label:'斜上举',L:VEE,R:VEE},
   up:{label:'上举',L:UP,R:UP},
   raise:{label:'单臂举',from:'vee',sides:['R']},
 };
-// How far the forearm and the hand may turn from the hanging arm, in degrees, per pose entry ({bone:'lowerarm01.L',
-// pronate}, {bone:'wrist.L', curl}, {bone:'wrist.L', spread}; an arm's angles of the same names, src/pose.js: ARM_KEYS,
-// write them): each alone keeps the skin of the forearm and hand
-// inside SKIN (tools/pose-metrics.mjs) on every body style, two to four degrees short of where it first leaves it;
-// tools/check-wrist.mjs sweeps them and prints where that is.
-// The forearm's rotation keeps its skin far beyond a real forearm's (past 200 degrees): its limit is anatomy's.
-// lazy: the wrist bends where MakeHuman's weights hand the skin from the forearm to the hand, within a few millimetres,
-// so the skin there folds at once and the wrist bends little; spread the bend over the wrist (as pronate spreads the
-// forearm's rotation) or add corrective shapes to open these up.
-export const JOINT_LIMITS={lowerarm01:{pronate:[-90,90]},wrist:{curl:[-12,20],spread:[-10,18]}};
 // one arm of a pose (its own angles, or those of the pose it takes `from`), null if it hangs
 export const armOf=(def,side)=>def.from?(def.sides.includes(side)?ARMS[def.from][side]:null):def[side]??null;
 // the entries that pose a pose's arms (the build's own posing: tools/check-arm-rig.mjs holds the page's to it)

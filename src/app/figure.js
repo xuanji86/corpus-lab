@@ -4,7 +4,8 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withArms, restOf, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withArms, restOf, styleOf, layArms, armAngles0, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { Reach } from '../reach.js';
 import { Legwear } from '../legwear.js';
 import { legOpenings } from '../hosiery-pressure.js';
 import { setHosieryLook } from '../hosiery-material.js';
@@ -257,11 +258,13 @@ function fitUpperBody() {
 // The lower body changed shape: the skin, its pull reaction and the lower wear are refitted to it. The
 // upper body is the same (or lifted with longer legs): the upper garment refits as for a breast slider. A new arm
 // pose moves the shoulders under the straps: a worn upper garment is put on again, as on a new body style.
-// The view hears 'reshaped' once the new body is drawn.
+// The view hears 'reshaped' once the new body is drawn ('reposed' after an arm was let go where it was dragged: the view
+// stays where it is).
 const bodyNow=()=>withArms(withStance(withLegs(withBand(rawBody,params.band),params.legs),params.stance),params.arms);
+let reposed = false;
 function fitLegs() {
   notify('release');const arms=H.arms;H=bodyNow();
-  regenerate(true,H.arms===arms);notify('reshaped');
+  regenerate(true,H.arms===arms);notify(reposed ? 'reposed' : 'reshaped'); reposed = false;
 }
 
 function dressBra() {
@@ -883,6 +886,7 @@ export function finishFrame(elapsed) {
   // fabric still drawn over an earlier posture of the legs
   const warp = react.warp ? react.warp.version : -1;
   for (const layer of legwear.values()) if (layer.mesh.visible && layer.state !== 'detached' && layer.drawnWarp !== warp) { layer.warp = react.warp; layer.redraw(); changes.lower = true; }
+  if (armDrag && (armDrag.dirty || changes.skin)) writeArm();
   const wasFlushing = flushing;
   if (flushing) updateFlush(elapsed);
   if (changes.cloth) {
@@ -923,6 +927,69 @@ export function setLegs(values) { Object.assign(params.legs, values); legsQueued
 export function setStance(stance) { if (params.stance === stance) return; params.stance = stance; legsQueued = true; }
 // The arm pose (one of armIds, or each arm's angles: human.js withArms): rebuilt like a stance change.
 export function setArms(arms) { if (params.arms === arms) return; params.arms = arms; legsQueued = true; }
+
+// ---- dragging an arm -----------------------------------------------------------------------------------------
+// One arm follows the pointer (src/reach.js): its wrist (taken by the hand or forearm) or its elbow (by the upper arm). While
+// it moves only what it moves is redrawn, the way the pull reaction draws the legs: the arms laid as withArms lays them
+// (human.js: layArms), their level-0 offsets from the body drawn when the drag began refined to the drawn skin, its normals,
+// the picking proxy, and the worn upper garment's anchors (Bra.follow). Letting go makes the angles the arm pose and
+// rebuilds the body (setArms): the same skin, now with every garment fitted again.
+let armDrag = null, armWork = null;
+// side 'L' or 'R'; which 'wrist' or 'elbow'. Returns where that joint is drawn (body frame).
+export function beginArmDrag(side, which) {
+  const rig = H.armRig?.(); if (!rig) return null;
+  const down = H.armsDown ?? H, X = restOf(down), a = H.arms, style = styleOf(X);
+  const def = a == null || a === 'down' ? null : typeof a === 'string' ? H.armPoses[a] : a;
+  const arms = { L: def?.L ?? null, R: def?.R ?? null }, start = armAngles0(H, side); arms[side] = start;
+  const reachArm = new Reach(rig, style, H, X.legDrop ?? 0, side, start, H.armPoses.vee.L);
+  // what may move: this arm's points, the smoothed shoulders and the neck's cap, refined
+  const m0 = new Uint8Array(H.n0); for (const v of rig.lists[side]) if (v < H.n0) m0[v] = 1;
+  for (const v of rig.shoulders.region) m0[v] = 1; for (const { loop, ring, ci } of rig.caps) { for (const v of loop) m0[v] = 1; for (const v of ring) m0[v] = 1; m0[ci] = 1; }
+  const l0 = []; for (let v = 0; v < H.n0; v++) if (m0[v]) l0.push(v);
+  const l1 = reach(H.S1, m0), l2 = reach(H.S2, l1.mask), l3 = reach(H.S3, l2.mask), faces = facesOf(l3.list);
+  const corner = new Uint8Array(H.n3); for (const f of faces) for (const v of H.faces3[f]) corner[v] = 1;
+  const normalVerts = []; for (let v = 0; v < H.n3; v++) if (corner[v]) normalVerts.push(v);
+  let first = Infinity, last = -1;
+  for (const v of normalVerts) for (let q = H.v3r.start[v]; q < H.v3r.start[v + 1]; q++) { first = Math.min(first, H.v3r.list[q]); last = Math.max(last, H.v3r.list[q]); }
+  if (armWork?.n3 !== H.n3) armWork = { n3: H.n3, D0: new Float32Array(3 * H.n0), D1: new Float32Array(3 * H.n1), D2: new Float32Array(3 * H.n2), D3: new Float32Array(3 * H.n3), A3: new Float32Array(3 * H.n3), AN3: new Float32Array(3 * H.n3) };
+  armDrag = { side, which, reach: reachArm, arms, down, lay: down.base0.slice(), l0: Uint32Array.from(l0), l1: l1.list, l2: l2.list, l3: l3.list, faces,
+    normalVerts: Uint32Array.from(normalVerts), rows: { start: first, count: last - first + 1 }, dirty: true, H };
+  bra.follow = armWork.D1;
+  const j = reachArm.joints(); return j[which];
+}
+// The held joint toward a point (body frame); the arm moves as far as it may (src/reach.js).
+export function moveArmDrag(point) {
+  if (!armDrag) return;
+  const { reach: r, which, side } = armDrag, before = r.state;
+  const a = which === 'wrist' ? r.toWrist(point) : r.toElbow(point);
+  if (a !== before) { armDrag.arms[side] = a; armDrag.dirty = true; bra.wake(.5); invalidate(); }
+}
+// Letting go: the angles become the arm pose (both arms as they are drawn).
+export function endArmDrag() {
+  if (!armDrag) return;
+  const { arms } = armDrag; armDrag = null; bra.follow = null;
+  reposed = true; setArms({ L: arms.L, R: arms.R });
+}
+// For the checks (debug.js): the drag in progress ({side, which, state, joints()}) or null.
+export const armDragNow = () => armDrag && { side: armDrag.side, which: armDrag.which, state: { ...armDrag.reach.state }, joints: () => armDrag.reach.joints() };
+// The arm as it is now, into the drawn skin, its normals and the picking proxy.
+function writeArm() {
+  const d = armDrag, W = armWork, { D0, D1, D2, D3, A3, AN3 } = W, base = d.H.base0, lay = d.lay;
+  layArms(d.down, d.arms, lay);
+  for (const v of d.l0) { const o = 3 * v; D0[o] = lay[o] - base[o]; D0[o + 1] = lay[o + 1] - base[o + 1]; D0[o + 2] = lay[o + 2] - base[o + 2]; }
+  applyRows(H.S1, D0, D1, 3, d.l1); applyRows(H.S2, D1, D2, 3, d.l2); applyRows(H.S3, D2, D3, 3, d.l3);
+  for (const v of d.normalVerts) { const o = 3 * v; A3[o] = P3[o]; A3[o + 1] = P3[o + 1]; A3[o + 2] = P3[o + 2]; }
+  for (const v of d.l3) { const o = 3 * v; A3[o] = P3[o] + D3[o]; A3[o + 1] = P3[o + 1] + D3[o + 1]; A3[o + 2] = P3[o + 2] + D3[o + 2]; }
+  accumulateNormals(H.faces3, d.faces, A3, AN3, d.normalVerts);
+  const pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
+  for (const v of d.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = A3[o]; pA.array[r + 1] = A3[o + 1]; pA.array[r + 2] = A3[o + 2]; nA.array[r] = AN3[o]; nA.array[r + 1] = AN3[o + 1]; nA.array[r + 2] = AN3[o + 2]; }
+  for (const at of [pA, nA]) markSkinRange(at, 3 * d.rows.start, 3 * d.rows.count);
+  const pr = reactArrays().proxy;
+  if (proxyGeo.attributes.position.array !== pr) { pr.set(proxyGeo.attributes.position.array); proxyGeo.setAttribute('position', new THREE.BufferAttribute(pr, 3)); }
+  for (const v of d.l1) { const o = 3 * v; pr[o] = soft.local[o] + D1[o]; pr[o + 1] = soft.local[o + 1] + D1[o + 1]; pr[o + 2] = soft.local[o + 2] + D1[o + 2]; }
+  proxyGeo.attributes.position.needsUpdate = true; proxyGeo.computeBoundingSphere();
+  renderer.shadowMap.needsUpdate = true; d.dirty = false;
+}
 export const loadStyle = id => loadBodyStyle(rawBody, id);
 export function useStyle(next) { rawBody = next; fitUpperBody(); }
 

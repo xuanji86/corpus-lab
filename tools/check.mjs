@@ -21,7 +21,7 @@ const SETS = {
     ['legs', 'check-legs.mjs'], ['body-styles', 'check-body-styles.mjs'],
     ['lower-tissue', 'check-lower-tissue.mjs'], ['cup-sizes', 'check-cup-sizes.mjs'], ['cup-contact', 'check-cup-contact.mjs'],
     ['physics', 'check-physics.mjs'], ['cloth', 'check-cloth.mjs'], ['areola', 'check-areola.mjs'],
-    ['geometry', 'check-geometry.mjs'], ['wrist', 'check-wrist.mjs'], ['arm-rig', 'check-arm-rig.mjs'], ['shared-hand', 'check-shared-hand.mjs'], ['hand-contact', 'check-hand-contact.mjs'],
+    ['geometry', 'check-geometry.mjs'], ['wrist', 'check-wrist.mjs'], ['arm-rig', 'check-arm-rig.mjs'], ['arm-limits', 'check-arm-limits.mjs'], ['arm-drag', 'check-arm-drag.mjs'], ['shared-hand', 'check-shared-hand.mjs'], ['hand-contact', 'check-hand-contact.mjs'],
     ['pelvis', 'check-pelvis.py'], ['webkit-step', 'check-webkit-step.mjs', 'solo'],
   ],
   browser: [
@@ -35,6 +35,7 @@ const SETS = {
     ...each(['garment-shell', 'legwear', 'tip-lift', 'pantyhose', 'pinch-pose', 'sizing-fit'], N, 'natural'),
     ...each(['garment-shell', 'legwear', 'pantyhose', 'sizing-fit'], U, 'sway'),
     ['sound natural', `check-sound.mjs ${N}`], ['hosiery natural', `check-hosiery.mjs ${N}`], ['shadows natural', `check-shadows.mjs ${N}`],
+    ['arm-drag', `check-arm-drag-page.mjs ${U}`],
     ['pace', `check-pace.mjs ${U}`, 'solo'],
   ],
 };

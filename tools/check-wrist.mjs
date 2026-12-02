@@ -1,4 +1,4 @@
-// The forearm's rotation and the wrist's bend within JOINT_LIMITS (tools/body-pose.mjs), without a browser:
+// The forearm's rotation and the wrist's bend within JOINT_LIMITS (src/pose.js), without a browser:
 //   - pronate on the forearm, curl and spread on the wrist, each alone from the hanging arm, every 5 degrees across
 //     its limits and at both ends, on every body style: the skin of the forearm and hand stays inside SKIN
 //     (tools/pose-metrics.mjs; the same edges and measure as tools/check-arms.mjs);
@@ -42,7 +42,7 @@ for (const [key, move] of Object.entries(MOVES)) for (const id of bodyStyleIds) 
   const r = skin(id, move(x)); worst[key] = [Math.min(worst[key]?.[0] ?? 1, r.lo), Math.max(worst[key]?.[1] ?? 1, r.hi)];
   if (!inside(r)) fails.push(`${key} ${x}° on ${id}: the skin of the forearm and hand ×${r.lo.toFixed(3)}–${r.hi.toFixed(3)} of the hanging arm's, not inside ×${SKIN[0]}–${SKIN[1]}`);
 }
-assert.ok(!fails.length, `Outside SKIN within JOINT_LIMITS (narrow the limit in tools/body-pose.mjs, or deform the wrist better; never widen SKIN):\n  ${fails.join('\n  ')}`);
+assert.ok(!fails.length, `Outside SKIN within JOINT_LIMITS (narrow the limit in src/pose.js, or deform the wrist better; never widen SKIN):\n  ${fails.join('\n  ')}`);
 
 // ---- mirror images ----------------------------------------------------------------------------------
 {

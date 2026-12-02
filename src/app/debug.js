@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 import { canvas, renderer, camera, composer, gtao, body, fill } from './stage.js';
 import * as figure from './figure.js';
+import { armAngles0 } from '../human.js';
 import { ray, setRay } from './view.js';
 import { pick, dragKind } from './input.js';
 import { update, perf, pace } from './loop.js';
@@ -22,6 +23,10 @@ export function installDebug() {
     // the arm pose, 'down', one of the body's arm poses (figure.armIds) or each arm's angles ({L, R}: src/pose.js,
     // ARM_KEYS; human.js: withArms), rebuilt at once
     setArms(arms) { figure.setArms(arms); figure.rebuildIfQueued(); },
+    // each arm's angles as drawn ({L, R}: human.js armAngles0), and the arm drag in progress ({side, which, state, joints()}
+    // or null; figure.js beginArmDrag)
+    get armState() { return { L: armAngles0(figure.H, 'L'), R: armAngles0(figure.H, 'R') }; },
+    get armDrag() { return figure.armDragNow(); },
     // the groove under brief leg openings, on or off (before/after views)
     setLegOpeningMarks: figure.setLegOpeningMarks,
     // the drawn pull reaction: pose (null at rest), drawn, offsets { D0, D1, D2, D3, R3, NR3 } while drawn

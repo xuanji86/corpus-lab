@@ -12,8 +12,12 @@
 //   {bone:'lowerarm01.L', pronate}  the forearm's rotation, degrees (positive pronates, on either side) about the
 //                                elbow->wrist line: none of it at the elbow, all of it at the wrist and the hand,
 //                                rising evenly along the forearm. The wrist takes no turn about that line.
+//   {bone:'upperarm01.L', roll}  the upper arm's rotation about the shoulder->elbow line, degrees (positive turns it
+//                                outward, on either side), spread along the upper arm the same way: none of it at the
+//                                shoulder, all of it at the elbow and below.
 //   {bone, bend}                 degrees of flexion in the bone's MakeHuman rotation plane
-//                                (knee, elbow: positive flexes; e.g. {bone:'lowerleg01.L',bend:25})
+//                                (knee, elbow: positive flexes; e.g. {bone:'lowerleg01.L',bend:25}); with
+//                                plane:[joint, joint, joint], in that plane (its normal the same way round)
 //   {bone, curl} / {bone, spread} finger flexion toward the palm / abduction in the palm plane
 //   {bone, ..., extra:{bone:s}}  also move the weights of other bones, scaled by s
 //   {bone, ..., about:'otherBone'} turn about that bone's head instead of this one's
@@ -54,14 +58,16 @@ function along(P, rig, b, e, out) { rig.point(P, e.to ? rig.bones[e.to].head : b
 export function poseEntry(P, list, rig, bone, e, head, frame) {
   const bones = rig.bones, b = bones[bone];
   let ang, w = null;
-  if (e.pronate !== undefined) {
-    const side = bone.endsWith('.R') ? 'R' : 'L';
-    if (!bone.startsWith('lowerarm01.')) throw Error(`${bone}: pronate turns the forearm; write it on lowerarm01.${side}`);
-    // from none at the elbow to all of it at the wrist, linearly: the even ramp shears the forearm's skin least
-    // (a smoothstep ramp shears its middle half as much again)
-    rig.point(P, bones[WRIST[side]].head, A); setSub(A, A, head);
+  if (e.pronate !== undefined || e.roll !== undefined) {
+    const side = bone.endsWith('.R') ? 'R' : 'L', upper = e.roll !== undefined;
+    if (upper ? !bone.startsWith('upperarm01.') : !bone.startsWith('lowerarm01.'))
+      throw Error(`${bone}: ${upper ? 'roll turns the upper arm; write it on upperarm01' : 'pronate turns the forearm; write it on lowerarm01'}.${side}`);
+    // from none at the bone's head to all of it at the next joint (the elbow, the wrist), linearly: the even ramp
+    // shears the skin least (a smoothstep ramp shears its middle half as much again)
+    rig.point(P, bones[(upper ? LOWER : WRIST)[side]].head, A); setSub(A, A, head);
     const length = Math.hypot(A[0], A[1], A[2]), c = rig.carry(bone), n = P.length / 3, m = list ? list.length : n;
-    AXIS[0] = A[0] / length; AXIS[1] = A[1] / length; AXIS[2] = A[2] / length; ang = (side === 'L' ? 1 : -1) * e.pronate * deg;
+    AXIS[0] = A[0] / length; AXIS[1] = A[1] / length; AXIS[2] = A[2] / length;
+    ang = (side === 'L' ? 1 : -1) * (upper ? -e.roll : e.pronate) * deg;
     if (shareBuf.length < n) shareBuf = new Float32Array(n);
     w = shareBuf;
     for (let k = 0; k < m; k++) {
@@ -78,7 +84,7 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
       `{bone:'lowerarm01${bone.slice(-2)}', pronate}, spread from the elbow to the wrist; the wrist takes no turn about the forearm's axis`);
     along(P, rig, b, e, AXIS); ang = e.twist * deg;
   } else if (e.bend !== undefined) {
-    const [p, q, r] = rig.planes[b.rotation_plane];
+    const [p, q, r] = e.plane ?? rig.planes[b.rotation_plane];
     rig.point(P, p, A); rig.point(P, q, B); rig.point(P, r, C);
     setUnit(AXIS, setCross(AXIS, setSub(B, B, A), setSub(C, C, A))); ang = -e.bend * deg; // MakeHuman's plane normals make flexion negative
   } else if (e.curl !== undefined || e.spread !== undefined) {
@@ -108,30 +114,53 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
 
 // ---- the arms -----------------------------------------------------------------------------------------------------
 // An arm's angles (degrees), for either arm as for the left one (the right one is its mirror image), in the frame of
-// the chest, over the hanging arm:
-//   off, fwd    the upper arm `off` from hanging and turned forward about the vertical by `fwd` (its angle to the
-//               coronal plane is asin(sin off sin fwd))
-//   bend, bfwd  the forearm turned that much further up and forward (the elbow's bend)
-//   pronate, curl, spread   the forearm's rotation, the wrist's flexion and its abduction (tools/body-pose.mjs:
-//               JOINT_LIMITS bounds them; curl flexes either hand, spread turns it toward the little finger)
-// The hand and the fingers keep the hanging hand's shape.
-export const ARM_KEYS = ['off', 'fwd', 'bend', 'bfwd', 'pronate', 'curl', 'spread'];
+// the chest:
+//   off, fwd    the upper arm (shoulder to elbow) `off` from straight down and turned forward about the vertical by `fwd`
+//               (0: out to the side, 90: straight ahead, past 90: across the front; the hanging arm is off 11, fwd 0)
+//   roll        the upper arm turned about its own line, outward (src: poseEntry roll), spread from the shoulder down
+//   bend        the elbow's flexion beyond the hanging arm's, in the elbow's own plane (a hinge: it bends no other way)
+//   swing       the forearm turned out at the elbow about the chest's front-back axis (a stance's hanging hand, carried
+//               with the arm; held as it is while the arm is moved)
+//   pronate, curl, spread   the forearm's rotation, the wrist's flexion and its abduction (curl flexes either hand,
+//               spread turns it toward the little finger)
+// JOINT_LIMITS bounds them. The hand and the fingers keep the hanging hand's shape.
+export const ARM_KEYS = ['off', 'fwd', 'roll', 'bend', 'swing', 'pronate', 'curl', 'spread'];
+// the hanging arm's own angles (the build's stance hangs it so: tools/body-pose.mjs restPose)
+export const HANGING = Object.freeze({ off: 11, fwd: 0, roll: 0, bend: 0, swing: 0, pronate: 0, curl: 0, spread: 0 });
+// How far each angle may go (degrees; the arm's angles above, each alone from the hanging arm):
+//   lowerarm01.pronate, wrist.curl, wrist.spread: each keeps the skin of the forearm and hand inside SKIN
+//     (tools/pose-metrics.mjs) on every body style, two to four degrees short of where it first leaves it;
+//     tools/check-wrist.mjs sweeps them and prints where that is. The forearm's rotation keeps its skin far beyond a real
+//     forearm's (past 200 degrees): its limit is anatomy's.
+//     lazy: the wrist bends where MakeHuman's weights hand the skin from the forearm to the hand, within a few millimetres,
+//     so the skin there folds at once and the wrist bends little; spread the bend over the wrist (as pronate spreads the
+//     forearm's rotation) or add corrective shapes to open these up.
+//   upperarm01, lowerarm01.bend: tools/check-arm-limits.mjs measures them (the forearm's skin, the elbow folding onto
+//     itself). off stops at 150 (MakeHuman's skinning crushes the shoulder past it); `behind` bounds the upper arm's angle
+//     behind the coronal plane; fwd, behind and roll are anatomy's (a shoulder turns out as the arm rises: the presets
+//     do); bend stops where the inside of the elbow starts folding into itself.
+export const JOINT_LIMITS = { upperarm01: { off: [0, 150], fwd: [-90, 135], behind: 45, roll: [-60, 120] }, lowerarm01: { bend: [0, 120], pronate: [-90, 90] }, wrist: { curl: [-12, 20], spread: [-10, 18] } };
 // the bones of an arm, from the trunk to the hand (the hand and the fingers turn with the wrist)
 export const ARM_BONES = ['clavicle', 'shoulder01', 'upperarm01', 'upperarm02', 'lowerarm01', 'lowerarm02', 'wrist'];
 const SIDED = { L: ARM_BONES.map(b => b + '.L'), R: ARM_BONES.map(b => b + '.R') }, B_ = n => ({ L: n + '.L', R: n + '.R' });
 const UPPER = B_('upperarm01'), LOWER = B_('lowerarm01');
-// direction `off` degrees from hanging, `back` degrees behind the coronal plane (out to the side), left arm
-const upperArm = (out, off, back) => { off *= deg; back *= deg; out[0] = Math.sin(off) * Math.cos(back); out[1] = -Math.cos(off); out[2] = -Math.sin(off) * Math.sin(back); return out; };
+const HINGE = Object.fromEntries(['L', 'R'].map(S => [S, [`lowerarm01.${S}____tail`, `lowerarm01.${S}____head`, `upperarm01.${S}____head`]]));
+// direction `off` degrees from straight down, `fwd` degrees in front of the coronal plane, left arm
+export const upperArm = (out, off, fwd) => { off *= deg; fwd *= deg; out[0] = Math.sin(off) * Math.cos(fwd); out[1] = -Math.cos(off); out[2] = Math.sin(off) * Math.sin(fwd); return out; };
 // The entries that pose one arm (side 'L' or 'R') at angles `a`; `out`: entries to fill in place (the page's, reused).
 export function armEntries(side, a, out = null) {
   const s = side === 'L' ? 1 : -1;
-  out ??= [{ aim: [0, 0, 0] }, { aim: [0, 0, 0] }, {}, {}, {}];
-  const [upper, fore, rot, curl, spread] = out;
-  upper.bone = UPPER[side]; upper.to = LOWER[side]; upperArm(upper.aim, a.off, -a.fwd); upper.aim[0] *= s;
-  fore.bone = LOWER[side]; fore.to = WRIST[side]; upperArm(fore.aim, a.off + a.bend, -a.fwd - a.bfwd); fore.aim[0] *= s;
+  out ??= [{ aim: [0, 0, 0] }, {}, {}, { axis: [0, 0, 0] }, {}, {}, {}];
+  const [upper, roll, bend, swing, rot, curl, spread] = out;
+  upper.bone = UPPER[side]; upper.to = LOWER[side]; upperArm(upper.aim, a.off, a.fwd); upper.aim[0] *= s;
+  roll.bone = UPPER[side]; roll.roll = a.roll;
+  // the elbow's hinge: the plane of the forearm, the elbow and the shoulder (MakeHuman's own takes a point halfway down the
+  // upper arm, which the upper arm's roll turns only half as far); a plane's normal mirrors as it is
+  bend.bone = LOWER[side]; bend.bend = a.bend; bend.plane = HINGE[side];
+  swing.bone = LOWER[side]; swing.axis[0] = 0; swing.axis[1] = 0; swing.axis[2] = s; swing.angle = a.swing;
   rot.bone = LOWER[side]; rot.pronate = a.pronate;
   curl.bone = WRIST[side]; curl.curl = s * a.curl; // a curl's axis is a polar vector: the mirror turns it round
-  spread.bone = WRIST[side]; spread.spread = a.spread ?? 0;
+  spread.bone = WRIST[side]; spread.spread = a.spread;
   return out;
 }
 // Poses one arm: the entries in order down the arm's bones (as the build's tree walk takes them: a bone's head where the
@@ -198,16 +227,13 @@ export function armRig(asset, n0, arm, faces) {
   const moved = new Uint8Array(n); for (const S of ['L', 'R']) for (const i of lists[S]) moved[i] = 1; for (const i of region) moved[i] = 1;
   for (const { loop, ring, ci } of caps) { for (const i of loop) moved[i] = 1; for (const i of ring) moved[i] = 1; moved[ci] = 1; }
   const all = []; for (let i = 0; i < n; i++) if (moved[i]) all.push(i);
-  return { n0, n, ghosts, bones, planes, joints, lists, caps, moved: Uint32Array.from(all), shoulders, bodies: new WeakMap(),
+  return { n0, n, ghosts, bones, planes, joints, lists, caps, faces, moved: Uint32Array.from(all), shoulders, bodies: new WeakMap(),
     carry: bone => carried.get(bone), head: new Float64Array(3), frame: new Float64Array(9), entries: { L: armEntries('L', ZERO_ARM), R: armEntries('R', ZERO_ARM) },
     point(P, name, out) { const ids = joints.get(name); out[0] = out[1] = out[2] = 0; for (const i of ids) for (let k = 0; k < 3; k++) out[k] += P[3 * i + k] / ids.length; return out; } };
 }
 const ZERO_ARM = Object.fromEntries(ARM_KEYS.map(k => [k, 0]));
-// The arms of the body whose rest (level 0, metres) is base0 posed at angles {L, R} (either null: it hangs): R its rest
-// (with the ghosts), Q posed, the neck's cap laid again and the shoulders mushed (as tools/build-body.mjs packs and
-// smooths a posed body), over rig.moved. The returned arrays are the rig's own, reused by the
-// next call; nothing is allocated after a body's first call.
-export function posedArms(rig, base0, arms) {
+// A body's arms at rest (cached per base0): R its rest with the ghosts, Q (posedArms' work), the shoulders' relief.
+export function armBody(rig, base0) {
   let B = rig.bodies.get(base0);
   if (!B) {
     const R = new Float64Array(3 * rig.n), g = new Float64Array(3);
@@ -217,7 +243,14 @@ export function posedArms(rig, base0, arms) {
     B = { R, Q: R.slice(), local: mushRest(shoulders, R), out: new Float64Array(3 * shoulders.region.length) };
     rig.bodies.set(base0, B);
   }
-  const { R, Q } = B;
+  return B;
+}
+// The arms of the body whose rest (level 0, metres) is base0 posed at angles {L, R} (either null: it hangs): R its rest
+// (with the ghosts), Q posed, the neck's cap laid again and the shoulders mushed (as tools/build-body.mjs packs and
+// smooths a posed body), over rig.moved. The returned arrays are the rig's own, reused by the
+// next call; nothing is allocated after a body's first call.
+export function posedArms(rig, base0, arms) {
+  const B = armBody(rig, base0), { R, Q } = B;
   for (const i of rig.moved) { const o = 3 * i; Q[o] = R[o]; Q[o + 1] = R[o + 1]; Q[o + 2] = R[o + 2]; }
   for (const S of ['L', 'R']) if (arms[S]) poseArm(Q, rig.lists[S], rig, S, armEntries(S, arms[S], rig.entries[S]), rig.frame);
   for (const cap of rig.caps) closeCap(Q, cap);

@@ -10,7 +10,7 @@ import * as figure from './figure.js';
 import * as view from './view.js';
 
 const handContact = new HandContact();
-const plane = new THREE.Plane(), tmp = new THREE.Vector3();
+const plane = new THREE.Plane(), tmp = new THREE.Vector3(), armAt = new THREE.Vector3();
 const handHints = { hold:'按住一侧，整手包握', squeeze:'按住衣物或皮肤，两指捏合' };
 const toolHints = { ...handHints, pinch:'拖动杯缘、带子或皮肤' }; // handHints also marks which tools pose the hand
 let tool = 'hold', drag = null;
@@ -64,6 +64,18 @@ function tissueOf(hit) {
   for (const soft of [figure.soft, figure.low]) { const m = soft?.g.mob; if (m && m[a] + m[b] + m[c] > 0) return soft; }
   return null;
 }
+
+// An arm a skin hit lands on, in any tool: {side, which} (the hand and forearm take the wrist, the upper arm and the
+// elbow take the elbow; src/reach.js), or null.
+function armOf(hit) {
+  const { a, b, c } = hit.face, H = figure.H, share = H.reaction?.forearm.share1;
+  if (!H.armRig || !share || H.arm1[a] + H.arm1[b] + H.arm1[c] < 2.7) return null;
+  const P = H.base1;
+  return { side: P[3 * a] + P[3 * b] + P[3 * c] > 0 ? 'L' : 'R', which: share[a] + share[b] + share[c] > 1.5 ? 'wrist' : 'elbow' };
+}
+const toBody = new THREE.Matrix4();
+// a world point into the body's frame
+const bodyPoint = (p, out) => out.copy(p).applyMatrix4(toBody.copy(body.matrixWorld).invert());
 
 // ---- feedback --------------------------------------------------------------------
 const pointers = new Map(), contact = document.getElementById('contact'), handHint = document.getElementById('handHint');
@@ -204,6 +216,7 @@ export function cancelDrag() {
   }
   if (drag?.kind === 'skin') { soft.pins = null; soft.pusher = null; soft.wake(); }
   if (drag?.kind === 'bra') bra.ungrab();
+  if (drag?.kind === 'arm') figure.endArmDrag();
   drag = null; canvas.className = ''; hideContact(); updateToolHint();
 }
 // The figure is about to replace what a drag may be holding.
@@ -213,7 +226,7 @@ onChange(what => {
   else if (what === 'framing' || what === 'lower') updateToolHint();
 });
 export function setTool(name) { cancelDrag(); tool = name; updateToolHint(); }
-// For the checks (debug.js): what the pointer holds now ('legwear', 'bra', 'skin', 'squeeze', 'view', 'pan') or null.
+// For the checks (debug.js): what the pointer holds now ('legwear', 'bra', 'skin', 'squeeze', 'arm', 'view', 'pan') or null.
 export const dragKind = () => drag?.kind ?? null;
 
 // The skin, the garment and the displayed glove consume the same fixed-step pose.
@@ -256,6 +269,11 @@ export function updateDrag(dt, moving) {
   if (!drag?.ray) return;
   const { bra } = figure, soft = drag.soft ?? figure.soft;
   const hit = drag.ray.intersectPlane(plane, tmp); if (!hit) return;
+  if (drag.kind === 'arm') {
+    // the held joint keeps its offset from the grip
+    const p = bodyPoint(hit, armAt).sub(drag.grip).add(drag.joint);
+    figure.moveArmDrag([p.x, p.y, p.z]); return;
+  }
   const dx = hit.x - drag.origin.x, dy = hit.y - drag.origin.y, dz = hit.z - drag.origin.z;
   if (drag.kind === 'legwear') { drag.layer.drag(tmp.set(dx,dy,dz)); return; }
   if (drag.kind === 'squeeze') {
@@ -307,8 +325,12 @@ canvas.addEventListener('pointerdown', e => {
   view.setRay(e);
   const p = e.button === 0 && !e.shiftKey && !e.altKey ? pick(tool !== 'pinch') : null;
   const start = { x: e.clientX, y: e.clientY, t: performance.now() };
-  const { bra } = figure, soft = p?.kind === 'skin' ? tissueOf(p.hit) : null;
-  if (p?.kind === 'legwear' && tool === 'pinch' && p.layer.grab(p.hit.point,p.hit)) {
+  const { bra } = figure, soft = p?.kind === 'skin' ? tissueOf(p.hit) : null, arm = p?.kind === 'skin' ? armOf(p.hit) : null;
+  const joint = arm && figure.beginArmDrag(arm.side, arm.which);
+  if (joint) {
+    // an arm: taken by its hand or forearm (the wrist follows) or its upper arm (the elbow follows), whatever the tool
+    drag = { kind:'arm', origin:p.hit.point.clone(), start, grip:bodyPoint(p.hit.point, new THREE.Vector3()), joint:new THREE.Vector3(...joint) };
+  } else if (p?.kind === 'legwear' && tool === 'pinch' && p.layer.grab(p.hit.point,p.hit)) {
     drag = { kind:'legwear', origin:p.hit.point.clone(), layer:p.layer, start }; updateToolHint();
   } else if (handHints[tool]) {
     if (soft) {
@@ -386,7 +408,7 @@ let hoverQueued = false, lastHover = null;
 export function hover() {
   if (!hoverQueued || drag) return; hoverQueued = false;
   view.setRay(lastHover); const p = pick(tool !== 'pinch');
-  const interactive = p && (p.kind==='legwear' ? tool==='pinch' : p.kind === 'bra' ? !handHints[tool] : Boolean(tissueOf(p.hit)));
+  const interactive = p && (p.kind==='legwear' ? tool==='pinch' : p.kind === 'bra' ? !handHints[tool] : Boolean(tissueOf(p.hit) || armOf(p.hit)));
   canvas.className = interactive ? 'grab' : '';
 }
 

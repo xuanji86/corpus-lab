@@ -3,7 +3,7 @@
 import { catmullClark, applyRows } from './subdiv.js';
 import { CUPS,bandCenterCm,bandInches,cupReference,solveCup,applyCupScale,cupMeasurements,targetBustCm,section } from './cup-size.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
-import { armRig, posedArms, ARM_KEYS } from './pose.js';
+import { armRig, posedArms, ARM_KEYS, HANGING } from './pose.js';
 
 export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -582,12 +582,15 @@ function decodeOffsets(n0, asset, base) {
 function decodeStance(n0, asset, base = null) {
   const { label, feet, give } = base ?? asset;
   if (!Number.isFinite(asset.roll + asset.shift + asset.lift) || ![feet?.left, feet?.right].every(f => f === 'flat' || f === 'ball') || ![1, -1, 0].includes(give)) throw new Error('Invalid stance in body asset');
-  return { ...decodeOffsets(n0, asset, base), roll: asset.roll, shift: asset.shift, lift: asset.lift, label, feet, give };
+  // each hanging forearm's own turn out at the elbow (src/pose.js: an arm's `swing`; tools/body-pose.mjs: forearms)
+  const swing = { L: -(asset.solved?.armL ?? 0), R: asset.solved?.armR ?? 0 };
+  return { ...decodeOffsets(n0, asset, base), roll: asset.roll, shift: asset.shift, lift: asset.lift, label, feet, give, swing };
 }
 // The natural-stance body a view was derived from (itself for a natural view): sides and the rest frame of
 // the skin's detail are read from it.
 export const restOf = H => H.natural ?? H;
-const styleOf = H => { let s = H; while (s.legSource || s.bandSource) s = s.legSource ?? s.bandSource; return s; };
+// The body style a view was derived from (its natural stance, no band, no lower-body sliders).
+export const styleOf = H => { let s = H; while (s.legSource || s.bandSource) s = s.legSource ?? s.bandSource; return s; };
 // Per stance offset entry, the turn the stance gives the skin there (row-major 3 × 3): the rotation of
 // its ring of neighbours (polar part of their cross-covariance), from the style's natural rest to its stance.
 const stanceTurnCache = new WeakMap();
@@ -801,7 +804,7 @@ export function withStance(H, stance) {
 // An arm's angles, checked (spread may be left out); null for an arm that hangs.
 function armAngles(a) {
   if (a == null) return null;
-  const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
+  const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' || k === 'swing' ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
   return out;
 }
 // How far each level-0 vertex follows an arm pose (0..1): not at all where the breasts' tissue lies (the mobile
@@ -825,6 +828,44 @@ function armKeep(style) {
 // the joint markers an arm pose moves, and the joint each is
 const ARM_MARKS = [['leftShoulder', 'upperarm01.L'], ['leftElbow', 'lowerarm01.L'], ['leftWrist', 'wrist.L'], ['rightShoulder', 'upperarm01.R'], ['rightElbow', 'lowerarm01.R'], ['rightWrist', 'wrist.R']];
 const J0 = new Float64Array(3), J1 = new Float64Array(3);
+// The arms posed at angles def ({L, R}) laid into base0 (a copy of H.base0: the vertices a pose moves are rewritten; the
+// page's arm drag lays them each frame into its own copy, src/app/figure.js). Returns posedArms' {R, Q}.
+export function layArms(H, def, base0) {
+  const X = restOf(H), style = styleOf(X), rig = style.armRig(), src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style);
+  const B = posedArms(rig, style.base0, def), { R, Q } = B;
+  for (const v of rig.moved) {
+    if (v >= rig.n0) break;
+    const o = 3 * v, w = keep[v], d0 = Q[o] - R[o], d1 = Q[o + 1] - R[o + 1], d2 = Q[o + 2] - R[o + 2];
+    base0[o] = H.base0[o]; base0[o + 1] = H.base0[o + 1]; base0[o + 2] = H.base0[o + 2];
+    if (!w || !d0 && !d1 && !d2) continue;
+    base0[o] += w * (src.base0[o] + d0 - base0[o]);
+    base0[o + 1] += w * (src.base0[o + 1] - drop + d1 - base0[o + 1]);
+    base0[o + 2] += w * (src.base0[o + 2] + d2 - base0[o + 2]);
+  }
+  return B;
+}
+// An arm's angles as H draws it (side 'L' or 'R'): its pose's, or the hanging arm's with the stance's own turn of the forearm.
+// With the lower-body sliders the hanging hands also swing clear of the hips (swingHands, matchHands, by the pull
+// reaction's share of the forearm, not the arm's own weights): the swing that lays the hand nearest where it hangs is
+// found (the elbow's skin can still differ a little: tools/check-arm-drag.mjs).
+export function armAngles0(H, side) {
+  const a = H.arms, style = styleOf(restOf(H)), down = H.armsDown ?? H, X = restOf(down);
+  const def = a == null || a === 'down' ? null : typeof a === 'string' ? style.armPoses[a] : a;
+  if (def?.[side]) return { ...def[side] };
+  const out = { ...HANGING, swing: down.stance ? style.stances[down.stance].swing[side] : 0 };
+  if (!X.legSource) return out;
+  const rig = style.armRig(), list = rig.lists[side], base0 = down.base0.slice(), arms = { L: null, R: null };
+  const miss = swing => {
+    arms[side] = { ...out, swing }; layArms(down, arms, base0);
+    let w = 0; for (const v of list) if (v < rig.n0) for (let c = 0; c < 3; c++) w = Math.max(w, Math.abs(base0[3 * v + c] - down.base0[3 * v + c]));
+    return w;
+  };
+  // golden section over 30 degrees either side
+  let lo = out.swing - 30, hi = out.swing + 30;
+  for (let it = 0; it < 40; it++) { const m1 = hi - .618 * (hi - lo), m2 = lo + .618 * (hi - lo); if (miss(m1) < miss(m2)) hi = m2; else lo = m1; }
+  out.swing = (lo + hi) / 2;
+  return out;
+}
 // The body H (any stance, band and lower-body sliders) with the given arm pose; 'down' and a body without arm
 // poses give H itself. A pose of body.json is cached per H; angles are posed anew each call. Shares the topology,
 // bindings and caches keyed on them.
@@ -839,16 +880,8 @@ export function withArms(H, arms) {
   if (name && views.has(name)) return views.get(name);
   // the moved skin's offsets, laid on the hanging arms of the body without the stance and the leg sliders (the uniform
   // drop of a longer leg kept)
-  const src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style), base0 = H.base0.slice();
-  const { R, Q } = posedArms(rig, style.base0, def);
-  for (const v of rig.moved) {
-    if (v >= rig.n0) break;
-    const o = 3 * v, w = keep[v], d0 = Q[o] - R[o], d1 = Q[o + 1] - R[o + 1], d2 = Q[o + 2] - R[o + 2];
-    if (!w || !d0 && !d1 && !d2) continue;
-    base0[o] += w * (src.base0[o] + d0 - base0[o]);
-    base0[o + 1] += w * (src.base0[o + 1] - drop + d1 - base0[o + 1]);
-    base0[o + 2] += w * (src.base0[o + 2] + d2 - base0[o + 2]);
-  }
+  const src = X.legSource ?? X, drop = X.legDrop ?? 0, base0 = H.base0.slice();
+  const { R, Q } = layArms(H, def, base0);
   const landmarks = { ...H.landmarks };
   for (const [mark, bone] of ARM_MARKS) {
     rig.point(Q, bone + '____head', J1); rig.point(R, bone + '____head', J0);
@@ -1050,7 +1083,10 @@ function glandRoots(H) {
 export function buildBody(H, p) {
   const M=H.armsDown??H, down=M===H?null:buildBody(M,p);
   const ref=cupReference(M,()=>shape0(M,weights(p,'flat')),refine);
-  const rawN=shape0(H,weights(p,'natural')),rawS=shape0(H,weights(p,'supported'));
+  // the breasts are shaped on the body with its arms hanging, the arms' offsets laid on after: the cup's scale and turn do
+  // not reach the skin an arm moves (an arm dragged on the page moves it by those offsets alone: app/figure.js)
+  const rawN=shape0(M,weights(p,'natural')),rawS=shape0(M,weights(p,'supported'));
+  const armed=P=>{if(M!==H)for(let o=0;o<P.length;o++)P[o]+=H.base0[o]-M.base0[o];return P;};
   const active0=H.cupVertices0;
   const roundness=smooth(.40,.80,p.upper)*(1-smooth(.15,.50,p.sag));
   const frames=roundness?glandRoots(M):null;
@@ -1099,8 +1135,8 @@ export function buildBody(H, p) {
       lastScale=scale;lastDiff=current;scale=Math.max(.0001,scale+clamp(error/slope,-.18,.18));
     }
     fit={scale,measurements};if(ref.known.size>=96)ref.known.delete(ref.known.keys().next().value);ref.known.set(key,fit);
-  }else{const n0=bake(rawN,fit.scale,p.turn);nat=refine(H,n0);nat.p0=n0;}
-  const s0=bake(rawS,fit.scale,.4*p.turn),sup=refine(H,s0);sup.p0=s0;
+  }else{const n0=armed(bake(rawN,fit.scale,p.turn));nat=refine(H,n0);nat.p0=n0;}
+  const s0=armed(bake(rawS,fit.scale,.4*p.turn)),sup=refine(H,s0);sup.p0=s0;
   const measurements={...fit.measurements};
   const flat=ref.wall, n1 = H.n1, mob = H.mob1;
   const { baseN, side, edges, tris, origin } = chestFrame(H, flat);
