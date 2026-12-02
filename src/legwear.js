@@ -795,29 +795,61 @@ export class Legwear {
   }
   // P: the refined fabric in the rest frame. While the legs react to a pull (warp, set by figure.js) the
   // fabric that lies on them is drawn where its skin is drawn; a loose garment is not on the body.
-  drawSurface(P){
-    this.drawn=P;
-    const warp=this.state==='detached'?null:this.warp??null;this.drawnWarp=warp?warp.version:-1;
-    if(warp)P=this.bend(P,warp);
-    accumulateNormals(this.fine.faces,null,P,this.fineNormals,this.all);
-    const a=this.mesh.geometry.attributes;
-    for(let i=0;i<this.src.length;i++){const v=this.src[i],s=3*v,o=3*i;
-      for(let k=0;k<3;k++){a.position.array[o+k]=P[s+k];a.normal.array[o+k]=this.fineNormals[s+k];}
-      a.aStrain.array[i]=this.strain2[v];
+  // again: the fabric P as it was last drawn (redraw). When only the skin vertices warp.changed moved since
+  // that draw (figure.js: the lower tissue swinging under legs otherwise at rest), only the fabric on them is bent
+  // again, and only its normals, its neighbours' and their buffer rows are rewritten: the sums run in the order of
+  // the whole pass, so the result is the same to the bit (tools/check-soft-lower.mjs).
+  // lazy: the two buffers are uploaded whole; give them update ranges if the upload shows in a profile.
+  drawSurface(P,again=false){
+    const warp=this.state==='detached'?null:this.warp??null,hand=Boolean(warp?.hand);
+    const part=again&&!this.dirty&&warp?.changed&&!hand&&!this.drawnHand&&this.drawnWarp===warp.version-1?this.partOf(warp):null;
+    this.drawn=P;this.drawnWarp=warp?warp.version:-1;this.drawnHand=hand;this.drawnPart=part?part.rows.length:0; // rows rewritten, 0: all
+    if(part&&!part.bend.length)return;
+    if(warp)P=this.bend(P,warp,part?.bend);
+    const a=this.mesh.geometry.attributes,N=this.fineNormals,src=this.src,pa=a.position.array,na=a.normal.array;
+    if(part){
+      accumulateNormals(this.fine.faces,part.faces,P,N,part.verts);
+      for(let q=0;q<part.rows.length;q++){const i=part.rows[q],s=3*src[i],o=3*i;
+        pa[o]=P[s];pa[o+1]=P[s+1];pa[o+2]=P[s+2];na[o]=N[s];na[o+1]=N[s+1];na[o+2]=N[s+2];
+      }
+    }else{
+      accumulateNormals(this.fine.faces,null,P,N,this.all);
+      for(let i=0;i<src.length;i++){const v=src[i],s=3*v,o=3*i;
+        for(let k=0;k<3;k++){pa[o+k]=P[s+k];na[o+k]=N[s+k];}
+        a.aStrain.array[i]=this.strain2[v];
+      }
+      a.aStrain.needsUpdate=true;
     }
-    a.position.needsUpdate=a.normal.needsUpdate=a.aStrain.needsUpdate=true;
+    a.position.needsUpdate=a.normal.needsUpdate=true;
     this.mesh.geometry.computeBoundingSphere();
   }
-  redraw() {if(this.drawn)this.drawSurface(this.drawn);}
+  // What a redraw touches when only the skin vertices `changed` moved under the fabric: the fine vertices lying
+  // on them (bend), those and their neighbours (verts: the normals that change), the faces those normals sum
+  // (ascending, as the whole pass visits them) and their rows in the drawn buffers. The seeds move only in an
+  // update(), which counts surfaceRevision.
+  partOf({changed,mask}) {
+    const c=this.part,faces=this.fine.faces;
+    if(c&&c.changed===changed&&c.mask===mask&&c.all===faces&&c.revision===this.surfaceRevision)return c;
+    const seed=this.fineSeed,n=seed.length,on=new Uint8Array(mask.length),moved=new Uint8Array(n),near=new Uint8Array(n),bend=[],verts=[],list=[],rows=[];
+    for(let i=0;i<changed.length;i++)on[changed[i]]=1;
+    for(let i=0;i<n;i++)if(mask[seed[i]]&&on[seed[i]]){moved[i]=1;bend.push(i);}
+    for(const f of faces)if(f.some(v=>moved[v]))for(const v of f)near[v]=1;
+    for(let i=0;i<n;i++)if(near[i])verts.push(i);
+    for(let k=0;k<faces.length;k++)if(faces[k].some(v=>near[v]))list.push(k);
+    for(let r=0;r<this.src.length;r++)if(near[this.src[r]])rows.push(r);
+    return this.part={changed,mask,all:faces,revision:this.surfaceRevision,bend:Uint32Array.from(bend),verts:Uint32Array.from(verts),faces:Uint32Array.from(list),rows:Uint32Array.from(rows)};
+  }
+  redraw() {if(this.drawn)this.drawSurface(this.drawn,true);}
   // Carry each fine vertex with the skin vertex it lies on: that vertex's drawn position, plus the
   // fabric's offset from it turned as its normal turned (so the clearance stays along the normal).
   // lazy: one skin vertex per fabric vertex and no twist about the normal (sub-mm for the ~20° pose);
   // interpolate over the seed's skin faces if the reaction ever bends a joint much further.
-  bend(P,{D3,R3,NR3,mask,hand}) {
+  bend(P,{D3,R3,NR3,mask,hand},only=null) {
     if(this.bent?.length!==P.length)this.bent=new Float32Array(P.length);
     const out=this.bent,seed=this.fineSeed,S=this.skin,N=this.skinNormals;
-    for(let i=0,o=0;i<seed.length;i++,o+=3){
-      const s=seed[i],j=3*s;
+    // only: the fine vertices to bend again (drawSurface), the others kept from the last draw
+    for(let q=0,count=only?only.length:seed.length;q<count;q++){
+      const i=only?only[q]:q,o=3*i,s=seed[i],j=3*s;
       if(!mask[s]){out[o]=P[o];out[o+1]=P[o+1];out[o+2]=P[o+2];continue;}
       const x=P[o]-S[j],y=P[o+1]-S[j+1],z=P[o+2]-S[j+2],ax=N[j],ay=N[j+1],az=N[j+2],bx=NR3[j],by=NR3[j+1],bz=NR3[j+2];
       const c=ax*bx+ay*by+az*bz,wx=ay*bz-az*by,wy=az*bx-ax*bz,wz=ax*by-ay*bx,f=(wx*x+wy*y+wz*z)/(1+Math.max(c,-.9));

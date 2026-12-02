@@ -627,6 +627,8 @@ function placeLow() {
   lowState.faces = facesOf(lowState.dyn3);
   const corners = new Set(); for (const f of lowState.faces) for (const v of H.faces3[f]) if (R.normalMask[v]) corners.add(v);
   lowState.normalVerts = Uint32Array.from(corners); lowState.normalFaces = facesOf(lowState.normalVerts);
+  // every drawn vertex writeLow moves or turns: what the fabric over it has to follow (Legwear.drawSurface)
+  lowState.changed = Uint32Array.from(new Set([...lowState.dyn3, ...corners]));
   let first = Infinity, last = -1;
   for (const v of corners) for (let q = H.v3r.start[v]; q < H.v3r.start[v + 1]; q++) { first = Math.min(first, H.v3r.list[q]); last = Math.max(last, H.v3r.list[q]); }
   lowState.rows = { start: first, count: last - first + 1 };
@@ -706,7 +708,7 @@ function writeReaction(lower, tissue, legs = false) {
   }
   if (pose === ZERO_POSE && react.zero && react.written && !lower && !react.stale) {
     writeLow(W); proxyLegs(W, l1);
-    react.version++; react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version, hand: handOnLegs() };
+    react.version++; react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version, hand: handOnLegs(), changed: lowState.changed };
     for (const layer of legwear.values()) layer.warp = react.warp;
     return true;
   }

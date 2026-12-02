@@ -14,6 +14,8 @@
 // Only the pull (牵拉) takes hold of the lower wear (app/input.js: pick, pointerdown).
 // --only OUTFIT: one outfit (bare, briefs, stockings, pantyhose). --no-pull: without the stocking pull.
 //   - a bounce: the tissue swings, decays and falls asleep at rest within 4 s; the fabric follows it.
+//     while it swings the fabric is redrawn in part (legwear.js: drawSurface); every such frame is the whole
+//     redraw's to the bit, positions and normals;
 // --shots DIR: also save the frames (gestures held, bounce peak and settled, back and side views, two leg presets).
 import assert from 'node:assert/strict';
 import { AWAKE } from './chrome.mjs';
@@ -126,18 +128,32 @@ try {
     }
     // a bounce, from behind
     await evaluate('slp.camera("buttock", 180); __lab.tick(2, 1/120); slp.remember(); click("#bounce"); 0');
-    let peak = 0, peakAt = -1, under = 0, checked = 0;
+    let peak = 0, peakAt = -1, under = 0, checked = 0, partial = 0, differing = 0;
     for (let k = 0; k < 60; k++) {
       await tick(2); const m = await evaluate('slp.swing()');
       if (m.disp > peak) { peak = m.disp; peakAt = k; if (shots && k < 20) await capture(`${outfit}-bounce-peak`); }
       under = Math.max(under, m.under); checked = Math.max(checked, m.checked);
     }
+      // the fabric as drawn against a whole redraw of the same frame
+      const redrawn = await evaluate(`(() => { let partial = 0, differing = 0;
+        for (const layer of __lab.legwear.values()) {
+          if (!layer.mesh.visible || layer.state === 'detached' || !layer.drawn) continue;
+          const a = layer.mesh.geometry.attributes, p = a.position.array.slice(), n = a.normal.array.slice();
+          if (layer.drawnPart) partial++;
+          layer.drawnWarp = -2; layer.redraw();
+          if (layer.drawnPart) throw Error('the forced redraw was not whole');
+          for (let i = 0; i < p.length; i++) if (!Object.is(p[i], a.position.array[i]) || !Object.is(n[i], a.normal.array[i])) differing++;
+        }
+        return { partial, differing }; })()`);
+      partial += redrawn.partial; differing += redrawn.differing;
     const settled = await settle(); await capture(`${outfit}-bounce-settled`);
     assert.ok(peak > 1.5, outfit + ': a bounce must swing the buttocks and thighs by millimetres (' + peak.toFixed(2) + ' mm)');
     assert.equal(under, 0, outfit + ': fabric drawn under the swinging skin');
     assert.ok(settled.asleep && !settled.on && settled.rows && settled.residual === 0 && settled.seconds < 5, outfit + ': the bounce must settle exactly at rest. ' + JSON.stringify(settled));
-    console.log(outfit, 'bounce: peak', peak.toFixed(2), 'mm at', (peakAt * 2 / 120).toFixed(2), 's, fabric vertices checked', checked, ', under skin', under, ', asleep exactly at rest', (1 + settled.seconds).toFixed(1), 's after the bounce');
+    console.log(outfit, 'bounce: peak', peak.toFixed(2), 'mm at', (peakAt * 2 / 120).toFixed(2), 's, fabric vertices checked', checked, ', under skin', under, ', partial redraws', partial, ', asleep exactly at rest', (1 + settled.seconds).toFixed(1), 's after the bounce');
   }
+    assert.equal(differing, 0, outfit + ': a partial redraw of the fabric must equal the whole redraw to the bit');
+    if (COVERS[outfit].length) assert.ok(partial > 20, outfit + ': the swinging tissue must redraw its fabric in part (' + partial + ' frames)');
   if (!only || only === 'stockings') {
     // the hand tools on a stocking over the calf, with no soft tissue under it: nothing takes hold, as on the
     // bra away from the breasts
