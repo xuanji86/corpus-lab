@@ -3,41 +3,12 @@
 //   poseVertices(points, rig, restPose(style));  // points: donor-space [x,y,z] rows, edited in place
 //   poseVertices(points, rig, reaction);         // a second pass composes on top of the stance
 // tools/build-body.mjs wraps this per body style: bodyPositions(styleId, reaction).
-// A pose is an ordered list of joint rotations. Each entry names one bone and turns
-// everything that bone carries (its weighted subtree) about the bone's head:
-//   {bone, axis:[x,y,z], angle}  degrees about an axis given in the parent's frame
-//                                (the bind frame, carried along by every ancestor rotation)
-//   {bone, aim:[x,y,z]}          shortest turn that points head->tail along a world direction
-//                                (with to:'otherBone', head->that bone's head instead)
-//   {bone, twist}                degrees about the bone's own head->tail axis (right hand); not on the forearm
-//                                or the wrist (it throws there)
-//   {bone:'lowerarm01.L', pronate}  the forearm's rotation, degrees (positive pronates, on either side) about the
-//                                elbow->wrist line: none of it at the elbow, all of it at the wrist and the hand,
-//                                rising evenly along the forearm. The wrist takes no turn about that line.
-//   {bone, bend}                 degrees of flexion in the bone's MakeHuman rotation plane
-//                                (knee, elbow: positive flexes; e.g. {bone:'lowerleg01.L',bend:25})
-//   {bone, curl} / {bone, spread} finger flexion toward the palm / abduction in the palm plane
-//   {bone, ..., extra:{bone:s}}  also move the weights of other bones, scaled by s
-//   {bone, ..., about:'otherBone'} turn about that bone's head instead of this one's (e.g. tilt the
-//                                root about spine05 and turn spine05 back: only the pelvis moves)
-// Entries for one bone apply in list order.
+// A pose is an ordered list of joint rotations, the entries and their math in src/pose.js (shared with the page).
 // '.L' bones are on +x. mirror() / symmetric() derive the '.R' entries from them.
 import fs from 'node:fs'; import path from 'node:path';
 import { nearestOnSurface } from './pose-metrics.mjs';
-
-const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
-const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
-const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-const unit=a=>{const l=Math.hypot(...a)||1;return a.map(x=>x/l);};
+import { poseEntry, armEntries, IDENTITY } from '../src/pose.js';
 const deg=Math.PI/180;
-// rotation matrix (row major) about a unit axis
-function axisMatrix(k,ang) {
-  const c=Math.cos(ang),s=Math.sin(ang),t=1-c,[x,y,z]=k;
-  return [t*x*x+c,t*x*y-s*z,t*x*z+s*y, t*x*y+s*z,t*y*y+c,t*y*z-s*x, t*x*z-s*y,t*y*z+s*x,t*z*z+c];
-}
-const mulVec=(m,v)=>[m[0]*v[0]+m[1]*v[1]+m[2]*v[2],m[3]*v[0]+m[4]*v[1]+m[5]*v[2],m[6]*v[0]+m[7]*v[1]+m[8]*v[2]];
-const mulMat=(a,b)=>{const o=new Array(9);for(let r=0;r<3;r++)for(let c=0;c<3;c++)o[3*r+c]=a[3*r]*b[c]+a[3*r+1]*b[3+c]+a[3*r+2]*b[6+c];return o;};
-const IDENTITY=[1,0,0,0,1,0,0,0,1];
 
 export function loadRig(MH, vertexCount) {
   const skel=JSON.parse(fs.readFileSync(path.join(MH,'rigs','default.mhskel'),'utf8'));
@@ -60,7 +31,9 @@ export function loadRig(MH, vertexCount) {
     return carried.get(bone);
   };
   const joint=(points,name)=>{const ids=skel.joints[name],c=[0,0,0];for(const i of ids)for(let k=0;k<3;k++)c[k]+=points[i][k]/ids.length;return c;};
-  return {skel,W,total,children,chain,carry,joint,vertexCount};
+  // the same on flat points (src/pose.js)
+  const point=(P,name,out)=>{const ids=skel.joints[name];out[0]=out[1]=out[2]=0;for(const i of ids)for(let k=0;k<3;k++)out[k]+=P[3*i+k]/ids.length;return out;};
+  return {skel,bones:skel.bones,planes:skel.planes,W,total,children,chain,carry,joint,point,vertexCount};
 }
 
 // The same entry for the other side of the body (.L <-> .R; unsided bones turn the mirrored way).
@@ -234,7 +207,7 @@ export function pressOut(points, faces, movable, surface, {clear, reach, adjacen
 // their displacements summed, so the result does not depend on list order across
 // branches and a symmetric pose of a symmetric body stays exactly symmetric.
 export function poseVertices(points, rig, pose) {
-  const {skel,children,carry,joint}=rig, byBone=new Map();
+  const {skel,children}=rig, byBone=new Map();
   for(const e of pose){
     if(!skel.bones[e.bone])throw Error('Unknown bone in pose: '+e.bone);
     if(!byBone.has(e.bone))byBone.set(e.bone,[]);
@@ -243,90 +216,45 @@ export function poseVertices(points, rig, pose) {
   const live=new Map(); // does this subtree contain a posed bone?
   const hasPose=b=>{if(!live.has(b))live.set(b,byBone.has(b)||(children[b]??[]).some(hasPose));return live.get(b);};
   const heads={};
-  const turnAll=(P,bone,pivot,axis,ang,extra,w=carry(bone))=>{
-    if(Math.abs(ang)<1e-12)return;
-    if(extra){w=w.slice();for(const [b,s] of Object.entries(extra)){const x=rig.W[b]??[];for(const [i,v] of x)w[i]=Math.min(1,w[i]+s*v/rig.total[i]);}}
-    for(let i=0;i<P.length;i++){
-      const a=ang*w[i];if(!a)continue;
-      const p=P[i],v=sub(p,pivot),c=Math.cos(a),s=Math.sin(a),kv=cross(axis,v),kd=dot(axis,v)*(1-c);
-      for(let k=0;k<3;k++)p[k]=pivot[k]+v[k]*c+kv[k]*s+axis[k]*kd;
-    }
-  };
   const visit=(P,bone,frame)=>{
-    const head=joint(P,skel.bones[bone].head);heads[bone]=head;
-    for(const e of byBone.get(bone)??[]){
-      let axis,ang,share;
-      const along=()=>unit(sub(joint(P,e.to?skel.bones[e.to].head:skel.bones[bone].tail),joint(P,skel.bones[bone].head)));
-      if(e.pronate!==undefined){
-        // from none at the elbow to all of it at the wrist, linearly: the even ramp shears the forearm's skin least
-        // (a smoothstep ramp shears its middle half as much again)
-        const side=bone.match(SIDE)?.[1];
-        if(!/^lowerarm01\./.test(bone))throw Error(`${bone}: pronate turns the forearm; write it on lowerarm01.${side??'L'}`);
-        const d=sub(joint(P,skel.bones['wrist.'+side].head),head), length=Math.hypot(...d), c=carry(bone);
-        axis=d.map(x=>x/length);ang=(side==='L'?1:-1)*e.pronate*deg;
-        share=new Float32Array(P.length);
-        for(let i=0;i<P.length;i++)if(c[i])share[i]=c[i]*Math.min(1,Math.max(0,dot(sub(P[i],head),axis)/length));
-      }else if(e.aim){
-        const from=along(),to=unit(e.aim),k=cross(from,to),l=Math.hypot(...k);
-        axis=l>1e-9?k.map(x=>x/l):[0,0,1];ang=Math.atan2(l,dot(from,to));
-      }else if(e.twist!==undefined){
-        if(/^(lowerarm0[12]|wrist)\./.test(bone))throw Error(`${bone}: no twist here. The forearm's rotation is written on the forearm, `+
-          `{bone:'lowerarm01${bone.slice(-2)}', pronate}, spread from the elbow to the wrist; the wrist takes no turn about the forearm's axis`);
-        axis=along();ang=e.twist*deg;
-      }
-      else if(e.bend!==undefined){
-        const [a,b,c]=skel.planes[skel.bones[bone].rotation_plane].map(j=>joint(P,j));
-        axis=unit(cross(sub(b,a),sub(c,a)));ang=-e.bend*deg; // MakeHuman's plane normals make flexion negative
-      }else if(e.curl!==undefined || e.spread!==undefined){
-        let wrist=bone;while(!wrist.startsWith('wrist.'))wrist=skel.bones[wrist].parent;
-        const [a,b,c]=skel.planes[skel.bones[wrist].rotation_plane].map(j=>joint(P,j)), palm=unit(cross(sub(b,a),sub(c,a)));
-        if(e.spread!==undefined){axis=palm;ang=e.spread*deg;}
-        else {axis=unit(cross(palm,along()));ang=e.curl*deg;}
-      }
-      else {axis=unit(mulVec(frame,e.axis));ang=e.angle*deg;}
-      turnAll(P,bone,e.about?joint(P,skel.bones[e.about].head):head,axis,ang,e.extra,share);
-      frame=mulMat(axisMatrix(axis,ang),frame);
-    }
+    const head=rig.point(P,skel.bones[bone].head,new Float64Array(3));heads[bone]=Array.from(head);
+    for(const e of byBone.get(bone)??[])poseEntry(P,null,rig,bone,e,head,frame);
     const next=(children[bone]??[]).filter(hasPose);
     if(next.length===1)return visit(P,next[0],frame);
     if(next.length<2)return;
-    const base=P.map(p=>p.slice()), sum=P.map(()=>[0,0,0]);
+    const base=P.slice(), sum=new Float64Array(P.length);
     for(const child of next){
-      const Q=base.map(p=>p.slice());visit(Q,child,frame);
-      for(let i=0;i<P.length;i++)for(let k=0;k<3;k++)sum[i][k]+=Q[i][k]-base[i][k];
+      const Q=base.slice();visit(Q,child,frame.slice());
+      for(let o=0;o<P.length;o++)sum[o]+=Q[o]-base[o];
     }
-    for(let i=0;i<P.length;i++)for(let k=0;k<3;k++)P[i][k]=base[i][k]+sum[i][k];
+    for(let o=0;o<P.length;o++)P[o]=base[o]+sum[o];
   };
-  if(hasPose('root'))visit(points,'root',IDENTITY);
+  if(hasPose('root')){
+    const P=Float64Array.from(points.flat());
+    visit(P,'root',IDENTITY());
+    points.forEach((p,i)=>{p[0]=P[3*i];p[1]=P[3*i+1];p[2]=P[3*i+2];});
+  }
   return heads;
 }
 
 // The arm poses besides the hanging arms (the runtime's 'down'), in the order the page offers them: a layer of
-// their own over any stance (src/human.js: withArms), posed in the frame of the chest. The build bakes each per
-// body style (tools/build-body.mjs: armField); the runtime holds the breasts' skin still, so the tapes, the cup fit
-// and the sizes stay those of the hanging arms. Each entry has a label (the name on the page) and, per arm it moves
-// (L, R; an arm it leaves hangs as the stance has it), {raise: {off, fwd, bend, bfwd, tw, droop}}: the arm raised
-// (raisedArm), the elbow soft, the wrist dropped. The right arm's angles are those of a left arm, mirrored. Or `from`:
-// a pose of both arms whose arms `sides` this one takes (its offsets are shared).
+// their own over any stance (src/human.js: withArms), posed in the frame of the chest. body.json carries this table;
+// the page poses each on the body as it is (src/pose.js: posedArm) and holds the breasts' skin still, so the tapes,
+// the cup fit and the sizes stay those of the hanging arms. Each entry has a label (the name on the page) and, per arm
+// it moves (L, R; an arm it leaves hangs as the stance has it), that arm's angles (src/pose.js: ARM_KEYS; here the
+// elbow soft, the wrist dropped). The right arm's angles are those of a left arm, mirrored. Or `from`: a pose of both
+// arms whose arms `sides` this one takes.
 // lazy: the upper arm stays within about 150 degrees of hanging (MakeHuman's skinning crushes the shoulder beyond
-// 125 degrees: the build smooths the shoulder, tools/build-body.mjs: mushShoulders); overhead needs corrective shapes.
-const DEG=Math.PI/180;
-// the upper arm `off` degrees from hanging, the elbow `back` degrees behind the coronal plane (out to the side)
-const upperArm=(off,back)=>[Math.sin(off*DEG)*Math.cos(back*DEG),-Math.cos(off*DEG),-Math.sin(off*DEG)*Math.sin(back*DEG)];
-// off, fwd: the upper arm from hanging and turned forward about the vertical (its angle to the coronal plane is
-// asin(sin off sin fwd)); bend, bfwd: the forearm turned that much further up and forward (the elbow soft); tw: the
-// forearm's rotation (pronate; negative supinates); droop: the wrist's flexion; the fingers keep the hanging hand's curl
-const raisedArm=p=>[
-  {bone:'upperarm01.L',to:'lowerarm01.L',aim:upperArm(p.off,-p.fwd)},{bone:'lowerarm01.L',to:'wrist.L',aim:upperArm(p.off+p.bend,-p.fwd-p.bfwd)},
-  {bone:'lowerarm01.L',pronate:p.tw},{bone:'wrist.L',curl:p.droop}];
-const VEE={off:125,fwd:14.5,bend:16,bfwd:14,tw:-30,droop:16}, UP={off:150,fwd:22.4,bend:20,bfwd:14,tw:-30,droop:16};
+// 125 degrees: the page smooths the shoulder, src/pose.js: mush); overhead needs corrective shapes.
+const VEE={off:125,fwd:14.5,bend:16,bfwd:14,pronate:-30,curl:16,spread:0}, UP={off:150,fwd:22.4,bend:20,bfwd:14,pronate:-30,curl:16,spread:0};
 export const ARMS={
-  vee:{label:'斜上举',L:{raise:VEE},R:{raise:VEE}},
-  up:{label:'上举',L:{raise:UP},R:{raise:UP}},
+  vee:{label:'斜上举',L:VEE,R:VEE},
+  up:{label:'上举',L:UP,R:UP},
   raise:{label:'单臂举',from:'vee',sides:['R']},
 };
 // How far the forearm and the hand may turn from the hanging arm, in degrees, per pose entry ({bone:'lowerarm01.L',
-// pronate}, {bone:'wrist.L', curl}, {bone:'wrist.L', spread}): each alone keeps the skin of the forearm and hand
+// pronate}, {bone:'wrist.L', curl}, {bone:'wrist.L', spread}; an arm's angles of the same names, src/pose.js: ARM_KEYS,
+// write them): each alone keeps the skin of the forearm and hand
 // inside SKIN (tools/pose-metrics.mjs) on every body style, two to four degrees short of where it first leaves it;
 // tools/check-wrist.mjs sweeps them and prints where that is.
 // The forearm's rotation keeps its skin far beyond a real forearm's (past 200 degrees): its limit is anatomy's.
@@ -334,6 +262,7 @@ export const ARMS={
 // so the skin there folds at once and the wrist bends little; spread the bend over the wrist (as pronate spreads the
 // forearm's rotation) or add corrective shapes to open these up.
 export const JOINT_LIMITS={lowerarm01:{pronate:[-90,90]},wrist:{curl:[-12,20],spread:[-10,18]}};
-// one arm of a pose (its own, or the one it takes `from`), null if it hangs
+// one arm of a pose (its own angles, or those of the pose it takes `from`), null if it hangs
 export const armOf=(def,side)=>def.from?(def.sides.includes(side)?ARMS[def.from][side]:null):def[side]??null;
-export const armPose=def=>['L','R'].flatMap(side=>{const arm=armOf(def,side);if(!arm)return [];const e=raisedArm(arm.raise);return side==='L'?e:e.map(mirror);});
+// the entries that pose a pose's arms (the build's own posing: tools/check-arm-rig.mjs holds the page's to it)
+export const armPose=def=>['L','R'].flatMap(side=>{const arm=armOf(def,side);return arm?armEntries(side,arm):[];});

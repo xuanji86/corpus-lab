@@ -921,7 +921,7 @@ export function setLegs(values) { Object.assign(params.legs, values); legsQueued
 // The stance (one of stanceIds): rebuilt at the next frame like a lower-body change; what is worn stays
 // as it is and is fitted again.
 export function setStance(stance) { if (params.stance === stance) return; params.stance = stance; legsQueued = true; }
-// The arm pose (one of armIds): rebuilt like a stance change.
+// The arm pose (one of armIds, or each arm's angles: human.js withArms): rebuilt like a stance change.
 export function setArms(arms) { if (params.arms === arms) return; params.arms = arms; legsQueued = true; }
 export const loadStyle = id => loadBodyStyle(rawBody, id);
 export function useStyle(next) { rawBody = next; fitUpperBody(); }

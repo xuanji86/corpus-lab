@@ -19,7 +19,8 @@ export function installDebug() {
     setLegs(values) { figure.setLegs(values); figure.rebuildIfQueued(); },
     // the stance, 'natural' or one of the body's stances (figure.stanceIds; human.js: withStance), rebuilt at once
     setStance(stance) { figure.setStance(stance); figure.rebuildIfQueued(); },
-    // the arm pose, 'down' or one of the body's arm poses (figure.armIds; human.js: withArms), rebuilt at once
+    // the arm pose, 'down', one of the body's arm poses (figure.armIds) or each arm's angles ({L, R}: src/pose.js,
+    // ARM_KEYS; human.js: withArms), rebuilt at once
     setArms(arms) { figure.setArms(arms); figure.rebuildIfQueued(); },
     // the groove under brief leg openings, on or off (before/after views)
     setLegOpeningMarks: figure.setLegOpeningMarks,

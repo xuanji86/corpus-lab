@@ -1,5 +1,5 @@
-// Every arm pose of the table (tools/body-pose.mjs: ARMS; src/human.js: withArms; built by tools/build-body.mjs:
-// armField), without a browser:
+// Every arm pose of the table (tools/body-pose.mjs: ARMS), posed as the page poses it (src/human.js: withArms; src/pose.js),
+// without a browser:
 //   - body.json carries the table's arm poses, in its order, on every style;
 //   - the breasts' skin is the hanging arms' skin, vertex for vertex, and the tapes read the same: bust and
 //     underbust, the measured size and the cup's scale, on every style and band;
