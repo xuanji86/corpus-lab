@@ -3,6 +3,7 @@
 import { catmullClark, applyRows } from './subdiv.js';
 import { CUPS,bandCenterCm,bandInches,cupReference,solveCup,applyCupScale,cupMeasurements,targetBustCm,section } from './cup-size.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
+import { armRig, posedArms, ARM_KEYS } from './pose.js';
 
 export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -167,7 +168,10 @@ export function prepareHuman(j) {
   H.skinSeeds = new Map(j.pelvis?.skinSeeds);
   H.styleId = 'standard';
   H.stances = j.stances && j.reaction ? Object.fromEntries(Object.entries(j.stances).map(([id, a]) => [id, decodeStance(n0, a)])) : {};
-  H.armPoses = {}; for (const [id, a] of Object.entries(j.arms ?? {})) H.armPoses[id] = decodeArms(n0, a, null, H.armPoses);
+  // the arm poses ({label, L, R}: each arm's angles) and the arms' rig, set up when an arm is first posed
+  H.armPoses = Object.fromEntries(Object.entries(j.arms ?? {}).map(([id, a]) => {
+    if (typeof a?.label !== 'string') throw new Error('Invalid arm pose in body asset'); return [id, { label: a.label, L: armAngles(a.L), R: armAngles(a.R) }]; }));
+  if (j.armRig) { const { armRig: asset, arm, faces } = j; let rig = null; H.armRig = () => rig ??= armRig(asset, n0, arm, faces); }
   H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
   H.fullBody = Number.isFinite(j.feetY);
   H.floorY = H.fullBody ? j.feetY + SHIFT_Y : -.5;
@@ -393,7 +397,6 @@ export function applyBodyStyle(H, id, asset) {
       right:spreadPull(standard.reaction.idx.length,standard.reaction.rightAt,standard.reaction.right0,asset.reaction.pullRight)} : null;
   view.legAsset=view.reaction && standard.legAsset && asset.legShapes ? asset.legShapes.ends : null;
   view.stances=Object.fromEntries(Object.entries(standard.stances).filter(([id])=>asset.stances?.[id]).map(([id,base])=>[id,decodeStance(standard.n0,asset.stances[id],base)]));
-  view.armPoses={}; for (const [id,base] of Object.entries(standard.armPoses)) if (asset.arms?.[id] || base.from) view.armPoses[id]=decodeArms(standard.n0,asset.arms?.[id],base,view.armPoses);
   refineBase(view);
   setBodyMeasurements(view,asset,SHIFT_Y+vertical);
   return view;
@@ -789,16 +792,17 @@ export function withStance(H, stance) {
   return view;
 }
 
-// ---- the arm poses (tools/body-pose.mjs: ARMS; built by tools/build-body.mjs: armField) ------------------
-// A layer over any stance: 'down' (the arms hang as the stance has them) or a pose of body.json (H.armPoses, in
-// the page's order). A pose's offsets of a style (level 0, in the frame of the chest) move the arms it names (sides)
-// from the natural stance's hanging arms; the stance's own turn of those forearms is dropped. A one-arm pose may take
-// its arm from a pose of both (from: its id, decoded before it into poses).
-function decodeArms(n0, asset, base, poses) {
-  const { label, sides, from } = base ?? asset;
-  if (typeof label !== 'string' || typeof sides?.left !== 'boolean' || typeof sides?.right !== 'boolean' || from && !poses[from]) throw new Error('Invalid arm pose in body asset');
-  const offsets = from ? poses[from] : decodeOffsets(n0, asset, base);
-  return { idx: offsets.idx, d: offsets.d, ints: offsets.ints, landmarks: offsets.landmarks, label, sides, from };
+// ---- the arm poses (tools/body-pose.mjs: ARMS; posed here: src/pose.js) -------------------------------------
+// A layer over any stance: 'down' (the arms hang as the stance has them), a pose of body.json (H.armPoses, in the
+// page's order: {label, L, R}) or the angles of each arm ({L, R}, src/pose.js: ARM_KEYS; null or left out: that arm
+// hangs). The arms are posed on the style's own body, in the frame of the chest, from its natural stance's hanging
+// arms (src/pose.js: posedArms; the band's grading of the ribs, the leg sliders and the stance leave the arms where the
+// style has them); what the pose moves replaces the stance's own turn of the forearms.
+// An arm's angles, checked (spread may be left out); null for an arm that hangs.
+function armAngles(a) {
+  if (a == null) return null;
+  const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
+  return out;
 }
 // How far each level-0 vertex follows an arm pose (0..1): not at all where the breasts' tissue lies (the mobile
 // skin, level 1, and the vertices it is refined from), rising smoothly over six rings of neighbours from there. So the
@@ -818,33 +822,45 @@ function armKeep(style) {
   armKeeps.set(style, keep);
   return keep;
 }
+// the joint markers an arm pose moves, and the joint each is
+const ARM_MARKS = [['leftShoulder', 'upperarm01.L'], ['leftElbow', 'lowerarm01.L'], ['leftWrist', 'wrist.L'], ['rightShoulder', 'upperarm01.R'], ['rightElbow', 'lowerarm01.R'], ['rightWrist', 'wrist.R']];
+const J0 = new Float64Array(3), J1 = new Float64Array(3);
 // The body H (any stance, band and lower-body sliders) with the given arm pose; 'down' and a body without arm
-// poses give H itself. Cached per H and pose; shares the topology, bindings and caches keyed on them.
+// poses give H itself. A pose of body.json is cached per H; angles are posed anew each call. Shares the topology,
+// bindings and caches keyed on them.
 const armViews = new WeakMap();
 export function withArms(H, arms) {
   if (arms === 'down') return H;
-  const X = restOf(H), style = styleOf(X), A = style.armPoses?.[arms];
-  if (!A) { if (!Object.keys(style.armPoses ?? {}).length) return H; throw new Error('Unknown arm pose: ' + arms); }
-  let views = armViews.get(H); if (!views) armViews.set(H, views = new Map());
-  if (views.has(arms)) return views.get(arms);
-  // from the hanging arms of the body without the stance and the leg sliders, the uniform drop of a longer leg kept
-  const src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style), base0 = H.base0.slice(), S = style.base0;
-  for (let k = 0; k < A.idx.length; k++) {
-    const v = A.idx[k], o = 3 * v, w = keep[v]; if (!w || !(S[o] > 0 ? A.sides.left : A.sides.right)) continue;
-    base0[o] += w * (src.base0[o] + A.d[3 * k] - base0[o]);
-    base0[o + 1] += w * (src.base0[o + 1] - drop + A.d[3 * k + 1] - base0[o + 1]);
-    base0[o + 2] += w * (src.base0[o + 2] + A.d[3 * k + 2] - base0[o + 2]);
+  const X = restOf(H), style = styleOf(X), rig = style.armRig?.(), name = typeof arms === 'string' ? arms : null;
+  if (!rig) return H;
+  const def = name ? style.armPoses[name] : { L: armAngles(arms?.L), R: armAngles(arms?.R) };
+  if (!def) throw new Error('Unknown arm pose: ' + arms);
+  let views = name && armViews.get(H); if (name && !views) armViews.set(H, views = new Map());
+  if (name && views.has(name)) return views.get(name);
+  // the moved skin's offsets, laid on the hanging arms of the body without the stance and the leg sliders (the uniform
+  // drop of a longer leg kept)
+  const src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style), base0 = H.base0.slice();
+  const { R, Q } = posedArms(rig, style.base0, def);
+  for (const v of rig.moved) {
+    if (v >= rig.n0) break;
+    const o = 3 * v, w = keep[v], d0 = Q[o] - R[o], d1 = Q[o + 1] - R[o + 1], d2 = Q[o + 2] - R[o + 2];
+    if (!w || !d0 && !d1 && !d2) continue;
+    base0[o] += w * (src.base0[o] + d0 - base0[o]);
+    base0[o + 1] += w * (src.base0[o + 1] - drop + d1 - base0[o + 1]);
+    base0[o + 2] += w * (src.base0[o + 2] + d2 - base0[o + 2]);
   }
-  const marks = {};
-  for (const [name, d] of Object.entries(A.landmarks)) if (name.startsWith('left') ? A.sides.left : A.sides.right) marks[name] = src.landmarks[name].position.map((x, c) => x + d[c] - (c === 1 ? drop : 0));
   const landmarks = { ...H.landmarks };
-  for (const [name, position] of Object.entries(marks)) landmarks[name] = { vertex: H.landmarks[name].vertex, position };
+  for (const [mark, bone] of ARM_MARKS) {
+    rig.point(Q, bone + '____head', J1); rig.point(R, bone + '____head', J0);
+    if (J1[0] === J0[0] && J1[1] === J0[1] && J1[2] === J0[2]) continue;
+    landmarks[mark] = { vertex: H.landmarks[mark].vertex, position: src.landmarks[mark].position.map((x, c) => x + J1[c] - J0[c] - (c === 1 ? drop : 0)) };
+  }
   const view = { ...H, base0, natural: X, arms, armsDown: H, landmarks };
   refineBase(view);
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
   view.bounds = { min, max, height: max[1] - min[1] };
-  views.set(arms, view);
+  if (name) views.set(name, view);
   return view;
 }
 

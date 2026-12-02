@@ -8,6 +8,7 @@ import { graftPelvis } from './build-pelvis.mjs';
 import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES, ARMS, armPose, armOf } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
 import { catmullClark, applyRows } from '../src/subdiv.js';
+import { neighbours, mushRegion, mushSetup, mushRest, mush, ARM_BONES, ghostRest, flattenLoop, closeCap } from '../src/pose.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
 const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
 const SCALE = .1; // decimetres -> metres
@@ -144,14 +145,12 @@ for (const f of faces) f.forEach((a, k) => { const b = f[(k + 1) % f.length]; if
 const seen = new Set(), caps = [];
 const mc = [0, 0, 0]; for (const p of P) for (let k = 0; k < 3; k++) mc[k] += p[k] / P.length;
 const capRecipes=[];
+// the cut's loop flattened as the page flattens it (src/pose.js: flattenLoop), on rows of [x, y, z]
 function flattenCut(P,loop) {
-  const L = loop.length, c = [0, 0, 0]; for (const i of loop) for (let k = 0; k < 3; k++) c[k] += P[i][k] / L;
-  // flatten the ragged cut onto its mean plane (Newell normal), then close it with an inset ring and a centre
-  let nrm = [0, 0, 0];
-  loop.forEach((a, k) => { const p = P[a], q = P[loop[(k + 1) % L]]; nrm[0] += (p[1] - q[1]) * (p[2] + q[2]); nrm[1] += (p[2] - q[2]) * (p[0] + q[0]); nrm[2] += (p[0] - q[0]) * (p[1] + q[1]); });
-  const nl = Math.hypot(...nrm); nrm = nrm.map(x => x / nl);
-  for (const i of loop) { const d = (P[i][0] - c[0]) * nrm[0] + (P[i][1] - c[1]) * nrm[1] + (P[i][2] - c[2]) * nrm[2]; for (let k = 0; k < 3; k++) P[i][k] -= d * nrm[k]; }
-  return {c,nrm};
+  const F=Float64Array.from(loop.flatMap(i=>P[i])), c=new Float64Array(3), nrm=new Float64Array(3);
+  flattenLoop(F,loop.map((_,k)=>k),c,nrm);
+  loop.forEach((i,k)=>{for(let a=0;a<3;a++)P[i][a]=F[3*k+a];});
+  return {c:Array.from(c),nrm:Array.from(nrm)};
 }
 for (const start of [...next.keys()]) {
   if (seen.has(start)) continue; const loop = []; let v = start;
@@ -518,9 +517,10 @@ function pack(posed,rest) {
   const pos=new Array(P.length);
   for(const [source,i]of remap)pos[i]=posed[source].slice();
   pelvis.pose(pos,posed,rest);
-  for(const {loop,ring,ci} of capRecipes) {
-    const {c}=flattenCut(pos,loop);pos[ci]=c;
-    loop.forEach((v,k)=>{pos[ring[k]]=pos[v].map((x,a)=>c[a]+.86*(x-c[a]));});
+  for(const {loop,ring,ci} of capRecipes) { // as the page lays the cap again (src/pose.js: closeCap)
+    const ids=[...loop,...ring,ci], L=loop.length, F=new Float64Array(3*ids.length);F.set(loop.flatMap(i=>pos[i]));
+    closeCap(F,{loop:loop.map((_,k)=>k),ring:ring.map((_,k)=>L+k),ci:2*L});
+    ids.forEach((i,k)=>{pos[i]=[F[3*k],F[3*k+1],F[3*k+2]];});
   }
   return pos;
 }
@@ -666,7 +666,7 @@ const fits=new Map(), fitRest=new Map(); // the stance's leg fits (endFit, below
 let surface1=null;
 export const SWAY_TAPER=[.08,.18]; // the lowest cage vertex the mobile breast skin is refined from lies at .1826
 let swaySurface=null, packedAdjacency=null;
-const packedNeighbours=()=>packedAdjacency??=(()=>{const a=Array.from({length:P.length},()=>[]);for(const f of faces)f.forEach((u,k)=>{const v=f[(k+1)%f.length];if(!a[u].includes(v)){a[u].push(v);a[v].push(u);}});return a;})();
+const packedNeighbours=()=>packedAdjacency??=neighbours(P.length,faces);
 const solveRoot=(f,a,b,tol,steps=24)=>{ // Illinois regula falsi on a bracket; returns the last x tried
   let fa=f(a),fb=f(b),side=0,x=a;
   if(fa*fb>0)return Math.abs(fa)<Math.abs(fb)?(f(a),a):(f(b),b);
@@ -788,53 +788,27 @@ function stanceAsset(stance,fields) {
     landmarks:sparse.landmarks(id),solved:s.solved,d:sparse.d(id)};};
   return {idx:sparse.idx,feet:{left:def.feet.L,right:def.feet.R},give:def.give==='L'?1:def.give==='R'?-1:0,of};
 }
-// Delta mush (Mancewicz et al. 2014) of the shoulder: where the arm's weight blends into the trunk (and three rings
-// round it), the skinned pose is smoothed and the rest's own relief laid back on in the smoothed surface's frame. Linear
-// blend skinning folds the neck root, the armpit and the deltoid as the arm rises; this keeps their volume. R, Q: packed
-// rest and posed positions (metres); returns Q mushed.
-// lazy: uniform Laplacian, MUSH_STEPS halvings toward the ring mean, the frame's tangent from the first neighbour.
-const MUSH_STEPS=12;
+// The shoulders smoothed as the page smooths them (src/pose.js: mush): R, Q packed rest and posed positions (metres);
+// returns Q mushed.
+let mushTopology=null;
 function mushShoulders(R,Q) {
-  const n=R.length/3, adj=packedNeighbours(), region=Uint8Array.from(arm,w=>w>.02&&w<.98?1:0);
-  for(let r=0;r<3;r++){const grown=region.slice();for(let i=0;i<n;i++)if(!region[i]&&adj[i].some(j=>region[j]))grown[i]=1;region.set(grown);}
-  const smoothed=X=>{let A=X.slice();for(let k=0;k<MUSH_STEPS;k++){const B=A.slice();for(let i=0;i<n;i++){if(!region[i])continue;const o=3*i,a=adj[i];for(let c=0;c<3;c++){let s=0;for(const j of a)s+=A[3*j+c];B[o+c]=.5*A[o+c]+.5*s/a.length;}}A=B;}return A;};
-  const normals=X=>{const N=new Float64Array(3*n);for(const f of faces)for(let k=1;k+1<f.length;k++){const a=3*f[0],b=3*f[k],c=3*f[k+1];
-    const u=[X[b]-X[a],X[b+1]-X[a+1],X[b+2]-X[a+2]],v=[X[c]-X[a],X[c+1]-X[a+1],X[c+2]-X[a+2]],m=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
-    for(const o of [a,b,c])for(let q=0;q<3;q++)N[o+q]+=m[q];}return N;};
-  const frame=(X,N,i)=>{ // tangent, bitangent, normal at vertex i
-    const o=3*i,l=Math.hypot(N[o],N[o+1],N[o+2])||1,nn=[N[o]/l,N[o+1]/l,N[o+2]/l],j=3*adj[i][0];
-    let t=[X[j]-X[o],X[j+1]-X[o+1],X[j+2]-X[o+2]];const d=t[0]*nn[0]+t[1]*nn[1]+t[2]*nn[2];t=t.map((x,q)=>x-d*nn[q]);const lt=Math.hypot(...t)||1;t=t.map(x=>x/lt);
-    return [t,[nn[1]*t[2]-nn[2]*t[1],nn[2]*t[0]-nn[0]*t[2],nn[0]*t[1]-nn[1]*t[0]],nn];
-  };
-  const Rs=smoothed(R),Qs=smoothed(Q),NR=normals(Rs),NQ=normals(Qs),out=Q.slice();
-  for(let i=0;i<n;i++){
-    if(!region[i])continue;
-    const o=3*i,F=frame(Rs,NR,i),G=frame(Qs,NQ,i),local=F.map(e=>e[0]*(R[o]-Rs[o])+e[1]*(R[o+1]-Rs[o+1])+e[2]*(R[o+2]-Rs[o+2]));
-    for(let c=0;c<3;c++)out[o+c]=Qs[o+c]+local[0]*G[0][c]+local[1]*G[1][c]+local[2]*G[2][c];
-  }
+  const S=mushTopology??=mushSetup(mushRegion(arm,packedNeighbours()),packedNeighbours(),faces);
+  const out=Q.slice(), M=mush(S,mushRest(S,R),Q,new Float64Array(3*S.region.length));
+  S.region.forEach((v,k)=>{for(let c=0;c<3;c++)out[3*v+c]=M[3*k+c];});
   return out;
 }
-// One arm pose of the table (body-pose.mjs: ARMS) on one body style: the offsets of what it moves from the style's
-// natural stance (metres; the shoulder mushed) and of the elbow and wrist markers.
-function armField(id,def) {
-  const profile=profiles[id], N=bodyPositions(id), n=N.length/3, pts=adult(profile,armPose(def)), Q=pack(pts,morph(profile)), natural=adult(profile);
-  const M=mushShoulders(N,Float64Array.from({length:3*n},(_,o)=>Q[Math.floor(o/3)][o%3]*SCALE));
-  const d=new Float64Array(3*n);for(let o=0;o<3*n;o++)d[o]=M[o]-N[o];
-  const landmarks={};
-  for(const [name,bone] of Object.entries(LANDMARK_BONES)){
-    const v=joint(pts,bone+'____head').map((x,k)=>(x-joint(natural,bone+'____head')[k])*SCALE);
-    if(v.some(x=>Math.abs(x)>=5e-6))landmarks[name]=v;
-  }
-  return {d,landmarks};
-}
-// What the runtime needs of a pose besides its offsets (src/human.js: decodeArms): per arm whether it moves.
-function armMeta(arms) {
-  const def=ARMS[arms];
-  return {label:def.label,sides:{left:Boolean(armOf(def,'L')),right:Boolean(armOf(def,'R'))},...(def.from?{from:def.from}:{})};
-}
-function armAsset(arms,fields) {
-  const sparse=sparseFields(fields);
-  return {...armMeta(arms),idx:sparse.idx,of:id=>({landmarks:sparse.landmarks(id),d:sparse.d(id)})};
+// One arm pose of the table as the build itself poses it (tools/check-arm-rig.mjs holds the page's poses to it): the
+// style's donor posed with the pose's entries (body-pose.mjs: armPose), packed, its shoulders smoothed (metres), and the
+// joint markers. The donor's neck cut is posed as body.json has it, flattened (as the page poses it): posing the ragged
+// cut and flattening it afterwards lays the cap up to .06 mm elsewhere.
+export function armReference(id,def) {
+  const profile=profiles[id], N=bodyPositions(id), n=N.length/3, pts=adult(profile), rest=pack(pts,morph(profile)), donorOf=new Map();
+  for(const [source,i] of remap)donorOf.set(i,source);
+  for(const {loop} of capRecipes)for(const v of loop)pts[donorOf.get(v)]=rest[v].slice();
+  poseVertices(pts,rig,armPose(def));
+  const Q=pack(pts,morph(profile));
+  const pos=mushShoulders(N,Float64Array.from({length:3*n},(_,o)=>Q[Math.floor(o/3)][o%3]*SCALE));
+  return {pos,rest:N,landmarks:Object.fromEntries(Object.entries(LANDMARK_BONES).map(([name,bone])=>[name,joint(pts,bone+'____head').map(x=>x*SCALE)]))};
 }
 for(const [id,profile]of Object.entries(profiles)) {
   if(id==='standard')continue;
@@ -921,6 +895,76 @@ export function seedLegFits(id,ends) {
   for(const [key,pair] of Object.entries(ends))pair.forEach((e,s)=>fits.set(profiles[id].label+key+(s?1:-1),e.fit));
 }
 
+// ---- the arms' rig, for the page (src/pose.js: armRig, posedArms) ---------------------------------------
+// The page poses the arms on the body's own vertices with the build's own math. It needs, per side, the bones from the
+// clavicle to the hand (src/pose.js: ARM_BONES; the hand's and fingers' weights are the wrist's), each bone's share of
+// every level-0 vertex (the authored weights over their sum, as rig.carry reads them), the joints and the rotation
+// planes. MakeHuman's joints are small helper cubes inside the limbs, not skin: each cube corner is shipped as a ghost
+// point (numbered after the vertices, the left arm's first), weighted like the corner and placed at rest as a fixed
+// affine combination of the skin round it (src/pose.js: ghostRest), exact on every body style.
+//   weights  {bone: {idx: point gaps, w: shares × 1e6}}
+//   ghosts   [{idx: vertex gaps, a: coefficients × 1e6 (the first vertex takes what the others leave)}], point n0 + k
+//   joints   {joint name: points}; planes {plane name: [joint, joint, joint]}
+//   caps     [{loop, ring, ci}]: the neck's cut, laid again on the posed loop (src/pose.js: closeCap)
+// lazy: GHOST_RING skin vertices a corner (the fewer, the larger the coefficients: at 96 the shipped skin's 10 µm rounding
+// moves a ghost 0.01 mm, at 200 under 0.008 mm); fit a cube's eight corners on one ring to ship fewer vertex numbers.
+const GHOST_RING=200;
+function armRigAsset() {
+  const n0=P.length, styles=bodyStyleIds.map(id=>({rest:bodyPositions(id),donor:adult(profiles[id])})), ghostOf=new Map(), ghosts=[];
+  const solve=(M,b)=>{ // Gaussian elimination with partial pivoting, M square (rows), in place
+    const n=b.length;
+    for(let c=0;c<n;c++){
+      let p=c;for(let r=c+1;r<n;r++)if(Math.abs(M[r][c])>Math.abs(M[p][c]))p=r;
+      [M[c],M[p]]=[M[p],M[c]];[b[c],b[p]]=[b[p],b[c]];
+      for(let r=c+1;r<n;r++){const f=M[r][c]/M[c][c];for(let k=c;k<n;k++)M[r][k]-=f*M[c][k];b[r]-=f*b[c];}
+    }
+    const x=new Array(n).fill(0);for(let r=n-1;r>=0;r--){let s=b[r];for(let k=r+1;k<n;k++)s-=M[r][k]*x[k];x[r]=s/M[r][r];}
+    return x;
+  };
+  // a ghost at donor vertex h: the GHOST_RING nearest skin vertices on its side, coefficients nearest the inverse-distance
+  // weights that reproduce it on every style (and sum to 1)
+  const ghost=h=>{
+    if(ghostOf.has(h))return ghostOf.get(h);
+    const g=styles.map(s=>s.donor[h].map(x=>x*SCALE)), R0=styles[0].rest, side=Math.sign(g[0][0]);
+    const near=[];for(let i=0;i<nSkin;i++)if(side*R0[3*i]>0)near.push([Math.hypot(R0[3*i]-g[0][0],R0[3*i+1]-g[0][1],R0[3*i+2]-g[0][2]),i]);
+    near.sort((a,b)=>a[0]-b[0]);const ids=near.slice(0,GHOST_RING).map(([,i])=>i), a0=ids.map((_,k)=>1/near[k][0]), s0=a0.reduce((a,b)=>a+b);a0.forEach((_,k)=>a0[k]/=s0);
+    // rows: the standard's three coordinates about its ghost, each other style's as its change from the standard's, the sum
+    const rows=[],rhs=[];
+    styles.forEach((s,j)=>{for(let c=0;c<3;c++){rows.push(ids.map(i=>s.rest[3*i+c]-(j?R0[3*i+c]:g[0][c])));rhs.push(j?g[j][c]-g[0][c]:0);}});
+    rows.push(ids.map(()=>1));rhs.push(1);
+    const scale=rows.map(r=>Math.hypot(...r)||1), C=rows.map((r,q)=>r.map(x=>x/scale[q])), d=rhs.map((x,q)=>x/scale[q]-C[q].reduce((s,v,k)=>s+v*a0[k],0));
+    const lam=solve(C.map(r=>C.map(q=>r.reduce((s,v,k)=>s+v*q[k],0))),d), a=a0.map((x,k)=>x+C.reduce((s,r,q)=>s+r[k]*lam[q],0));
+    // shipped: in vertex order, rounded, read back as the page reads it
+    const order=ids.map((i,k)=>[i,Math.round(a[k]*1e6)]).sort((x,y)=>x[0]-y[0]), item={idx:order.map(([i],k)=>k?i-order[k-1][0]:i),a:order.map(([,x])=>x)};
+    const worst=Math.max(...styles.map((s,j)=>{const at=new Float64Array(3);ghostRest(s.rest,order.map(([i])=>i),item.a,at);return Math.max(...[0,1,2].map(c=>Math.abs(at[c]-g[j][c])));}));
+    if(worst>2e-6)throw Error(`ghost of donor vertex ${h}: its skin ring reproduces it only to ${(worst*1e3).toFixed(4)} mm`);
+    const k=n0+ghosts.length;ghosts.push(item);ghostOf.set(h,k);return k;
+  };
+  const point=h=>remap.has(h)?remap.get(h):ghost(h);
+  const sides={};
+  for(const S of ['L','R']){
+    const bones=ARM_BONES.map(b=>b+'.'+S), group=new Map();
+    for(const b of rig.chain(bones[0])){let a=b;while(!bones.includes(a))a=rig.skel.bones[a].parent;group.set(b,a);}
+    const joints={},planes={};
+    for(const b of bones){
+      const plane=rig.skel.bones[b].rotation_plane;planes[plane]=rig.skel.planes[plane];
+      for(const j of [b+'____head',b+'____tail',...planes[plane]])joints[j]??=rig.skel.joints[j].map(point);
+    }
+    const shares=Object.fromEntries(bones.map(b=>[b,new Map()]));
+    for(const [b,into] of group)for(const [i,x] of rig.W[b]??[]){
+      const p=remap.has(i)?remap.get(i):ghostOf.get(i);if(p===undefined)continue; // skin cropped away, or a helper no joint uses
+      const m=shares[into];m.set(p,(m.get(p)??0)+x/rig.total[i]);
+    }
+    const weights={};
+    for(const b of bones){
+      const list=[...shares[b]].map(([p,w])=>[p,Math.round(w*1e6)]).filter(([,w])=>w).sort((x,y)=>x[0]-y[0]);
+      weights[b.slice(0,-2)]={idx:list.map(([p],k)=>k?p-list[k-1][0]:p),w:list.map(([,w])=>w)};
+    }
+    sides[S]={weights,joints,planes};
+  }
+  // every ghost a joint uses is numbered by now: the weights above reached them
+  return {...sides,ghosts,caps:capRecipes.map(({loop,ring,ci})=>({loop,ring,ci}))};
+}
 const out = {
   source: 'MakeHuman base and targets (CC0); Adult female genitalia remapped, MTKnife/MHteam (CC0 OBJ, AGPL3 binding). See CREDITS.md.',
   pelvis: { firstVertex:pelvis.start, skinSeeds:pelvis.seeds, posterior:pelvis.posterior },
@@ -932,7 +976,7 @@ const file = path.join(here, '..', 'public', 'body.json');
   const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
-export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset, armField };
+export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset, armRigAsset };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
   // The stances and the arm poses (body-pose.mjs: STANCES, ARMS, in the page's order): body.json carries each one's support, labels and
@@ -948,18 +992,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
     for (const [,data] of styleFiles) data.stances[stance]=asset.of(data.id);
     stanceLog.push(`${stance} support ${asset.idx.length} vertices, ${(JSON.stringify(out.stances[stance]).length/1024).toFixed(0)} KB + styles ${styleFiles.map(([,data])=>(JSON.stringify(data.stances[stance]).length/1024).toFixed(0)).join(' / ')} KB`);
   }
-  // The arm poses (body-pose.mjs: ARMS, in the page's order), shipped as the stances are; a one-arm pose that takes its
-  // arm from a pose of both ships no offsets of its own.
-  // lazy: every arm pose ships in body.json and the style files (about 0.95 MB in all); load the ones not chosen on
-  // demand if the list grows.
-  out.arms={}; for (const [,data] of styleFiles) data.arms={};
-  for (const [arms,def] of Object.entries(ARMS)) {
-    if (def.from) { out.arms[arms]=armMeta(arms); continue; }
-    const asset=armAsset(arms,Object.fromEntries(bodyStyleIds.map(id=>[id,armField(id,def)])));
-    out.arms[arms]={label:asset.label,sides:asset.sides,idx:asset.idx,...asset.of('standard')};
-    for (const [,data] of styleFiles) data.arms[arms]=asset.of(data.id);
-    stanceLog.push(`arms ${arms} support ${asset.idx.length} vertices, ${(JSON.stringify(out.arms[arms]).length/1024).toFixed(0)} KB + styles ${styleFiles.map(([,data])=>(JSON.stringify(data.arms[arms]).length/1024).toFixed(0)).join(' / ')} KB`);
-  }
+  // The arm poses (body-pose.mjs: ARMS, in the page's order): each arm's angles, posed by the page on the arms' rig.
+  out.armRig=armRigAsset();
+  out.arms=Object.fromEntries(Object.entries(ARMS).map(([id,def])=>[id,{label:def.label,L:armOf(def,'L'),R:armOf(def,'R')}]));
+  stanceLog.push(`arms: the rig ${(JSON.stringify(out.armRig).length/1024).toFixed(0)} KB, ${out.armRig.ghosts.length} ghosts`);
   // The standard ends ship in body.json; a style file stores its own as differences from them
   // (they differ mainly where the stance makes room differently).
   // lazy: a style's pull differences under 0.25 mm are dropped (the full-load pull is itself a
