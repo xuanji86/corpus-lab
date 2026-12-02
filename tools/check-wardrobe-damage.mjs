@@ -14,6 +14,9 @@ const profile=await mkdtemp(path.join(tmpdir(),'corpus-damage-'));
 const exe=process.env.CHROME_PATH??(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'google-chrome');
 const browser=spawn(exe,['--headless','--no-first-run','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:'ignore'});
 const exited=once(browser,'close');
+// lazy: ANSWER (ms), what one call may take; the longest step of a loaded suite takes well under a minute. A call Chrome
+// never answers (or a Chrome that does not stop) fails here, naming it, instead of waiting out the suite's 20 minutes.
+const ANSWER = 180e3;
 let socket;
 try {
   let port;
@@ -23,7 +26,7 @@ try {
   assert.ok(port,'Chrome did not open its debugging socket');
   const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
   socket=new WebSocket(pages.find(p=>p.type==='page').webSocketDebuggerUrl);
-  await once(socket,'open');
+  await once(socket,'open',{signal:AbortSignal.timeout(ANSWER)});
   const pending=new Map(),errors=[];let seq=0;
   socket.addEventListener('message',({data})=>{
     const reply=JSON.parse(data);
@@ -32,7 +35,10 @@ try {
     if(resolve){pending.delete(reply.id);resolve(reply);}
   });
   async function call(method,params={}) {
-    const id=++seq,result=new Promise(resolve=>pending.set(id,resolve));
+    const id=++seq,result=new Promise((resolve,reject)=>{
+      pending.set(id,resolve);
+      setTimeout(()=>{if(pending.delete(id))reject(Error(`Chrome did not answer ${method} ${JSON.stringify(params).slice(0,300)} in ${ANSWER/1000} s`));},ANSWER).unref();
+    });
     socket.send(JSON.stringify({id,method,params}));const reply=await result;
     if(reply.error)throw Error(reply.error.message);return reply.result;
   }
@@ -180,7 +186,7 @@ try {
   }
   assert.deepEqual(errors,[]);console.log('ok');
 } finally {
-  socket?.close();browser.kill();await exited;await rm(profile,{recursive:true,force:true,maxRetries:3});
+  socket?.close();browser.kill();await Promise.race([exited,pause(10000).then(()=>browser.kill('SIGKILL'))]);await exited;await rm(profile,{recursive:true,force:true,maxRetries:3});
 }
 
 function __groundThreshold(floor) { return floor+.045; }

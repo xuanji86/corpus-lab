@@ -33,6 +33,9 @@ const chrome = spawn(executable, ['--headless', '--disable-background-networking
 const pending = new Map();
 let next = 0, buffer = '';
 const stopped = new Promise(resolve => chrome.on('close', resolve));
+// lazy: ANSWER (ms), what one call may take; the longest step of a loaded suite takes well under a minute. A call Chrome
+// never answers (or a Chrome that does not stop) fails here, naming it, instead of waiting out the suite's 20 minutes.
+const ANSWER = 180e3;
 chrome.on('error', error => { for (const task of pending.values()) task.reject(error); });
 chrome.on('close', () => { for (const task of pending.values()) task.reject(new Error('Chrome closed before returning a result')); });
 chrome.stdio[4].setEncoding('utf8').on('data', chunk => {
@@ -50,6 +53,7 @@ chrome.stdio[4].setEncoding('utf8').on('data', chunk => {
 function send(method, params = {}, sessionId) {
   return new Promise((resolve, reject) => {
     const id = ++next; pending.set(id, { resolve, reject });
+    setTimeout(() => { if (pending.delete(id)) reject(new Error(`Chrome did not answer ${method} ${JSON.stringify(params).slice(0, 300)} in ${ANSWER / 1000} s`)); }, ANSWER).unref();
     chrome.stdio[3].write(JSON.stringify({ method, params, id, sessionId }) + '\0');
   });
 }
@@ -789,5 +793,5 @@ try {
   }
   console.log('ok');
 } finally {
-  chrome.kill(); await stopped; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  chrome.kill(); await Promise.race([stopped, pause(10000).then(() => chrome.kill('SIGKILL'))]); await stopped; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
 }
