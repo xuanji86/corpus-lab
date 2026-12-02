@@ -17,6 +17,7 @@
 // The leg pulls do not depend on the body band: it grades the rib cage only (check-interaction --sizing-fit).
 // --legs: only the left thigh pull, on every body style at corners of the lower-body sliders (human.js: withLegs).
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -30,7 +31,7 @@ const legsMode = process.argv.includes('--legs');
 const LEG_CORNERS = [{ hips: 1, buttocks: 1, thigh: 1, calf: 1, length: 1 }, { hips: -1, buttocks: -1, thigh: -1, calf: -1, length: -1 }, { hips: 1, buttocks: -1, thigh: 1, calf: -1, length: -1 }];
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-reaction-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 let socket;
 try {

@@ -1,5 +1,6 @@
 // Start the preview with node serve.mjs, then run node tools/check-shadows.mjs [preview URL].
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
 import { once } from 'node:events';
@@ -88,7 +89,7 @@ const server = http.createServer((req, res) => {
 server.listen(0, '127.0.0.1'); await once(server, 'listening');
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-shadow-'));
 try {
-  const { stdout } = await promisify(execFile)(chrome, ['--headless', '--no-first-run', '--force-device-scale-factor=1',
+  const { stdout } = await promisify(execFile)(chrome, ['--headless', ...AWAKE, '--no-first-run', '--force-device-scale-factor=1',
     '--dump-dom', '--virtual-time-budget=15000', '--user-data-dir=' + profile,
     'http://127.0.0.1:' + server.address().port + '/__shadow-test'], { timeout: 60000 });
   const text = stdout.match(/<output id="result">([^<]*)<\/output>/)?.[1];

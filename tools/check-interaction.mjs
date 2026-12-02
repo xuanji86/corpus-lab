@@ -12,6 +12,7 @@
 // HAND_SCREENSHOTS saves the checked hand poses as PNGs.
 // Node 20+ and a system Chrome/Chromium. Set CHROME_PATH to select a different binary.
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { handSurfaceSample } from './hand-surface.mjs';
@@ -28,7 +29,7 @@ const url = process.argv.slice(2).find(arg => !arg.startsWith('--')) || 'http://
 const executable = process.env.CHROME_PATH || (process.platform === 'darwin'
   ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-test-'));
-const chrome = spawn(executable, ['--headless', '--disable-background-networking', '--no-first-run',
+const chrome = spawn(executable, ['--headless', ...AWAKE, '--disable-background-networking', '--no-first-run',
   '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
 const pending = new Map();
 let next = 0, buffer = '';
@@ -793,5 +794,5 @@ try {
   }
   console.log('ok');
 } finally {
-  chrome.kill(); await Promise.race([stopped, pause(10000).then(() => chrome.kill('SIGKILL'))]); await stopped; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  chrome.kill(); await Promise.race([stopped, pause(10000, null, { ref: false }).then(() => chrome.kill('SIGKILL'))]); await stopped; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
 }

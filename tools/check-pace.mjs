@@ -5,6 +5,7 @@
 //     movement starts at the step it had reached.
 // Requires Node 22+ and a local Chrome.
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -15,7 +16,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 const url = process.argv[2] ?? 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-pace-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 // the headless Chrome goes with this process however it ends (an interrupt, a kill, a hang on the way out)
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { browser.kill('SIGKILL'); process.exit(1); });

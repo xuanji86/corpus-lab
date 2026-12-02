@@ -9,6 +9,7 @@
 // Prints the drawn frame's time while the arm moves, at the page's own speed and with the CPU slowed four times, and what
 // it is spent on (figure.js: armDragNow().cost; the renderer's own calls; the rest of the frame), each part's median.
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -20,7 +21,7 @@ const url = process.argv[2] ?? 'http://localhost:5178/', FOLLOW = 4, RELEASE = 1
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 async function session(rate) {
   const profile = await mkdtemp(path.join(tmpdir(), 'corpus-arm-drag-'));
-  const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+  const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
   const exited = once(browser, 'close');
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { browser.kill('SIGKILL'); process.exit(1); });
   process.on('exit', () => { if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL'); });

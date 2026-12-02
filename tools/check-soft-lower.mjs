@@ -16,6 +16,7 @@
 //   - a bounce: the tissue swings, decays and falls asleep at rest within 4 s; the fabric follows it.
 // --shots DIR: also save the frames (gestures held, bounce peak and settled, back and side views, two leg presets).
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -27,7 +28,7 @@ const argv = process.argv.slice(2), shotsAt = argv.indexOf('--shots'), shots = s
 const url = argv.find((a, i) => !a.startsWith('--') && !['--shots', '--only'].includes(argv[i - 1])) ?? 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-soft-lower-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', '--no-first-run', '--hide-scrollbars', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--hide-scrollbars', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 let socket;
 try {

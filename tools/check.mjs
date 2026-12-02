@@ -7,6 +7,7 @@
 // that measure time (solo) run one at a time after the rest. A check that fails, or outlasts LIMIT, is reported with
 // its output and the others go on; the run exits 1. Stopping the run stops every check and its Chrome.
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { STANCES, ARMS } from './body-pose.mjs';
@@ -49,6 +50,9 @@ if (list) { for (const [name, cmd] of set) console.log(name.padEnd(34) + cmd); p
 if (!picked.length) { console.error(`No check is named like ${args.join(', ')}. Names: ${set.map(c => c[0]).join(', ')}`); process.exit(2); }
 
 const tools = fileURLToPath(new URL('.', import.meta.url)), running = new Set(), failed = [], times = [];
+// a Chrome started without AWAKE stops when the display sleeps (chrome.mjs): the check hangs, or its gestures do nothing
+const asleep = browser ? [...new Set(set.map(c => c[1].split(' ')[0]))].filter(file => !readFileSync(tools + file, 'utf8').includes('...AWAKE')) : [];
+if (asleep.length) { console.error(`${asleep.join(', ')}: Chrome is started without ...AWAKE (tools/chrome.mjs) and stops when the display sleeps. Import AWAKE and put ...AWAKE among the arguments Chrome is started with.`); process.exit(2); }
 const stop = () => { for (const child of running) try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { stop(); process.exit(1); });
 process.on('exit', stop);

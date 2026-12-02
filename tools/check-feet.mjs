@@ -10,6 +10,7 @@
 // In the sole view the pull tears the sole of the stockings and of the pantyhose (skin shows in the hole) and a
 // light pull does not; the other tools turn the view there.
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -20,7 +21,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 const url = process.argv[2] || 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-feet-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 try {
   let port;

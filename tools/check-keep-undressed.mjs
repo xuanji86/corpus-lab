@@ -22,6 +22,7 @@
 // Last, the explicit controls still dress: 重新穿上 puts the bra on, choosing the worn item restores it.
 // And a garment refitted to a body lies exactly as one first dressed on it.
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -33,7 +34,7 @@ import { setupLegwearProbe } from './legwear-check.mjs';
 const url = process.argv.slice(2).find(a => !a.startsWith('--')) ?? 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-undressed-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 // lazy: ANSWER (ms), what one call may take; the longest step of a loaded suite takes well under a minute. A call Chrome
 // never answers (or a Chrome that does not stop) fails here, naming it, instead of waiting out the suite's 20 minutes.
@@ -272,7 +273,7 @@ try {
   if (failures.length) { console.error(failures.length + ' failures'); process.exitCode = 1; }
   else console.log('ok');
 } finally {
-  socket?.close(); browser.kill(); await Promise.race([exited, pause(10000).then(() => browser.kill('SIGKILL'))]); await exited; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  socket?.close(); browser.kill(); await Promise.race([exited, pause(10000, null, { ref: false }).then(() => browser.kill('SIGKILL'))]); await exited; await rm(profile, { recursive: true, force: true, maxRetries: 3 });
 }
 
 function setupKeepProbe() {

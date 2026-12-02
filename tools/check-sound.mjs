@@ -8,6 +8,7 @@
 //     and closes the context when switched off.
 // Writes offline renders of recorded simulation traces to .shots/sound/*.wav (SOUND_DIR overrides) for listening.
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -20,7 +21,7 @@ const url = process.argv.slice(2).find(a => !a.startsWith('--')) ?? 'http://loca
 const outDir = process.env.SOUND_DIR ?? path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), '.shots', 'sound');
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-sound-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 let socket;
 try {

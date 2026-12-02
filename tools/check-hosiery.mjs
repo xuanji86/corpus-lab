@@ -7,6 +7,7 @@
 // a pattern, a patterned stocking still renders only on demand, a patch of knit cut off by openings comes away
 // (and comes back when the opening is taken back), and the yarn's thickness sets how the knit tears.
 import assert from 'node:assert/strict';
+import { AWAKE } from './chrome.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -21,7 +22,7 @@ const PLAIN_REFERENCE = '3eda4a8';
 const PATTERNS = ['small', 'medium', 'large', 'lace'];
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-hosiery-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 try {
   let port;
