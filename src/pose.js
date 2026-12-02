@@ -251,7 +251,7 @@ export function armBody(rig, base0) {
 // next call; nothing is allocated after a body's first call.
 export function posedArms(rig, base0, arms) {
   const B = armBody(rig, base0), { R, Q } = B;
-  for (const i of rig.moved) { const o = 3 * i; Q[o] = R[o]; Q[o + 1] = R[o + 1]; Q[o + 2] = R[o + 2]; }
+  const { moved } = rig; for (let k = 0; k < moved.length; k++) { const o = 3 * moved[k]; Q[o] = R[o]; Q[o + 1] = R[o + 1]; Q[o + 2] = R[o + 2]; }
   for (const S of ['L', 'R']) if (arms[S]) poseArm(Q, rig.lists[S], rig, S, armEntries(S, arms[S], rig.entries[S]), rig.frame);
   for (const cap of rig.caps) closeCap(Q, cap);
   const { region } = rig.shoulders; mush(rig.shoulders, B.local, Q, B.out);

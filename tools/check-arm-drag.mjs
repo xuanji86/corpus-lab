@@ -9,13 +9,13 @@
 //     skin as the hanging arms leave it, bit for bit;
 //   - the right arm's drag is the left one's mirror image (its joints within MIRROR) until either arm is first held back
 //     by the body.
-// Then: a drag starts where the arm is drawn (from the hanging arm in every stance, within START; from a preset, exactly),
-// and the arm let go is withArms' own body, bit for bit (level 0; the drawn skin refined from the drag's offsets within
-// DRAWN).
+// Then: a drag starts where the arm is drawn (from the hanging arm in every stance, with and without the lower-body
+// sliders, within START; from a preset, exactly), and the arm let go is withArms' own body, bit for bit (level 0; the
+// drawn skin refined from the drag's offsets within DRAWN).
 //   node tools/check-arm-drag.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { prepareHuman, applyBodyStyle, withBand, withStance, withArms, layArms, armAngles0, restOf, styleOf, reach as reachOf } from '../src/human.js';
+import { prepareHuman, applyBodyStyle, withBand, withLegs, withStance, withArms, layArms, armAngles0, restOf, styleOf, reach as reachOf } from '../src/human.js';
 import { applyRows } from '../src/subdiv.js';
 import { Reach, withinLimits, inside } from '../src/reach.js';
 import { surfaceGrid, nearestOn } from '../src/surface.js';
@@ -115,17 +115,23 @@ console.table(rows);
 
 // ---- a drag starts where the arm is drawn, and ends as withArms' own body ------------------------------------------------
 const starts = [];
-for (const [id, S] of Object.entries(styles)) for (const stance of ['natural', ...Object.keys(S.stances)]) {
-  const N = withStance(withBand(S, 32), stance), arms = { L: armAngles0(N, 'L'), R: armAngles0(N, 'R') }, V = withArms(N, arms);
-  let w = 0; for (let o = 0; o < V.base0.length; o++) w = Math.max(w, Math.abs(V.base0[o] - N.base0[o]));
-  starts.push(w); assert.ok(w <= START, `${id} ${stance}: a drag from the hanging arms starts ${mm(w)} mm off the drawn body`);
+// the lower-body sliders: none, all up, all down, and mixed
+const LEGS = [{}, { hips: 1, buttocks: 1, thigh: 1, calf: 1, length: 1 }, { hips: -1, buttocks: -1, thigh: -1, calf: -1, length: -1 }, { hips: 1, buttocks: -1, thigh: 1, calf: -1, length: -1 }];
+for (const [id, S] of Object.entries(styles)) for (const legs of LEGS) for (const stance of ['natural', ...Object.keys(S.stances)]) {
+  const N = withStance(withLegs(withBand(S, 32), legs), stance), tag = `${id} ${stance} ${JSON.stringify(legs)}`;
+  // both arms as they hang, and one (the other left to hang: null), as figure.js starts a drag
+  let w = 0;
+  for (const arms of [{ L: armAngles0(N, 'L'), R: armAngles0(N, 'R') }, { L: armAngles0(N, 'L'), R: null }, { L: null, R: armAngles0(N, 'R') }]) {
+    const V = withArms(N, arms); for (let o = 0; o < V.base0.length; o++) w = Math.max(w, Math.abs(V.base0[o] - N.base0[o]));
+  }
+  starts.push(w); assert.ok(w <= START, `${tag}: a drag from the hanging arms starts ${mm(w)} mm off the drawn body`);
   for (const preset of Object.keys(S.armPoses)) {
     const P = withArms(N, preset), angles = { L: armAngles0(P, 'L'), R: armAngles0(P, 'R') }, Q = withArms(N, { L: S.armPoses[preset].L && angles.L, R: S.armPoses[preset].R && angles.R });
     assert.deepEqual(Q.base0, P.base0, `${id} ${stance} ${preset}: a drag from the preset does not start where it is drawn`);
   }
 }
-{ // let go: the drag's own offsets (as figure.js draws them) against withArms
-  const N = withStance(withBand(H0, 32), 'sway'), X = restOf(N), r = new Reach(rig, styleOf(X), N, 0, 'L', armAngles0(N, 'L'), N.armPoses.vee.L);
+for (const legs of [{}, LEGS[1]]) { // let go: the drag's own offsets (as figure.js draws them) against withArms
+  const N = withStance(withLegs(withBand(H0, 32), legs), 'sway'), X = restOf(N), r = new Reach(rig, styleOf(X), N, X.legDrop ?? 0, 'L', armAngles0(N, 'L'), N.armPoses.vee.L);
   for (const p of steps([N.landmarks.leftWrist.position, [.35, .25, .2]])) r.toWrist(p);
   const arms = { L: r.state, R: null }, V = withArms(N, arms), lay = N.base0.slice(); layArms(N, arms, lay);
   assert.deepEqual(lay, V.base0, 'the arm let go is not the arm dragged (level 0)');
@@ -137,4 +143,4 @@ for (const [id, S] of Object.entries(styles)) for (const stance of ['natural', .
 }
 console.log(`arm drag ok: ${rows.length} drags, ${count} posed bodies checked in ${((performance.now() - t0) / 1000).toFixed(0)} s; deepest into the body ${mm(deepest)} mm (allowed ${mm(INTO)}), ` +
   `the hand and forearm (where they hang 6 mm or more off it) come within ${mm(closest)} mm of the body, ` +
-  `largest joint step ${mm(jumpest)} mm, the right arm's joints ${mm(mirrorWorst)} mm off the left's mirror image, forearm and hand skin ×${skinLo.toFixed(2)}–${skinHi.toFixed(2)}; starts from the hanging arms within ${mm(Math.max(...starts))} mm`);
+  `largest joint step ${mm(jumpest)} mm, the right arm's joints ${mm(mirrorWorst)} mm off the left's mirror image, forearm and hand skin ×${skinLo.toFixed(2)}–${skinHi.toFixed(2)}; starts from the hanging arms within ${mm(Math.max(...starts))} mm (${starts.length} bodies: every stance, with and without the lower-body sliders)`);

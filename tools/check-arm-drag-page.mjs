@@ -6,7 +6,8 @@
 //   - on the breasts each tool still takes the breast (hold, squeeze: the hand's grip; pinch, push: the skin), and a drag on
 //     the background still turns the view;
 //   - no error on the console.
-// Prints the drawn frame's time while the arm moves, at the page's own speed and with the CPU slowed four times.
+// Prints the drawn frame's time while the arm moves, at the page's own speed and with the CPU slowed four times, and what
+// it is spent on (figure.js: armDragNow().cost; the renderer's own calls; the rest of the frame), each part's median.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -43,14 +44,17 @@ async function session(rate) {
     await call('Page.addScriptToEvaluateOnNewDocument', { source: 'let clock=0;const queue=[];window.requestAnimationFrame=fn=>queue.push(fn);window.stepScreen=()=>{clock+=1000/60;queue.splice(0).forEach(fn=>fn(clock));};' });
     await call('Page.navigate', { url: url + (url.includes('?') ? '&' : '?') + 'stance=natural' });
     for (const end = Date.now() + 45000; !await evaluate('Boolean(window.__lab) && (stepScreen(), document.getElementById("loading").hidden)');) { assert.ok(Date.now() < end, 'the page did not load'); await pause(100); }
-    const frames = n => evaluate(`(()=>{const t=[];for(let i=0;i<${n};i++){const s=performance.now();stepScreen();t.push(performance.now()-s);}return t;})()`);
+    await evaluate('(()=>{ const r = __lab.renderer, draw = r.render.bind(r); window.rt = { ms: 0 }; r.render = (...a) => { const t = performance.now(); draw(...a); rt.ms += performance.now() - t; }; })(); 0');
+    // each frame's time, and while an arm is dragged its parts' (ms): reach, pose, refine, pick, bra, render
+    const frames = n => evaluate(`(()=>{const t=[];for(let i=0;i<${n};i++){const c=__lab.armDrag?.cost,r=rt.ms,s=performance.now();stepScreen();const o={all:performance.now()-s,render:rt.ms-r},d=__lab.armDrag?.cost;if(c&&d)for(const k in d)o[k]=d[k]-c[k];t.push(o);}return t;})()`);
     await evaluate('window.click = s => document.querySelector(s).click(); click("#closePanel"); click("[data-frame=full]"); 0'); await frames(60);
     // the pixel of a body point
     await evaluate(`window.px = p => { const l = __lab, c = document.querySelector('#scene'), r = c.getBoundingClientRect(), v = new l.THREE.Vector3(...p).applyMatrix4(l.body.matrixWorld).project(l.camera); return { x: r.x + (1 + v.x) * r.width / 2, y: r.y + (1 - v.y) * r.height / 2 }; }; 0`);
     const base0 = await evaluate('Array.from(__lab.humanData.base0)');
     if (rate > 1) await call('Emulation.setCPUThrottlingRate', { rate });
     // ---- drag the left hand up ------------------------------------------------------------------------------------
-    const idle = (await frames(30)).sort((a, b) => a - b)[15];
+    const median = (rows, k) => { const v = rows.map(r => r[k] ?? 0).sort((a, b) => a - b); return v[v.length >> 1]; };
+    const idle = median(await frames(30), 'all');
     const grip = await evaluate(`(()=>{ const w = __lab.humanData.landmarks.leftWrist.position; return px([w[0] + .005, w[1] - .06, w[2] + .02]); })()`);
     await mouse('mouseMoved', grip); await mouse('mousePressed', grip); await frames(2);
     assert.equal(await evaluate('__lab.dragKind'), 'arm', 'pressing the hand must take the arm');
@@ -62,10 +66,12 @@ async function session(rate) {
       const w = await evaluate('px(__lab.armDrag.joints().wrist)');
       off = Math.max(off, Math.hypot(w.x - (wrist0.x + p.x - grip.x), w.y - (wrist0.y + p.y - grip.y)));
     }
-    times.push(...await frames(4));
     const state = await evaluate('__lab.armDrag.state');
-    const sorted = times.slice().sort((a, b) => a - b), median = sorted[sorted.length >> 1], p95 = sorted[Math.floor(.95 * (sorted.length - 1))];
-    console.log(`CPU ×${rate}: while the arm moves, a frame takes ${median.toFixed(1)} ms (median), ${p95.toFixed(1)} ms (95th percentile; ${idle.toFixed(1)} ms with nothing held); the wrist within ${off.toFixed(1)} px of where the pointer leads it`);
+    const sorted = times.map(t => t.all).sort((a, b) => a - b), p95 = sorted[Math.floor(.95 * (sorted.length - 1))], all = median(times, 'all');
+    const parts = Object.fromEntries(['reach', 'pose', 'refine', 'pick', 'bra', 'render'].map(k => [k, median(times, k)]));
+    parts.rest = all - Object.values(parts).reduce((a, b) => a + b, 0);
+    console.log(`CPU ×${rate}: while the arm moves, a frame takes ${all.toFixed(1)} ms (median), ${p95.toFixed(1)} ms (95th percentile); ${idle.toFixed(1)} ms with nothing held, ${(all - idle).toFixed(1)} ms more; the wrist within ${off.toFixed(1)} px of where the pointer leads it`);
+    console.log('  ' + Object.entries(parts).map(([k, v]) => `${k} ${v.toFixed(1)}`).join(' · ') + ' ms');
     if (rate > 1) { await call('Emulation.setCPUThrottlingRate', { rate: 1 }); return; }
     assert.ok(off <= FOLLOW, `the wrist strays ${off.toFixed(1)} px from where the pointer leads it`);
     // ---- let go ---------------------------------------------------------------------------------------------------

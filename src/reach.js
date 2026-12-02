@@ -17,9 +17,10 @@ export const GAP = .007;
 // lazy: a joint moves at most STEP in one step (a pointer step of a frame); a faster pointer is followed over a few steps
 export const STEP = .02;
 // The wrist relaxes as the arm rises: pronate and curl go from the hanging hand's (0, 0, at off 11) to a raised arm's (the
-// preset given as `raised`, at its off), smoothly, as changes from where the drag started (a hand posed otherwise keeps its
-// difference).
-export const relaxed = (off, raised) => smooth((off - 11) / (raised.off - 11));
+// preset given as `raised`, at its off), smoothly, and back toward the hanging hand's as the elbow bends (none of it at
+// 90°: a bent arm holds its hand in line with the forearm, which a raised arm's turned and bent wrist would let droop);
+// as changes from where the drag started (a hand posed otherwise keeps its difference).
+export const relaxed = (a, raised) => smooth((a.off - 11) / (raised.off - 11)) * (1 - smooth(a.bend / 90));
 // Is each angle inside JOINT_LIMITS (the upper arm's angle behind the coronal plane too)?
 export function withinLimits(a) {
   const U = JOINT_LIMITS.upperarm01, E = JOINT_LIMITS.lowerarm01, W = JOINT_LIMITS.wrist, inside = (v, [lo, hi]) => v >= lo - 1e-9 && v <= hi + 1e-9;
@@ -76,7 +77,7 @@ export class Reach {
   // Q: the arm at angles a, over the points in list
   pose(a, list) {
     const { Q, R, rig } = this;
-    for (const i of list) { const o = 3 * i; Q[o] = R[o]; Q[o + 1] = R[o + 1]; Q[o + 2] = R[o + 2]; }
+    for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; Q[o] = R[o]; Q[o + 1] = R[o + 1]; Q[o + 2] = R[o + 2]; }
     poseArm(Q, list, rig, this.side, armEntries(this.side, a, this.entries), this.frame);
   }
   // each probe's distance off the body (negative: inside it; Infinity: over 3 cm off), as drawn, into out; the body's
@@ -103,13 +104,14 @@ export class Reach {
     return false;
   }
   // From the current angles toward a: no joint further than STEP (a hand that was held back catches up with the pointer
-  // over a few steps), and as far along as allowed (to 1/64 of the way); else the current angles kept. this.held: whether
-  // the body held it back (this.push then says how).
+  // over a few steps), and as far along as allowed (to 1/64 of the way); else the current angles kept. this.capped: whether
+  // STEP cut it short; this.held: whether the body held it back (this.push then says how).
   advance(a) {
     const at = t => Object.fromEntries(ARM_KEYS.map(k => [k, this.state[k] + t * (a[k] - this.state[k])]));
     this.pose(a, this.jointList);
     const move = Math.max(dist(this.joint(this.Q, 'elbow'), this.elbowAt), dist(this.joint(this.Q, 'wrist'), this.wristAt));
-    if (move > STEP) a = at(STEP / move);
+    this.capped = move > STEP;
+    if (this.capped) a = at(STEP / move);
     this.held = !this.allowed(a);
     if (!this.held) return this.settle(a);
     const push = this.push;
@@ -119,9 +121,9 @@ export class Reach {
     return lo > 0 ? this.settle(at(lo)) : this.state;
   }
   settle(a) { this.state = a; this.pose(a, this.jointList); this.elbowAt = this.joint(this.Q, 'elbow'); this.wristAt = this.joint(this.Q, 'wrist'); return a; }
-  // the wrist relaxed for the upper arm at `off`, from the start
+  // the wrist relaxed for the upper arm at a.off and the elbow at a.bend, from the start
   relax(a) {
-    const { raised, start } = this, k = relaxed(a.off, raised) - relaxed(start.off, raised);
+    const { raised, start } = this, k = relaxed(a, raised) - relaxed(start, raised);
     a.pronate = clampTo(start.pronate + raised.pronate * k, JOINT_LIMITS.lowerarm01.pronate);
     a.curl = clampTo(start.curl + raised.curl * k, JOINT_LIMITS.wrist.curl);
     return a;
@@ -158,7 +160,8 @@ export class Reach {
     const target = add(S, scale(n, D)), base = { ...this.state, bend };
     // The swivel round the shoulder-to-wrist line: inside the limits, the one that moves the elbow and turns the upper arm
     // least (a centimetre of the elbow weighs as 10° of roll: an arm near straight keeps its roll, a bent one its elbow);
-    // every 6°, then to a tenth of a degree about the best.
+    // every 6° within 48° of where the elbow is (the whole turn when none there is inside the limits), then to a tenth of a
+    // degree about the best.
     const at = th => {
       const E = add(C, add(scale(w, r * Math.cos(th)), scale(v, r * Math.sin(th)))), u = sub(E, S), ax = scale(u, 1 / norm(u));
       const aa = this.relax(Reach.aim({ ...base }, ax)); aa.roll = 0; this.pose(aa, this.jointList);
@@ -171,7 +174,8 @@ export class Reach {
       return { aa, E, cost: withinLimits(aa) ? dist(E, this.elbowAt) / .01 + Math.abs(roll - this.state.roll) / 10 : Infinity };
     };
     let best = null;
-    for (let j = 0; j < 60; j++) { const c = at(j * 6 * deg); if (!best || c.cost < best.cost) best = { ...c, th: j * 6 * deg }; }
+    const scan = (from, to) => { for (let j = from; j <= to; j++) { const c = at(j * 6 * deg); if (!best || c.cost < best.cost) best = { ...c, th: j * 6 * deg }; } };
+    scan(-8, 8); if (best.cost === Infinity) scan(9, 51);
     if (best.cost === Infinity) return null;
     let lo = best.th - 6 * deg, hi = best.th + 6 * deg;
     for (let it = 0; it < 14; it++) { const m1 = hi - .618 * (hi - lo), m2 = lo + .618 * (hi - lo); if (at(m1).cost < at(m2).cost) hi = m2; else lo = m1; }
