@@ -370,7 +370,7 @@ export class Bra {
     this.buckets=new Int32Array(slots); this.next=new Int32Array(n); this.cells=new Int32Array(3*n);
     this.selfPush=new Float32Array(3*n); this.contactCount=new Uint16Array(n);
     this.edgeNext=new Int32Array(this.bendStart); this.edgeSeen=new Int32Array(this.bendStart);
-    this.support = [1, 1]; this.pins = null; this.state = 'on'; this.inv = new Float64Array(16);
+    this.support = [1, 1]; this.pins = null; this.state = 'on'; this.inv = new Float64Array(16); this.follow = null;
     for(let e=0;e<this.el.length;e++) {
       const a=3*this.ea[e],b=3*this.eb[e];
       this.el[e]=Math.hypot(P[a]-P[b],P[a+1]-P[b+1],P[a+2]-P[b+2]);
@@ -638,11 +638,14 @@ export class Bra {
   }
 
   // anchor = the garment's fit on the current rest shape, carried along by the simulated skin under it
+  // follow: level-1 offsets of the skin the cloth is bound to, beyond the simulated tissue's (an arm being dragged moves the
+  // shoulders under the straps: src/app/figure.js), or null
   computeAnchors(M, soft) {
-    const e = M.elements, A = this.anchor, B = this.G.bind, S = this.fitS, N = this.fitN, D = soft.disp, sup = soft.sup;
+    const e = M.elements, A = this.anchor, B = this.G.bind, S = this.fitS, N = this.fitN, D = soft.disp, sup = soft.sup, F = this.follow;
     for (let k = 0; k < this.n; k++) {
       const q = 9 * k, a = 3 * B[q], b = 3 * B[q + 1], c = 3 * B[q + 2], wa = B[q + 3], wb = B[q + 4], wc = B[q + 5], t = 1 - sup[this.sideIdx[k]], o = 3 * k;
-      const x = S[o] + (N[o] - S[o]) * t + wa * D[a] + wb * D[b] + wc * D[c], y = S[o + 1] + (N[o + 1] - S[o + 1]) * t + wa * D[a + 1] + wb * D[b + 1] + wc * D[c + 1], z = S[o + 2] + (N[o + 2] - S[o + 2]) * t + wa * D[a + 2] + wb * D[b + 2] + wc * D[c + 2];
+      let x = S[o] + (N[o] - S[o]) * t + wa * D[a] + wb * D[b] + wc * D[c], y = S[o + 1] + (N[o + 1] - S[o + 1]) * t + wa * D[a + 1] + wb * D[b + 1] + wc * D[c + 1], z = S[o + 2] + (N[o + 2] - S[o + 2]) * t + wa * D[a + 2] + wb * D[b + 2] + wc * D[c + 2];
+      if (F) { x += wa * F[a] + wb * F[b] + wc * F[c]; y += wa * F[a + 1] + wb * F[b + 1] + wc * F[c + 1]; z += wa * F[a + 2] + wb * F[b + 2] + wc * F[c + 2]; }
       A[o] = e[0] * x + e[4] * y + e[8] * z + e[12]; A[o + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]; A[o + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
     }
   }

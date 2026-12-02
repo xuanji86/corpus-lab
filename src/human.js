@@ -3,7 +3,7 @@
 import { catmullClark, applyRows } from './subdiv.js';
 import { CUPS,bandCenterCm,bandInches,cupReference,solveCup,applyCupScale,cupMeasurements,targetBustCm,section } from './cup-size.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
-import { armRig, posedArms, ARM_KEYS } from './pose.js';
+import { armRig, posedArms, armBody, armEntries, poseArm, ARM_KEYS, HANGING } from './pose.js';
 
 export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -549,9 +549,10 @@ export function withLegs(H, legs) {
   swingHands(src, base0, marks);
   for (let o = 1; o < base0.length; o += 3) base0[o] -= feet;
   const view = { ...src, base0, legs: Object.fromEntries(LEG_KEYS.map(k => [k, legs[k] || 0])), legSource: src, legDrop: feet, reaction: { ...R, pull, right } };
-  refineBase(view);
   view.landmarks = Object.fromEntries(Object.entries(src.landmarks).map(([name, { vertex, position }]) =>
     [name, { vertex, position: position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? feet : 0)) }]));
+  hangArms(view);
+  refineBase(view);
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
   view.bounds = { min, max, height: max[1] - min[1] };
@@ -582,12 +583,15 @@ function decodeOffsets(n0, asset, base) {
 function decodeStance(n0, asset, base = null) {
   const { label, feet, give } = base ?? asset;
   if (!Number.isFinite(asset.roll + asset.shift + asset.lift) || ![feet?.left, feet?.right].every(f => f === 'flat' || f === 'ball') || ![1, -1, 0].includes(give)) throw new Error('Invalid stance in body asset');
-  return { ...decodeOffsets(n0, asset, base), roll: asset.roll, shift: asset.shift, lift: asset.lift, label, feet, give };
+  // each hanging forearm's own turn out at the elbow (src/pose.js: an arm's `swing`; tools/body-pose.mjs: forearms)
+  const swing = { L: -(asset.solved?.armL ?? 0), R: asset.solved?.armR ?? 0 };
+  return { ...decodeOffsets(n0, asset, base), roll: asset.roll, shift: asset.shift, lift: asset.lift, label, feet, give, swing };
 }
 // The natural-stance body a view was derived from (itself for a natural view): sides and the rest frame of
 // the skin's detail are read from it.
 export const restOf = H => H.natural ?? H;
-const styleOf = H => { let s = H; while (s.legSource || s.bandSource) s = s.legSource ?? s.bandSource; return s; };
+// The body style a view was derived from (its natural stance, no band, no lower-body sliders).
+export const styleOf = H => { let s = H; while (s.legSource || s.bandSource) s = s.legSource ?? s.bandSource; return s; };
 // Per stance offset entry, the turn the stance gives the skin there (row-major 3 × 3): the rotation of
 // its ring of neighbours (polar part of their cross-covariance), from the style's natural rest to its stance.
 const stanceTurnCache = new WeakMap();
@@ -775,6 +779,7 @@ export function withStance(H, stance) {
   for (const name of ['leftSole', 'rightSole']) if (landmarks[name]) landmarks[name].position = Array.from(base0.subarray(3 * landmarks[name].vertex, 3 * landmarks[name].vertex + 3));
   if (reference) for (const name of ['leftWrist', 'rightWrist']) landmarks[name].position = reference.landmarks[name].position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? drop - (reference.legDrop ?? 0) : 0));
   const view = { ...H, base0, natural: H, stance, landmarks, roll: A.roll, poseShift: A.shift };
+  hangArms(view);
   refineBase(view);
   // the soles as drawn (turned by roll about the floor point): the figure is lifted onto the floor by the
   // lowest, and the pull reaction keeps that one there
@@ -801,7 +806,7 @@ export function withStance(H, stance) {
 // An arm's angles, checked (spread may be left out); null for an arm that hangs.
 function armAngles(a) {
   if (a == null) return null;
-  const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
+  const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' || k === 'swing' ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
   return out;
 }
 // How far each level-0 vertex follows an arm pose (0..1): not at all where the breasts' tissue lies (the mobile
@@ -825,6 +830,85 @@ function armKeep(style) {
 // the joint markers an arm pose moves, and the joint each is
 const ARM_MARKS = [['leftShoulder', 'upperarm01.L'], ['leftElbow', 'lowerarm01.L'], ['leftWrist', 'wrist.L'], ['rightShoulder', 'upperarm01.R'], ['rightElbow', 'lowerarm01.R'], ['rightWrist', 'wrist.R']];
 const J0 = new Float64Array(3), J1 = new Float64Array(3);
+// The arms posed at angles def ({L, R}) laid into base0 (a copy of H.base0: the vertices a pose moves are rewritten; the
+// page's arm drag lays them each frame into its own copy, src/app/figure.js), over H as it was before its own hanging arms
+// were laid (H.hung: hangArms); an arm left null hangs as H hangs it (H.hanging). Returns posedArms' {R, Q}.
+export function layArms(H, def, base0) {
+  const X = restOf(H), style = styleOf(X), rig = style.armRig(), src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style), under = H.hung ?? H.base0;
+  const B = posedArms(rig, style.base0, H.hanging ? { L: def.L ?? H.hanging.L, R: def.R ?? H.hanging.R } : def), { R, Q } = B;
+  for (let k = 0; k < rig.moved.length; k++) {
+    const v = rig.moved[k]; if (v >= rig.n0) break;
+    const o = 3 * v, w = keep[v], d0 = Q[o] - R[o], d1 = Q[o + 1] - R[o + 1], d2 = Q[o + 2] - R[o + 2];
+    base0[o] = under[o]; base0[o + 1] = under[o + 1]; base0[o + 2] = under[o + 2];
+    if (!w || !d0 && !d1 && !d2) continue;
+    base0[o] += w * (src.base0[o] + d0 - base0[o]);
+    base0[o + 1] += w * (src.base0[o + 1] - drop + d1 - base0[o + 1]);
+    base0[o + 2] += w * (src.base0[o + 2] + d2 - base0[o + 2]);
+  }
+  return B;
+}
+// An arm's angles as H draws it (side 'L' or 'R'): its pose's, or the hanging arm's (hangArms; a body in its natural
+// stance without the lower-body sliders hangs its arms as HANGING).
+export function armAngles0(H, side) {
+  const a = H.arms, style = styleOf(restOf(H)), down = H.armsDown ?? H;
+  const def = a == null || a === 'down' ? null : typeof a === 'string' ? style.armPoses[a] : a;
+  if (def?.[side]) return { ...def[side] };
+  return { ...(down.hanging?.[side] ?? HANGING) };
+}
+// A stance or the lower-body sliders hang the arms their own way (the stance's turn of the forearms, as built; the hands
+// swung clear of the hips: swingHands, matchHands, by the pull reaction's share of the forearm). The view's arms below the
+// shoulders' smoothed skin are laid again by the arm rig, at the angles that lay them nearest: HANGING with the stance's
+// swing, and with the sliders the swing and the bend (bend ≥ 0) that lay the hand nearest where it hung (least squares,
+// Gauss-Newton). Then the hanging arms are an arm pose like any other (view.hanging: {L, R}; view.hung: base0 as it was,
+// under the pose: layArms): a drag starts on them (src/app/figure.js), and withArms(view, view.hanging) is the view but for
+// the shoulders' smoothed skin, which keeps the stance's and the sliders' own (a few tenths of a millimetre apart; laid
+// again it would reach the trunk, which from under the breasts up stays bit for bit the style's).
+function hangArms(view) {
+  const style = styleOf(view), rig = style.armRig?.(); if (!rig) return;
+  const X = restOf(view), src = X.legSource ?? X, drop = X.legDrop ?? 0, hanging = {}, n0 = rig.n0;
+  const B = armBody(rig, style.base0), Q = B.R.slice(), frame = new Float64Array(9), region = new Uint8Array(n0);
+  for (const v of rig.shoulders.region) region[v] = 1;
+  for (const side of ['L', 'R']) {
+    const out = hanging[side] = { ...HANGING, swing: view.stance ? style.stances[view.stance].swing[side] : 0 };
+    if (!X.legSource) continue;
+    // the hand as the rig lays it at angles x = [swing, bend], less the view's
+    const list = rig.lists[side], wrist = rig.carry('wrist.' + side), hand = [], entries = armEntries(side, out);
+    for (let k = 0; k < list.length; k++) if (list[k] < n0 && wrist[list[k]] >= .99) hand.push(3 * list[k]);
+    const miss = x => {
+      for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; Q[o] = B.R[o]; Q[o + 1] = B.R[o + 1]; Q[o + 2] = B.R[o + 2]; }
+      poseArm(Q, list, rig, side, armEntries(side, { ...out, swing: x[0], bend: x[1] }, entries), frame);
+      const f = new Float64Array(3 * hand.length);
+      hand.forEach((o, j) => { f[3 * j] = src.base0[o] + Q[o] - B.R[o] - view.base0[o]; f[3 * j + 1] = src.base0[o + 1] - drop + Q[o + 1] - B.R[o + 1] - view.base0[o + 1]; f[3 * j + 2] = src.base0[o + 2] + Q[o + 2] - B.R[o + 2] - view.base0[o + 2]; });
+      return f;
+    };
+    const dot = (a, b) => { let t = 0; for (let i = 0; i < a.length; i++) t += a[i] * b[i]; return t; };
+    let x = [out.swing, 0];
+    for (let it = 0; it < 4; it++) {
+      const f = miss(x), fs = miss([x[0] + 1, x[1]]), fb = miss([x[0], x[1] + 1]), js = fs.map((v, i) => v - f[i]), jb = fb.map((v, i) => v - f[i]);
+      const a = dot(js, js), b = dot(js, jb), c = dot(jb, jb), u = -dot(js, f), w = -dot(jb, f), det = a * c - b * b;
+      let ds = (u * c - b * w) / det, db = (a * w - b * u) / det;
+      if (x[1] + db < 0) { db = -x[1]; ds = (u - b * db) / a; }
+      x = [x[0] + ds, x[1] + db];
+    }
+    out.swing = x[0]; out.bend = x[1];
+  }
+  // the arms laid at those angles, below the shoulders' smoothed skin (the trunk's skin the arm weights reach is the trunk's)
+  view.hung = view.hanging = null;
+  const hung = view.base0, laid = hung.slice(), { R, Q: P } = layArms(view, hanging, laid), base0 = hung.slice();
+  for (const side of ['L', 'R']) for (const v of rig.lists[side]) if (v < n0 && !region[v] && view.arm0[v] > .5) for (let o = 3 * v; o < 3 * v + 3; o++) base0[o] = laid[o];
+  view.landmarks = armMarks(view, rig, R, P, src, drop);
+  Object.assign(view, { base0, hung, hanging });
+}
+// H's landmarks with the arm joints where an arm pose (posedArms' {R, Q}) puts them
+function armMarks(H, rig, R, Q, src, drop) {
+  const landmarks = { ...H.landmarks };
+  for (const [mark, bone] of ARM_MARKS) {
+    rig.point(Q, bone + '____head', J1); rig.point(R, bone + '____head', J0);
+    if (J1[0] === J0[0] && J1[1] === J0[1] && J1[2] === J0[2]) continue;
+    landmarks[mark] = { vertex: H.landmarks[mark].vertex, position: src.landmarks[mark].position.map((x, c) => x + J1[c] - J0[c] - (c === 1 ? drop : 0)) };
+  }
+  return landmarks;
+}
 // The body H (any stance, band and lower-body sliders) with the given arm pose; 'down' and a body without arm
 // poses give H itself. A pose of body.json is cached per H; angles are posed anew each call. Shares the topology,
 // bindings and caches keyed on them.
@@ -839,22 +923,9 @@ export function withArms(H, arms) {
   if (name && views.has(name)) return views.get(name);
   // the moved skin's offsets, laid on the hanging arms of the body without the stance and the leg sliders (the uniform
   // drop of a longer leg kept)
-  const src = X.legSource ?? X, drop = X.legDrop ?? 0, keep = armKeep(style), base0 = H.base0.slice();
-  const { R, Q } = posedArms(rig, style.base0, def);
-  for (const v of rig.moved) {
-    if (v >= rig.n0) break;
-    const o = 3 * v, w = keep[v], d0 = Q[o] - R[o], d1 = Q[o + 1] - R[o + 1], d2 = Q[o + 2] - R[o + 2];
-    if (!w || !d0 && !d1 && !d2) continue;
-    base0[o] += w * (src.base0[o] + d0 - base0[o]);
-    base0[o + 1] += w * (src.base0[o + 1] - drop + d1 - base0[o + 1]);
-    base0[o + 2] += w * (src.base0[o + 2] + d2 - base0[o + 2]);
-  }
-  const landmarks = { ...H.landmarks };
-  for (const [mark, bone] of ARM_MARKS) {
-    rig.point(Q, bone + '____head', J1); rig.point(R, bone + '____head', J0);
-    if (J1[0] === J0[0] && J1[1] === J0[1] && J1[2] === J0[2]) continue;
-    landmarks[mark] = { vertex: H.landmarks[mark].vertex, position: src.landmarks[mark].position.map((x, c) => x + J1[c] - J0[c] - (c === 1 ? drop : 0)) };
-  }
+  const src = X.legSource ?? X, drop = X.legDrop ?? 0, base0 = H.base0.slice();
+  const { R, Q } = layArms(H, def, base0);
+  const landmarks = armMarks(H, rig, R, Q, src, drop);
   const view = { ...H, base0, natural: X, arms, armsDown: H, landmarks };
   refineBase(view);
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
@@ -1050,7 +1121,10 @@ function glandRoots(H) {
 export function buildBody(H, p) {
   const M=H.armsDown??H, down=M===H?null:buildBody(M,p);
   const ref=cupReference(M,()=>shape0(M,weights(p,'flat')),refine);
-  const rawN=shape0(H,weights(p,'natural')),rawS=shape0(H,weights(p,'supported'));
+  // the breasts are shaped on the body with its arms hanging, the arms' offsets laid on after: the cup's scale and turn do
+  // not reach the skin an arm moves (an arm dragged on the page moves it by those offsets alone: app/figure.js)
+  const rawN=shape0(M,weights(p,'natural')),rawS=shape0(M,weights(p,'supported'));
+  const armed=P=>{if(M!==H)for(let o=0;o<P.length;o++)P[o]+=H.base0[o]-M.base0[o];return P;};
   const active0=H.cupVertices0;
   const roundness=smooth(.40,.80,p.upper)*(1-smooth(.15,.50,p.sag));
   const frames=roundness?glandRoots(M):null;
@@ -1099,8 +1173,8 @@ export function buildBody(H, p) {
       lastScale=scale;lastDiff=current;scale=Math.max(.0001,scale+clamp(error/slope,-.18,.18));
     }
     fit={scale,measurements};if(ref.known.size>=96)ref.known.delete(ref.known.keys().next().value);ref.known.set(key,fit);
-  }else{const n0=bake(rawN,fit.scale,p.turn);nat=refine(H,n0);nat.p0=n0;}
-  const s0=bake(rawS,fit.scale,.4*p.turn),sup=refine(H,s0);sup.p0=s0;
+  }else{const n0=armed(bake(rawN,fit.scale,p.turn));nat=refine(H,n0);nat.p0=n0;}
+  const s0=armed(bake(rawS,fit.scale,.4*p.turn)),sup=refine(H,s0);sup.p0=s0;
   const measurements={...fit.measurements};
   const flat=ref.wall, n1 = H.n1, mob = H.mob1;
   const { baseN, side, edges, tris, origin } = chestFrame(H, flat);

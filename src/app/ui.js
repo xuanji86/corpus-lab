@@ -22,6 +22,7 @@ const clothCamera = $('clothCamera');
 const fitMessage={loose:'下围偏松，后围自然垂落。',open:'后扣或系带未合拢。','cannot-pull-over':'这件上衣的下围无法套过当前胸廓。'};
 onChange(what => {
   switch (what) {
+    case 'reposed': syncUI(false); break; // an arm let go: no arm chip is its pose
     case 'redress': clothCamera.hidden = true; break;
     case 'dressed': {
       const fitStatus=$('braFitStatus');
