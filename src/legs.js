@@ -152,6 +152,14 @@ export function legFrames(rig, H) {
     f.a.toes = -twistAbout(mul(tr(f.Rf, M1), f.Ro, M2), X) / deg;
     // the stance's own turns, as the angles make them: a pose at these angles turns nothing
     f.Rt0 = thighTurn(R, s, f.a, new Float64Array(9)); f.E0 = footTurn(s, f.a, new Float64Array(9));
+    // from the hip, where each vertex that turns with the thigh alone would stand had it turned with it wholly, the
+    // stance's own turn included (swing): the natural stance's vertex, turned as the stance turns the thigh
+    const n = N.base0, whole = f.whole = new Float32Array(n.length), T = f.Rt;
+    for (const v of W.list) {
+      if (W.shin[v]) continue;
+      const o = 3 * v, x = n[o] - R.hip[0], y = n[o + 1] - R.hip[1], z = n[o + 2] - R.hip[2];
+      whole[o] = T[0] * x + T[1] * y + T[2] * z; whole[o + 1] = T[3] * x + T[4] * y + T[5] * z; whole[o + 2] = T[6] * x + T[7] * y + T[8] * z;
+    }
     F[S] = f;
   }
   rig.frames.set(H, F);
@@ -164,7 +172,7 @@ export function poseLeg(P, f, a, list = f.W.list) {
   const { W, R, s, hip } = f;
   // the thigh: what its turn lacks
   const D = mul(thighTurn(R, s, a, M4), tr(f.Rt0, M1), new Float64Array(9));
-  let ang = axisAngle(D, AX); turn(P, list, hip, AX, ang, W.thigh);
+  let ang = axisAngle(D, AX); swing(P, list, hip, AX, ang, W.thigh, cross(AX, unit(sub(f.knee, hip))), f.whole, W.shin);
   let knee = turnPoint(f.knee, hip, D), ankle = turnPoint(f.ankle, hip, D), toe = turnPoint(f.toe, hip, D);
   // the knee, about its hinge as the thigh carries it
   const h = unit(apply(mul(D, f.Rt, M1), R.hinge)), dk = (a.knee - f.a.knee) * deg, K = about(h, dk, new Float64Array(9));
@@ -177,6 +185,34 @@ export function poseLeg(P, f, a, list = f.W.list) {
   const Rf = mul(Df, mul(K, mul(D, f.Rf, M1), M2), new Float64Array(9)), t = unit(apply(Rf, X));
   turn(P, list, toe, t, -(a.toes - f.a.toes) * deg, W.toes);
   return { knee, ankle, toe, Rs, Rf };
+}
+// The thigh's turn about the hip: every point in `list` turned by ang * w[i] about `axis` through `pivot` (src/pose.js:
+// turn), but for the skin on the outside of the bend that turns only in part (the buttock when the thigh comes
+// forward, the groin when it goes back or out). Turned by its share of the angle, that skin swings out about the hip
+// (the buttock of a thigh raised level hangs centimetres under the thigh, a fold between them); it is stretched
+// instead: moved by its share of the way the point that turns wholly goes (whole: that point from the hip, as the
+// stance has it, 3 a vertex). The build's stances bend the hip the same way (the rig's blend of the pelvis' and the
+// thigh's places), so a leg the stance already holds forward ends where one raised from straight does.
+// below: each vertex's share of the shin's turn. What has one is turned, not stretched: it lies past the knee, and the
+// rounding of the shares leaves a few vertices of the foot a thousandth short of the whole thigh's.
+// lead: the way the thigh's line sets out (axis × line: none for a turn about the line itself, which stays a turn); the
+// outside begins behind the hip and is whole OUTSIDE (m) behind it.
+const OUTSIDE = .04;
+function swing(P, list, pivot, axis, ang, w, lead, whole, below) {
+  if (Math.abs(ang) < 1e-12) return;
+  const [x0, x1, x2] = axis, [p0, p1, p2] = pivot, C = Math.cos(ang), S = Math.sin(ang);
+  for (let k = 0; k < list.length; k++) {
+    const i = list[k], a = ang * w[i]; if (!a) continue;
+    const o = 3 * i, v0 = P[o] - p0, v1 = P[o + 1] - p1, v2 = P[o + 2] - p2, c = Math.cos(a), s = Math.sin(a);
+    const k0 = x1 * v2 - x2 * v1, k1 = x2 * v0 - x0 * v2, k2 = x0 * v1 - x1 * v0, d = x0 * v0 + x1 * v1 + x2 * v2;
+    let q0 = v0 * c + k0 * s + x0 * d * (1 - c), q1 = v1 * c + k1 * s + x1 * d * (1 - c), q2 = v2 * c + k2 * s + x2 * d * (1 - c);
+    const t = w[i] < 1 && !below[i] ? smooth(-(v0 * lead[0] + v1 * lead[1] + v2 * lead[2]) / OUTSIDE) : 0;
+    if (t) {
+      const y0 = whole[o], y1 = whole[o + 1], y2 = whole[o + 2], j0 = x1 * y2 - x2 * y1, j1 = x2 * y0 - x0 * y2, j2 = x0 * y1 - x1 * y0, e = (x0 * y0 + x1 * y1 + x2 * y2) * (1 - C), u = w[i];
+      q0 += t * (v0 + u * (y0 * (C - 1) + j0 * S + x0 * e) - q0); q1 += t * (v1 + u * (y1 * (C - 1) + j1 * S + x1 * e) - q1); q2 += t * (v2 + u * (y2 * (C - 1) + j2 * S + x2 * e) - q2);
+    }
+    P[o] = p0 + q0; P[o + 1] = p1 + q1; P[o + 2] = p2 + q2;
+  }
 }
 const NONE = new Uint32Array(0);
 // the joints alone

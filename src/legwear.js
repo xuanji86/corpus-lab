@@ -30,6 +30,11 @@ function strongestParents(S,parent) {
 // Start the fitted pattern from the skin vertex that is actually nearest. A greedy
 // walk from the binding vertex can stop on the far side of a fold (the vulva, the
 // groin crease) and leave fabric under the skin there. Later walks start from these.
+// Of skin vertices as near as makes no difference (within TIE, m), the lowest: fabric on the mirror plane is as near
+// to one side's skin as to the other's, and fitted again to the body as it stood (fitPattern: the same body, to a few
+// micrometres) it must keep its side. A leg posed, the two sides lie centimetres apart there, and fabric that
+// changed sides would jump that far when a led leg is let go (tools/check-leg-drag-page.mjs).
+const TIE=5e-5;
 function nearestSeeds(H,skin,P,seeds) {
   const cell=.01,grid=new Map(),key=(x,y,z)=>(Math.floor(x/cell)*4096+Math.floor(y/cell))*4096+Math.floor(z/cell);
   const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
@@ -45,7 +50,8 @@ function nearestSeeds(H,skin,P,seeds) {
     const x=P[3*i],y=P[3*i+1],z=P[3*i+2],cx=Math.floor(x/cell),cy=Math.floor(y/cell),cz=Math.floor(z/cell);
     let best=Infinity,nearest=-1;
     for(let a=-1;a<=1;a++)for(let b=-1;b<=1;b++)for(let c=-1;c<=1;c++)for(const v of grid.get(((cx+a)*4096+cy+b)*4096+cz+c)??[]){
-      const d=(x-skin[3*v])**2+(y-skin[3*v+1])**2+(z-skin[3*v+2])**2;if(d<best){best=d;nearest=v;}
+      const d=Math.hypot(x-skin[3*v],y-skin[3*v+1],z-skin[3*v+2]);
+      if(d<best-TIE||d<=best+TIE&&v<nearest){best=Math.min(best,d);nearest=v;}
     }
     if(nearest>=0)seeds[i]=nearest;
   }

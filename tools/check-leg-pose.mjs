@@ -12,6 +12,8 @@
 //     the led foot off the floor, the centre of the body is over the standing sole (within OVER);
 //   - a leg the stance leaves idle (the S-shaped stance's, the crossed one) stands straight on a flat foot once the other
 //     foot is lifted; the standing leg is back as the stance has it once that foot is put down where it stood;
+//   - the thigh raised with the knee bent: the buttock does not hang lower than HANG under the hip, and the thigh is
+//     no thinner at its root than further on; the hip alone turned, the skin from the knee down keeps its edges;
 //   - the leg let go is withLegPose's own body, bit for bit (level 0), with the figure's shift and lift.
 //   node tools/check-leg-pose.mjs
 import assert from 'node:assert/strict';
@@ -24,8 +26,12 @@ import { inside, armsAside } from '../src/reach.js';
 // lazy: READ: degrees, a posed leg's angles read back off its skin; JUMP: a joint's move in one step (src/legs.js: STEP,
 // and the foot's own turn where it clears the floor); INTO: the led leg stops GAP (3 mm, level 0) off the trunk and the
 // standing leg, and where it starts nearer comes no nearer; PLANT: the standing foot's ball on the stage; OVER: the centre
-// of the body from the middle of the standing sole (src/legs.js: ZONE, and half a centimetre)
-const READ = .05, JUMP = STEP + .005, INTO = .001, PLANT = .0005, OVER = [.025, .065], FLOOR = 1e-4;
+// of the body from the middle of the standing sole (src/legs.js: ZONE, and half a centimetre); HANG: the raised leg's
+// lowest skin under the hip (turned about the hip by its share, the buttock, 11 cm behind the hip, comes down 10.2 to
+// 11 cm under it; stretched, 6.4 to 8.6 cm in every stance, but 9.6 under the hip the S-shaped stance lifts, where
+// the pelvis itself hangs that low); CARRIED: an edge's length from the knee down, the hip alone turned (the rounding of
+// the shares leaves a few vertices of the foot two thousandths short of the whole turn: 2.6 mm at the toes)
+const READ = .05, JUMP = STEP + .005, INTO = .001, PLANT = .0005, OVER = [.025, .065], FLOOR = 1e-4, HANG = .1, CARRIED = 4e-3;
 const read = name => JSON.parse(readFileSync(new URL('../public/' + name, import.meta.url)));
 const H0 = prepareHuman(read('body.json')), rig = H0.legRig(), arm = H0.armRig();
 const STANCES = ['natural', 'sway', 'wide', 'tiptoe', 'cross', 'stride'];
@@ -77,6 +83,38 @@ for (const st of STANCES) {
   }
   assert.ok(mirror < .001, `the right leg is not the left one's mirror image (${mm(mirror)} mm)`);
   rows.push(`directions: each angle moves its joint its own way; right against left within ${mm(mirror)} mm`);
+}
+
+// ---- the thigh raised: the buttock stretches, it does not hang ---------------------------------------------------------
+// With the knee raised (the hip bent 85 and 110 degrees, the knee 95), the leg's lowest skin under the hip (from 4 cm
+// behind it to 6 cm before it) against the thigh's underside further on (18 to 28 cm before the hip).
+{
+  let deep = 0, thin = Infinity;
+  for (const st of STANCES) for (const flex of [85, 110]) for (const S of ['L', 'R']) {
+    const H = withStance(H0, st), F = legFrames(rig, H), W = rig[S];
+    const P = withLegPose(H, { L: { ...F.L.a }, R: { ...F.R.a }, [S]: { ...F[S].a, flex, knee: 95 }, shift: [0, 0] }).base0;
+    // the hip as posed: skin that turns with neither thigh tells how the whole body was moved
+    let ref = 0; while (rig.L.thigh[ref] || rig.R.thigh[ref]) ref++;
+    const hip = F[S].hip.map((x, c) => x + P[3 * ref + c] - H.base0[3 * ref + c]);
+    let seat = -Infinity, under = -Infinity;
+    for (const v of W.list) {
+      if (!W.thigh[v] || W.shin[v]) continue;
+      const z = P[3 * v + 2] - hip[2], y = hip[1] - P[3 * v + 1];
+      if (z > -.04 && z < .06) seat = Math.max(seat, y); if (z > .18 && z < .28) under = Math.max(under, y);
+    }
+    assert.ok(seat < HANG, `${st}: with the ${S} thigh raised ${flex}°, the buttock hangs ${mm(seat)} mm under the hip: skin that turns with the thigh only in part swung down about the hip instead of stretching (src/legs.js: swing)`);
+    assert.ok(seat > under, `${st}: with the ${S} thigh raised ${flex}°, the thigh is ${mm(under - seat)} mm thinner at its root than further on: the stretched skin was drawn in too far (src/legs.js: swing)`);
+    deep = Math.max(deep, seat); thin = Math.min(thin, seat - under);
+  }
+  // the hip alone turned: what turns with the shin is carried as it is, no edge of it longer or shorter
+  let bent = 0;
+  for (const st of STANCES) for (const S of ['L', 'R']) {
+    const H = withStance(H0, st), F = legFrames(rig, H), W = rig[S], len = (Q, a, b) => dist([Q[3 * a], Q[3 * a + 1], Q[3 * a + 2]], [Q[3 * b], Q[3 * b + 1], Q[3 * b + 2]]);
+    const P = withLegPose(H, { L: { ...F.L.a }, R: { ...F.R.a }, [S]: { ...F[S].a, flex: 100 }, shift: [0, 0] }).base0;
+    for (const f of rig.faces) for (let e = 0; e < f.length; e++) { const a = f[e], b = f[(e + 1) % f.length]; if (W.shin[a] && W.shin[b]) bent = Math.max(bent, Math.abs(len(P, a, b) - len(H.base0, a, b))); }
+  }
+  assert.ok(bent < CARRIED, `with the hip alone turned, an edge of the skin from the knee down changes by ${mm(bent)} mm: that skin turns with the thigh wholly and is not to be stretched (src/legs.js: swing)`);
+  rows.push(`raised thigh: the buttock at most ${mm(deep)} mm under the hip, the root at least ${mm(thin)} mm below the thigh's underside; from the knee down no edge changes by more than ${mm(bent)} mm`);
 }
 
 // ---- drags ------------------------------------------------------------------------------------------------------------
