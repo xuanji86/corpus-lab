@@ -3,7 +3,7 @@
 import { catmullClark, applyRows } from './subdiv.js';
 import { CUPS,bandCenterCm,bandInches,cupReference,solveCup,applyCupScale,cupMeasurements,targetBustCm,section } from './cup-size.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
-import { armRig, posedArms, armBody, armEntries, poseArm, ARM_KEYS, HANGING } from './pose.js';
+import { armRig, posedArms, armBody, armEntries, poseArm, ARM_KEYS, HANGING, limitArm } from './pose.js';
 
 export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -803,11 +803,12 @@ export function withStance(H, stance) {
 // hangs). The arms are posed on the style's own body, in the frame of the chest, from its natural stance's hanging
 // arms (src/pose.js: posedArms; the band's grading of the ribs, the leg sliders and the stance leave the arms where the
 // style has them); what the pose moves replaces the stance's own turn of the forearms.
-// An arm's angles, checked (spread may be left out); null for an arm that hangs.
+// An arm's angles, checked (spread may be left out) and brought inside the limits (src/pose.js: limitArm; the nearest
+// pose that is); null for an arm that hangs.
 function armAngles(a) {
   if (a == null) return null;
   const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' || k === 'swing' ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
-  return out;
+  return limitArm(out);
 }
 // How far each level-0 vertex follows an arm pose (0..1): not at all where the breasts' tissue lies (the mobile
 // skin, level 1, and the vertices it is refined from), rising smoothly over six rings of neighbours from there. So the
@@ -926,7 +927,8 @@ export function withArms(H, arms) {
   const src = X.legSource ?? X, drop = X.legDrop ?? 0, base0 = H.base0.slice();
   const { R, Q } = layArms(H, def, base0);
   const landmarks = armMarks(H, rig, R, Q, src, drop);
-  const view = { ...H, base0, natural: X, arms, armsDown: H, landmarks };
+  // (angles kept as drawn: inside the limits)
+  const view = { ...H, base0, natural: X, arms: name ? arms : def, armsDown: H, landmarks };
   refineBase(view);
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }

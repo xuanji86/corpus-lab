@@ -27,6 +27,9 @@ export function installDebug() {
     // or null; figure.js beginArmDrag)
     get armState() { return { L: armAngles0(figure.H, 'L'), R: armAngles0(figure.H, 'R') }; },
     get armDrag() { return figure.armDragNow(); },
+    // one angle of one arm as its slider sets it (followed over the next frames), then let go (rebuilt at once)
+    setArmAngle(side, key, value) { figure.setArmAngle(side, key, value); },
+    endArmAngle() { figure.endArmDrag(); figure.rebuildIfQueued(); },
     // the groove under brief leg openings, on or off (before/after views)
     setLegOpeningMarks: figure.setLegOpeningMarks,
     // the drawn pull reaction: pose (null at rest), drawn, offsets { D0, D1, D2, D3, R3, NR3 } while drawn

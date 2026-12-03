@@ -3,6 +3,9 @@
 //     pixels of where the pointer leads it while it can reach);
 //   - let go: the arms are the dragged angles (no arm chip pressed), the drawn skin as it was dragged (within RELEASE);
 //     the 垂手 chip gives back the body as it was, bit for bit;
+//   - an arm dragged shows its sliders (左臂/右臂), following it; a slider held moves its arm as a drag draws it (no
+//     rebuild), the other angles kept inside the limits (the arm raised turns out: its roll slider follows); let go, the
+//     body is rebuilt with the slider's angles;
 //   - on the breasts each tool still takes the breast (hold, squeeze: the hand's grip; pinch, push: the skin), and a drag on
 //     the background still turns the view;
 //   - no error on the console.
@@ -57,6 +60,8 @@ async function session(rate) {
     const median = (rows, k) => { const v = rows.map(r => r[k] ?? 0).sort((a, b) => a - b); return v[v.length >> 1]; };
     const idle = median(await frames(30), 'all');
     const grip = await evaluate(`(()=>{ const w = __lab.humanData.landmarks.leftWrist.position; return px([w[0] + .005, w[1] - .06, w[2] + .02]); })()`);
+    // (the right arm's sliders shown: the left one dragged shows its own)
+    await evaluate(`click('#limbs [data-v="armR"]'); 0`);
     await mouse('mouseMoved', grip); await mouse('mousePressed', grip); await frames(2);
     assert.equal(await evaluate('__lab.dragKind'), 'arm', 'pressing the hand must take the arm');
     const wrist0 = await evaluate('px(__lab.armDrag.joints().wrist)'), times = [];
@@ -68,6 +73,11 @@ async function session(rate) {
       off = Math.max(off, Math.hypot(w.x - (wrist0.x + p.x - grip.x), w.y - (wrist0.y + p.y - grip.y)));
     }
     const state = await evaluate('__lab.armDrag.state');
+    const shown = await evaluate(`({ limb: document.querySelector('#limbs [aria-pressed=true]')?.dataset.v, sliders: Object.fromEntries([...document.querySelectorAll('#limbSliders [data-limb=armL] input')].map(i => [i.dataset.angle, +i.value])) })`);
+    if (rate === 1) {
+      assert.equal(shown.limb, 'armL', 'an arm dragged must show its own sliders');
+      for (const [k, v] of Object.entries(shown.sliders)) assert.equal(v, Math.round(state[k]), `the ${k} slider must follow the arm dragged`);
+    }
     const sorted = times.map(t => t.all).sort((a, b) => a - b), p95 = sorted[Math.floor(.95 * (sorted.length - 1))], all = median(times, 'all');
     const parts = Object.fromEntries(['reach', 'pose', 'refine', 'pick', 'bra', 'render'].map(k => [k, median(times, k)]));
     parts.rest = all - Object.values(parts).reduce((a, b) => a + b, 0);
@@ -89,6 +99,28 @@ async function session(rate) {
     const same = await evaluate(`(()=>{ const B = __lab.humanData.base0, A = ${JSON.stringify(base0)}; for (let i = 0; i < B.length; i++) if (B[i] !== Math.fround(A[i])) return i; return -1; })()`);
     assert.equal(same, -1, '垂手 must give back the body as it was, bit for bit');
     assert.equal(await evaluate(`document.querySelector('#arms [aria-pressed=true]')?.dataset.v`), 'down', 'the 垂手 chip must be pressed again');
+    // ---- a slider: the arm follows it as a drag draws it, let go it is rebuilt -----------------------------------------
+    const slider = key => `document.querySelector('#limbSliders [data-limb=armL] [data-angle=${key}]')`;
+    const box = await evaluate(`(()=>{ const i = ${slider('off')}; i.scrollIntoView({ block: 'center' }); const r = i.getBoundingClientRect(); return { x: r.x, y: r.y + r.height / 2, w: r.width, min: +i.min, max: +i.max, value: +i.value }; })()`);
+    await evaluate('window.H0 = __lab.humanData; 0');
+    const from = { x: box.x + box.w * (box.value - box.min) / (box.max - box.min), y: box.y };
+    await mouse('mouseMoved', from); await mouse('mousePressed', from); await frames(1);
+    for (let k = 1; k <= 12; k++) {
+      await mouse('mouseMoved', { x: from.x + k * (box.x + box.w + 10 - from.x) / 12, y: box.y }); await frames(2);
+      const s = await evaluate(`({ same: __lab.humanData === H0, which: __lab.armDrag?.which })`);
+      assert.ok(s.same, 'the body must not be rebuilt while a slider moves');
+      assert.equal(s.which, null, 'a slider held draws the arm as a drag that holds no joint');
+    }
+    await frames(40);
+    const raised = await evaluate(`({ state: __lab.armDrag.state, sliders: Object.fromEntries([...document.querySelectorAll('#limbSliders [data-limb=armL] input')].map(i => [i.dataset.angle, [+i.value, +i.min, +i.max]])) })`);
+    assert.equal(raised.state.off, box.max, 'the arm raised as far as its slider goes');
+    const [roll, rlo, rhi] = raised.sliders.roll;
+    assert.ok(roll === Math.round(raised.state.roll) && roll >= rlo && roll <= rhi && rlo > 0, `the raised arm turned out, its roll slider following: ${JSON.stringify(raised.sliders.roll)}, roll ${raised.state.roll}`);
+    await mouse('mouseReleased', { x: box.x + box.w + 10, y: box.y }); await frames(3);
+    const let1 = await evaluate(`({ rebuilt: __lab.humanData !== H0, drag: __lab.armDrag, L: __lab.params.arms.L, off: +${slider('off')}.value })`);
+    assert.ok(let1.rebuilt && !let1.drag && let1.L?.off === box.max && let1.off === box.max, `a slider let go makes its angles the arm pose: ${JSON.stringify(let1)}`);
+    console.log(`slider: raised to off ${let1.L.off}, roll brought to ${let1.L.roll.toFixed(1)} (its slider ${rlo}..${rhi}); the body rebuilt only when let go`);
+    await evaluate(`click('#arms [data-v="down"]'); 0`); await frames(3);
     await evaluate('click("#closePanel"); 0'); await frames(30);
     // ---- the breasts and the background ----------------------------------------------------------------------------
     for (const [tool, kind] of [['toolHold', 'squeeze'], ['toolSqueeze', 'squeeze'], ['toolPinch', 'bra'], ['toolPush', 'skin']]) {

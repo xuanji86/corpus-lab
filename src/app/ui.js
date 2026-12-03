@@ -2,6 +2,7 @@
 // to the figure / view / input / stage operations. Reflects state back through syncUI and the change notifications.
 import { US_CUPS } from '../cup-size.js';
 import { bodyBands, CUPS, LEG_KEYS, LEG_PRESETS } from '../human.js';
+import { armRange } from '../pose.js';
 import { setSideLight, onChange } from './stage.js';
 import * as figure from './figure.js';
 import * as view from './view.js';
@@ -89,6 +90,7 @@ export function syncUI(sliders = true) {
     input.setAttribute('aria-valuetext', showFill(input));
   }
   for (const b of document.querySelectorAll('#legPresets .chip')) b.setAttribute('aria-pressed', LEG_KEYS.every(k => LEG_PRESETS[b.dataset.v][k] === params.legs[k]));
+  syncLimb();
 }
 
 // ---- builders ------------------------------------------------------------------
@@ -145,6 +147,60 @@ chips($('legPresets'), LEG_NAMES, k => figure.setLegs(LEG_PRESETS[k]));
 for (const input of document.querySelectorAll('#panel input[type=range][data-leg]')) {
   input.oninput = () => { figure.setLegs({ [input.dataset.leg]: +input.value }); syncUI(false); };
 }
+
+// ---- a limb's angles: limb → joint → direction ----
+// Each limb: its chip, how its angles are read (state), bounded (range: [lo, hi] for a key, given the others) and set
+// while a slider moves (set) and let go (end); its joints, each a name and its directions {key, name}. A slider's range
+// follows the others (src/pose.js armRange); one pushed out of it by another is shown where the limits brought it.
+const armLimb = side => ({
+  label: side === 'L' ? '左臂' : '右臂', side,
+  state: () => figure.armNow(side), range: armRange, set: (key, v) => figure.setArmAngle(side, key, v), end: () => figure.endArmDrag(),
+  joints: [{ name: '肩', dirs: [{ key: 'off', name: '抬起' }, { key: 'fwd', name: '前后' }, { key: 'roll', name: '旋转' }] },
+    { name: '肘', dirs: [{ key: 'bend', name: '弯曲' }] }, { name: '前臂', dirs: [{ key: 'pronate', name: '旋转' }] },
+    { name: '腕', dirs: [{ key: 'curl', name: '屈伸' }, { key: 'spread', name: '侧偏' }] }],
+});
+export const LIMBS = { armL: armLimb('L'), armR: armLimb('R') };
+let limb = 'armL', held = null;
+const limbSliders = {};
+for (const [id, L] of Object.entries(LIMBS)) {
+  const box = document.createElement('div'); box.hidden = id !== limb; box.dataset.limb = id;
+  limbSliders[id] = [];
+  for (const j of L.joints) {
+    const row = document.createElement('div'); row.className = 'field';
+    const name = document.createElement('span'); name.className = 'label'; name.textContent = j.name;
+    const list = document.createElement('div');
+    for (const d of j.dirs) {
+      const field = document.createElement('label'); field.className = 'field'; field.append(d.name);
+      const input = document.createElement('input'); input.type = 'range'; input.step = '1'; input.dataset.angle = d.key;
+      input.setAttribute('aria-label', L.label + j.name + d.name);
+      input.oninput = () => { held = input; L.set(d.key, +input.value); syncLimb(); };
+      input.onchange = () => { held = null; L.end(); };
+      field.append(input); list.append(field); limbSliders[id].push(input);
+    }
+    row.append(name, list); box.append(row);
+  }
+  $('limbSliders').append(box);
+}
+chips($('limbs'), Object.fromEntries(Object.entries(LIMBS).map(([id, L]) => [id, L.label])), id => { limb = id; });
+// The shown limb's sliders: each one's range given the others, and its value (but the one held: it is where the hand is)
+function syncLimb() {
+  const L = LIMBS[limb], a = L.state();
+  for (const box of $('limbSliders').children) box.hidden = box.dataset.limb !== limb;
+  for (const b of $('limbs').children) b.setAttribute('aria-pressed', b.dataset.v === limb);
+  for (const input of limbSliders[limb]) {
+    const key = input.dataset.angle, [lo, hi] = L.range(a, key);
+    input.min = Math.floor(lo); input.max = Math.ceil(hi);
+    if (input !== held) input.value = Math.round(a[key]);
+    input.setAttribute('aria-valuetext', Math.round(a[key]) + '°'); showFill(input);
+  }
+}
+// An arm dragged on the stage: its sliders shown, following it
+onChange(what => {
+  if (what !== 'arm' && what !== 'reshaped') return;
+  const side = figure.armDragNow()?.side, id = Object.keys(LIMBS).find(k => LIMBS[k].side === side);
+  if (id) limb = id;
+  syncLimb();
+});
 const bands=[32,34,36,38,40,42,44,46];
 const bodyBandGroup=$('bands'),allowed=bodyBands();
 chips(bodyBandGroup,Object.fromEntries(allowed.map(n=>[n,String(n)])),value=>{

@@ -5,10 +5,11 @@
 //   const reach = new Reach(rig, style, drawn, side, start)   // a drag's start: the arm at angles `start`
 //   reach.toWrist(point) / reach.toElbow(point)              // the angles of this step (reach.state), as near the point
 //                                                             // as the limits and the body allow
-import { JOINT_LIMITS, ARM_KEYS, armEntries, poseArm, armBody } from './pose.js';
+import { JOINT_LIMITS, ARM_KEYS, armEntries, poseArm, armBody, limitArm, withinLimits } from './pose.js';
+export { withinLimits };
 import { surfaceGrid, nearestOn } from './surface.js';
 
-const deg = Math.PI / 180, smooth = t => { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); };
+const deg = Math.PI / 180, OUT = 1e4, smooth =t => { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); };
 // lazy: the forearm, the hand, the elbow and the lower two thirds of the upper arm keep GAP off the body's level-0 cage (the
 // trunk, the legs and the other arm, as they stand when the drag starts; the breasts at rest: an arm does not push them)
 // where they start further off, and never come nearer where they start nearer. Held back there, the wrist slides along
@@ -21,14 +22,6 @@ export const STEP = .02;
 // 90°: a bent arm holds its hand in line with the forearm, which a raised arm's turned and bent wrist would let droop);
 // as changes from where the drag started (a hand posed otherwise keeps its difference).
 export const relaxed = (a, raised) => smooth((a.off - 11) / (raised.off - 11)) * (1 - smooth(a.bend / 90));
-// Is each angle inside JOINT_LIMITS (the upper arm's angle behind the coronal plane too)?
-export function withinLimits(a) {
-  const U = JOINT_LIMITS.upperarm01, E = JOINT_LIMITS.lowerarm01, W = JOINT_LIMITS.wrist, inside = (v, [lo, hi]) => v >= lo - 1e-9 && v <= hi + 1e-9;
-  const behind = a.fwd < 0 ? Math.asin(Math.sin(a.off * deg) * Math.sin(-a.fwd * deg)) / deg : 0;
-  return inside(a.off, U.off) && inside(a.fwd, U.fwd) && behind <= U.behind + 1e-9 && inside(a.roll, U.roll) && inside(a.bend, E.bend) &&
-    inside(a.pronate, E.pronate) && inside(a.curl, W.curl) && inside(a.spread, W.spread);
-}
-const clampTo = (v, [lo, hi]) => Math.min(hi, Math.max(lo, v));
 // A nearest point (src/surface.js: nearestOn's out) the point is inside of: behind the surface, mostly along its normal (not
 // beside the edge of a surface left open, where the shoulders' own skin is cut out of it).
 export const inside = hit => hit[1] < -.5 * hit[0];
@@ -108,10 +101,13 @@ export class Reach {
   // STEP cut it short; this.held: whether the body held it back (this.push then says how).
   advance(a) {
     const at = t => Object.fromEntries(ARM_KEYS.map(k => [k, this.state[k] + t * (a[k] - this.state[k])]));
-    this.pose(a, this.jointList);
-    const move = Math.max(dist(this.joint(this.Q, 'elbow'), this.elbowAt), dist(this.joint(this.Q, 'wrist'), this.wristAt));
-    this.capped = move > STEP;
-    if (this.capped) a = at(STEP / move);
+    const move = b => { this.pose(b, this.jointList); return Math.max(dist(this.joint(this.Q, 'elbow'), this.elbowAt), dist(this.joint(this.Q, 'wrist'), this.wristAt)); };
+    let m = move(a);
+    this.capped = m > STEP;
+    // the joints do not move in proportion to the angles (an arm that swings round at a limit of its roll passes further
+    // out than where it ends up): shrink the step until they move no further than STEP
+    for (let t = 1, it = 0; m > STEP && it < 16; it++) { t *= it ? Math.min(.7, STEP / m) : STEP / m; m = move(at(t)); if (m <= STEP) a = at(t); }
+    if (m > STEP) { this.held = false; this.push = null; return this.state; }
     this.held = !this.allowed(a);
     if (!this.held) return this.settle(a);
     const push = this.push;
@@ -121,11 +117,12 @@ export class Reach {
     return lo > 0 ? this.settle(at(lo)) : this.state;
   }
   settle(a) { this.state = a; this.pose(a, this.jointList); this.elbowAt = this.joint(this.Q, 'elbow'); this.wristAt = this.joint(this.Q, 'wrist'); return a; }
-  // the wrist relaxed for the upper arm at a.off and the elbow at a.bend, from the start
+  // the wrist relaxed for the upper arm at a.off and the elbow at a.bend, from the start (inside the limits: the curl gives
+  // way to the wrist's spread, which only the user sets)
   relax(a) {
     const { raised, start } = this, k = relaxed(a, raised) - relaxed(start, raised);
-    a.pronate = clampTo(start.pronate + raised.pronate * k, JOINT_LIMITS.lowerarm01.pronate);
-    a.curl = clampTo(start.curl + raised.curl * k, JOINT_LIMITS.wrist.curl);
+    a.pronate = start.pronate + raised.pronate * k; a.curl = start.curl + raised.curl * k;
+    const o = limitArm(a, 'spread'); a.pronate = o.pronate; a.curl = o.curl;
     return a;
   }
   // the upper arm along unit u (this side's frame)
@@ -171,12 +168,13 @@ export class Reach {
       let roll = -Math.atan2(dot(ax, cross(pp, qq)), dot(pp, qq)) / deg;
       while (roll - this.state.roll > 180) roll -= 360; while (roll - this.state.roll < -180) roll += 360;
       aa.roll = roll;
-      return { aa, E, cost: withinLimits(aa) ? dist(E, this.elbowAt) / .01 + Math.abs(roll - this.state.roll) / 10 : Infinity };
+      // outside the limits: the nearest arm inside them, after every swivel that needs none brought in (OUT ahead)
+      const lim = limitArm(aa), over = ARM_KEYS.reduce((t, k) => t + Math.abs(lim[k] - aa[k]), 0);
+      return { aa: lim, E, cost: (over > 1e-9 ? OUT + over : 0) + dist(E, this.elbowAt) / .01 + Math.abs(roll - this.state.roll) / 10 };
     };
     let best = null;
     const scan = (from, to) => { for (let j = from; j <= to; j++) { const c = at(j * 6 * deg); if (!best || c.cost < best.cost) best = { ...c, th: j * 6 * deg }; } };
-    scan(-8, 8); if (best.cost === Infinity) scan(9, 51);
-    if (best.cost === Infinity) return null;
+    scan(-8, 8); if (best.cost >= OUT) scan(9, 51);
     let lo = best.th - 6 * deg, hi = best.th + 6 * deg;
     for (let it = 0; it < 14; it++) { const m1 = hi - .618 * (hi - lo), m2 = lo + .618 * (hi - lo); if (at(m1).cost < at(m2).cost) hi = m2; else lo = m1; }
     const fine = at((lo + hi) / 2), pick = fine.cost <= best.cost ? fine : best;
@@ -187,7 +185,8 @@ export class Reach {
   toElbow(point) {
     const S = this.joint(this.R, 'shoulder'), t = [this.s * point[0], point[1] + this.drop, point[2]], u = sub(t, S), l = norm(u);
     if (l < 1e-6) return this.state;
-    return this.advance(this.relax(Reach.aim({ ...this.state }, scale(u, 1 / l))));
+    // (the upper arm turns about its own line as far as the limits make it at the new height: a shoulder turns out as it rises)
+    return this.advance(limitArm(this.relax(Reach.aim({ ...this.state }, scale(u, 1 / l)))));
   }
   // the joints as drawn now (drawn frame): {shoulder, elbow, wrist}
   joints() {
