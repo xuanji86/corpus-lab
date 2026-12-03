@@ -965,6 +965,26 @@ function armRigAsset() {
   // every ghost a joint uses is numbered by now: the weights above reached them
   return {...sides,ghosts,caps:capRecipes.map(({loop,ring,ci})=>({loop,ring,ci}))};
 }
+// ---- the legs' rig, for the page (src/legs.js) -----------------------------------------------------------
+// The page poses a leg on the body as it stands (any stance): it needs, per side, the share of every level-0 vertex
+// that turns with the thigh, the shin, the foot and the toes (each with everything below it; `carried`, so the grafted
+// pelvic detail has its share too). The joints are the hip, knee and ankle landmarks, which every stance carries.
+//   {L, R: {thigh, shin, foot, toes: {idx: vertex gaps, w: shares × 1000}}}
+function legRigAsset() {
+  const packed=w=>{const idx=[],out=[];let last=0;w.forEach((x,i)=>{const s=Math.round(x*1000);if(s){idx.push(i-last);last=i;out.push(s);}});return {idx,w:out};};
+  const sides={};
+  for(const S of ['L','R']){
+    const t=weightOf([1,2,3,4,5].flatMap(k=>rig.chain(`toe${k}-1.${S}`))), toes=new Float64Array(P.length);
+    for(const [source,i] of remap)if(rig.total[source]>0)toes[i]=Math.min(1,t[source]/rig.total[source]);
+    // The page draws a led leg through the pull reaction's support (src/app/figure.js: writeReaction), whose leg entries
+    // are the left leg's and their mirror images: a vertex only this side's bones carry (a few on the right, by a
+    // thousandth or two) is left out of the rig, or the leg would be drawn without it until it is let go.
+    const drawn=i=>[i,reaction.mirror[i]].some(j=>Math.round(legShare[j]*1000)||Math.round(footShare[j]*1000));
+    const kept=w=>w.map((x,i)=>drawn(i)?x:0);
+    sides[S]={thigh:packed(kept(carried('upperleg01.'+S))),shin:packed(kept(carried('lowerleg01.'+S))),foot:packed(kept(carried('foot.'+S))),toes:packed(kept(toes))};
+  }
+  return sides;
+}
 const out = {
   source: 'MakeHuman base and targets (CC0); Adult female genitalia remapped, MTKnife/MHteam (CC0 OBJ, AGPL3 binding). See CREDITS.md.',
   pelvis: { firstVertex:pelvis.start, skinSeeds:pelvis.seeds, posterior:pelvis.posterior },
@@ -976,7 +996,7 @@ const file = path.join(here, '..', 'public', 'body.json');
   const h = new Map(); for (const f of faces) f.forEach((a, k) => { const key = a + '>' + f[(k + 1) % f.length]; h.set(key, (h.get(key) || 0) + 1); });
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
-export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset, armRigAsset };
+export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset, armRigAsset, legRigAsset };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
   // The stances and the arm poses (body-pose.mjs: STANCES, ARMS, in the page's order): body.json carries each one's support, labels and
@@ -994,8 +1014,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
   }
   // The arm poses (body-pose.mjs: ARMS, in the page's order): each arm's angles, posed by the page on the arms' rig.
   out.armRig=armRigAsset();
+  out.legRig=legRigAsset();
   out.arms=Object.fromEntries(Object.entries(ARMS).map(([id,def])=>[id,{label:def.label,L:armOf(def,'L'),R:armOf(def,'R')}]));
   stanceLog.push(`arms: the rig ${(JSON.stringify(out.armRig).length/1024).toFixed(0)} KB, ${out.armRig.ghosts.length} ghosts`);
+  stanceLog.push(`legs: the rig ${(JSON.stringify(out.legRig).length/1024).toFixed(0)} KB`);
   // The standard ends ship in body.json; a style file stores its own as differences from them
   // (they differ mainly where the stance makes room differently).
   // lazy: a style's pull differences under 0.25 mm are dropped (the full-load pull is itself a

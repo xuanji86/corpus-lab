@@ -4,8 +4,9 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withArms, restOf, styleOf, layArms, armAngles0, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
-import { Reach } from '../reach.js';
+import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withLegPose, withArms, restOf, styleOf, layArms, armAngles0, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { Reach, armsAside } from '../reach.js';
+import { Legs, LEG_KEYS as LEG_ANGLES, legFrames } from '../legs.js';
 import { ARM_KEYS, HANGING, limitArm } from '../pose.js';
 import { Legwear } from '../legwear.js';
 import { legOpenings } from '../hosiery-pressure.js';
@@ -169,6 +170,7 @@ export function regenerate(newBody = false, sameUpper=false) {
   }
   writeSkin(first ? 'all' : 'wide');
   if (first) react.rest = null;
+  react.wide = null; // (the reshapable skin was just written whole)
   react.stale = true; // the soft tissue (and with it the picking proxy) and possibly the body were replaced
   notify('sizing');
   if (first) {
@@ -180,7 +182,7 @@ export function regenerate(newBody = false, sameUpper=false) {
     for (const id of chosen) {
       const layer = legwear.get(id);
       if (!layer) { fitLower(id); continue; }
-      layer.refit(H, human.sup); syncHosePressure(layer); layer.update();
+      layer.refit(H, human.sup, stoodBody()); syncHosePressure(layer); layer.update();
     }
   }
 }
@@ -192,11 +194,28 @@ export function rebuildIfQueued() {
   else if (rebuildQueued) { rebuildQueued = false; regenerate(); }
 }
 
+// The body as it stood before its leg pose, for fitting lower wear (Legwear.fitPattern): the shape and the skin as
+// they are now, less the offsets of the pose itself. null without a leg pose.
+const stoodOffsets = new WeakMap(); // H → the pose's offsets { D0, D3 }
+function stoodBody() {
+  if (!H.legPose) return null;
+  let D = stoodOffsets.get(H);
+  if (!D) {
+    const from = H.legBase.base0, to = H.base0, rig = H.legRig(), D0 = new Float32Array(3 * H.n0);
+    for (const list of [rig.L.list, rig.R.list]) for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; D0[o] = to[o] - from[o]; D0[o + 1] = to[o + 1] - from[o + 1]; D0[o + 2] = to[o + 2] - from[o + 2]; }
+    const D3 = applyRows(H.S3, applyRows(H.S2, applyRows(H.S1, D0, new Float32Array(3 * H.n1)), new Float32Array(3 * H.n2)), new Float32Array(3 * H.n3));
+    stoodOffsets.set(H, D = { D0, D3 });
+  }
+  const less = (P, d) => { const out = new Float32Array(P.length); for (let i = 0; i < P.length; i++) out[i] = P[i] - d[i]; return out; };
+  const skin = less(P3, D.D3), normals = new Float32Array(skin.length);
+  accumulateNormals(H.faces3, null, skin, normals, all3);
+  return { shape: { ...human.sup, p0: less(human.sup.p0, D.D0), p3: less(human.sup.p3, D.D3) }, skin, normals, H: H.legBase };
+}
 function fitLower(id) {
   const asset = H.lowerGarments[id];
   let layer = legwear.get(id);
   if (!layer) {
-    layer = new Legwear(asset, human.sup, H, P3, N3); layer.skinOffset = skinOffset;
+    layer = new Legwear(asset, human.sup, H, P3, N3, stoodBody()); layer.skinOffset = skinOffset;
     legwear.set(id, layer);
     (asset.alphaMode ? sheerLayers : body).add(layer.mesh);
     softboxShadow(key, layer.mesh.material);
@@ -265,11 +284,20 @@ function fitUpperBody() {
 // pose moves the shoulders under the straps: a worn upper garment is put on again, as on a new body style.
 // The view hears 'reshaped' once the new body is drawn ('reposed' after an arm was let go where it was dragged: the view
 // stays where it is).
-const bodyNow=()=>withArms(withStance(withLegs(withBand(rawBody,params.band),params.legs),params.stance),params.arms);
+function bodyNow() {
+  const B = withLegPose(withStance(withLegs(withBand(rawBody,params.band),params.legs),params.stance),params.legPose);
+  const led = B.legPose ? armsAside(B.legBase, B.base0, params.arms) : null;
+  aside = !!led?.aside;
+  return withArms(B, aside ? { L: led.L, R: led.R } : params.arms);
+}
+// `aside`: whether the body drawn (H) has an arm led aside by a posed leg (src/reach.js: armsAside; params.arms stays as
+// asked: with the leg back, so is the arm)
+let aside = false;
+const sameArms = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
 let reposed = false;
 function fitLegs() {
   notify('release');const arms=H.arms;H=bodyNow();
-  regenerate(true,H.arms===arms);notify(reposed ? 'reposed' : 'reshaped'); reposed = false;
+  regenerate(true,sameArms(H.arms,arms));notify(reposed ? 'reposed' : 'reshaped'); reposed = false;
 }
 
 function dressBra() {
@@ -446,6 +474,7 @@ function updateFlush(dt) {
 // motion: the turn, bounce and sideways jolt. reflex: the lean of a standing body pulled by the hand
 // (fed from `held` below; reflex.enabled = false holds the body still under a pull).
 export const motion = { yaw: 0, yawV: 0, yawT: 0, y: 0, yV: 0, x: 0, xV: 0 };
+let legDrag = null; // a leg being dragged (beginLegDrag, below)
 export const reflex = new Reflex();
 const leanPivot = new THREE.Vector3();
 function updateBody(dt) {
@@ -456,9 +485,10 @@ function updateBody(dt) {
   motion.xV += (-motion.x * 120 - motion.xV * 10) * dt; motion.x += motion.xV * dt;
   if (held?.tension > 0) reflex.pull(held.at, held.dir, held.tension);
   reflex.step(dt);
+  const stepping = stepLegDrag();
   standBody();
   sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
-  return Math.abs(motion.yawV) + Math.abs(motion.yV) + Math.abs(motion.xV) > 1e-3 || reflex.moving;
+  return Math.abs(motion.yawV) + Math.abs(motion.yV) + Math.abs(motion.xV) > 1e-3 || reflex.moving || stepping;
 }
 // The body's transform now: where H stands (its stance on the floor) under the turn, the bounce and the reflex.
 function standBody() {
@@ -471,7 +501,7 @@ function standBody() {
     body.rotation.set(reflex.sway.z.v / lever, motion.yaw + reflex.twist.v, -reflex.sway.x.v / lever, 'YXZ');
     leanPivot.set(0, pivot, 0).applyEuler(body.rotation);
     body.position.set(motion.x, motion.y + pivot - leanPivot.y, -leanPivot.z); body.position.x -= leanPivot.x;
-    if (H.stance) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(stanceMatrix()).decompose(body.position, body.quaternion, body.scale); }
+    if (H.placed || legDrag) { body.scale.setScalar(1); body.updateMatrix(); body.matrix.multiply(stanceMatrix()).decompose(body.position, body.quaternion, body.scale); }
   }
   body.updateMatrixWorld();
 }
@@ -489,16 +519,17 @@ function standBody() {
 // The soft tissue of the buttocks and thighs (low) is drawn through the same offsets: its rest follows the
 // posture (followPosture), and its lag behind it joins the refined offsets.
 // zero: the last full write had no posture (only the lower tissue moved the legs)
-const react = { pose: null, warp: null, version: 0, written: false, zero: false, armsOut: false, stale: false, rest: null, last: new Float64Array(9) };
+const react = { pose: null, warp: null, version: 0, written: false, zero: false, armsOut: false, stale: false, rest: null, wide: null, last: new Float64Array(9) };
 const reactPose = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
 const leanEuler = new THREE.Euler(), leanMatrix = new THREE.Matrix4(), leanAt = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
 // The stance's own turn of the drawn figure (human.js: withStance): by roll about the floor point under the
-// origin, then shift and lift. Applied in every stance but the natural one (H.stance unset): a stance that does not
+// origin, then shift and lift. Applied in every stance but the natural one, and under a leg pose (H.placed): a stance that does not
 // roll the figure still shifts and lifts it onto the floor.
 const stanceM = new THREE.Matrix4(), stanceT = new THREE.Matrix4();
 function stanceMatrix() {
-  const F = H.floorY;
-  stanceM.makeTranslation(H.poseShift, H.poseLift + F, 0).multiply(stanceT.makeRotationZ(H.roll)).multiply(stanceT.makeTranslation(0, -F, 0));
+  // (a leg being dragged moves the figure as it goes: stepLegDrag)
+  const F = H.floorY, d = legDrag;
+  stanceM.makeTranslation(d ? d.shiftX : H.poseShift, (d ? d.lift : H.poseLift) + F, d ? d.shiftZ : H.poseShiftZ ?? 0).multiply(stanceT.makeRotationZ(H.roll ?? 0)).multiply(stanceT.makeTranslation(0, -F, 0));
   return stanceM;
 }
 function poseBody(p) {
@@ -506,11 +537,12 @@ function poseBody(p) {
   // In the S-shaped stance the weight is already on one leg: the pull leans the figure (and the legs turn back
   // under the lean, the feet planted) but no leg gives way (lazy: the pull poses are built from the natural
   // stance only; build them from the sway stance too if a pulled leg must bend there).
-  reactPose.left = H.stance ? 0 : p.left; reactPose.right = H.stance ? 0 : p.right;
+  const placed = H.placed || legDrag;
+  reactPose.left = placed ? 0 : p.left; reactPose.right = placed ? 0 : p.right;
   // The lean turns the figure as drawn, the stance's own turn under it: in the body's frame its axis, the hips'
   // shift and the pivot at hip height are turned back by the stance's roll.
-  if (H.stance) {
-    const c = Math.cos(H.roll), s = Math.sin(H.roll), x = O[0], y = O[1], q = leanAt.set(0, cy, 0).applyMatrix4(stanceT.copy(stanceMatrix()).invert());
+  if (placed) {
+    const c = Math.cos(H.roll ?? 0), s = Math.sin(H.roll ?? 0), x = O[0], y = O[1], q = leanAt.set(0, cy, 0).applyMatrix4(stanceT.copy(stanceMatrix()).invert());
     O[0] = c * x + s * y; O[1] = -s * x + c * y; shift[0] *= c; pivot[0] = q.x; pivot[1] = q.y;
   }
   const legs = [['left', L.leftHip.position, L.leftAnkle.position], ['right', L.rightHip.position, L.rightAnkle.position]];
@@ -523,16 +555,21 @@ function poseBody(p) {
     const hx = O[1] * rz - O[2] * ry + shift[0], hz = O[0] * ry - O[1] * rx + shift[1];
     return (O[2] - p.roll) * rx - O[0] * rz + (hx * dx + hz * dz) / dy;
   });
-  const [ll, lr] = lift(); O[2] += (lr - ll) / (legs[0][1][0] - legs[1][1][0]);
+  // A leg off the floor (a leg pose's, or the one being dragged) rides with the body: it is not turned back, and the
+  // pelvis does not roll to even the feet.
+  const raised = legDrag ? legDrag.raised : H.raised;
+  if (!raised) { const [ll, lr] = lift(); O[2] += (lr - ll) / (legs[0][1][0] - legs[1][1][0]); }
   for (const [s, hip, ankle] of legs) {
+    const t = reactPose.turns[s];
+    if (s === raised) { t.leg.fill(0); t.foot.fill(0); continue; }
     const rx = hip[0] - pivot[0], ry = hip[1] - pivot[1], rz = hip[2], dy = ankle[1] - hip[1];
     const hx = O[1] * rz - O[2] * ry + shift[0], hz = O[0] * ry - O[1] * rx + shift[1];
-    const bz = hx / dy, bx = -hz / dy, t = reactPose.turns[s];
+    const bz = hx / dy, bx = -hz / dy;
     t.leg[0] = bx - O[0]; t.leg[1] = -O[1]; t.leg[2] = bz - O[2]; t.foot[0] = -bx; t.foot[1] = 0; t.foot[2] = -bz;
   }
   const R = H.reaction, roll = O[2];
   // the lowest sole stays on the floor
-  const D0 = reactArrays().D0, P = H.base0, S = H.stance ? stanceMatrix() : null;
+  const D0 = reactArrays().D0, P = H.base0, S = placed ? stanceMatrix() : null;
   reactionOffsets(H, reactPose, D0, R.soles);
   leanMatrix.makeRotationFromEuler(leanEuler.set(p.pitch, p.twist, roll, 'YXZ'));
   let low = Infinity;
@@ -643,6 +680,9 @@ function placeLow() {
 // The pull reaction's posture moves the legs under the tissue (its level-0 offsets, drawn by writeReaction).
 // Each step the tissue's rest moves with them, so it lags and swings as it does when the whole body moves;
 // its displacement from that rest is what writeReaction adds to the posture.
+// lazy: a led leg (legDrag) does not take the tissue's rest along: the tissue keeps the edge lengths of the leg as it
+// stood, and led far it settles centimetres off the moved rest, which the body rebuilt on letting go does not have.
+// It still lags as the figure shifts. To have it swing with the leg, give Soft a rest that can be posed.
 function followPosture() {
   const pose = react.pose, R0 = low.g.restN, L = low.restL;
   if (!pose) {
@@ -688,10 +728,36 @@ export const lowerTissue = { get on() { return lowState.on; }, get dyn3() { retu
 // Per frame, after the skin and the cuff pressure were written. lower: P3 under the legs may have changed
 // (cuff pressure); tissue: the simulated tissue moved (the picking proxy copies it); legs: the lower
 // tissue moved (updateLow). Returns whether the drawn body changed.
+// The leg rig reaches a little into the reshapable skin (the lower belly: a few percent of the thigh's turn), which the
+// reaction leaves to the tissue's writer (writeSkin): its own offsets are under 0.1 mm there. A led leg's are
+// millimetres, so while a leg is led they are drawn there as well, after that writer (finishFrame), and put back
+// when the leg is let go. list: that skin; normalVerts, faces: the normals that change with it; still: the corners of
+// those faces nothing moves; mask3: the reaction's skin and this (the fabric on it is carried along); rows: its rows.
+const legWides = new WeakMap();
+function legWide() {
+  let w = legWides.get(H); if (w) return w;
+  const R = H.reaction, wide3 = H.wide3.mask, { faces3, vf3 } = H, m2 = new Uint8Array(H.n2); for (const v of R.lists[2]) m2[v] = 1;
+  const list = reach(H.S3, m2).list.filter(v => wide3[v]), mask3 = R.mask3.slice(), normalMask = new Uint8Array(H.n3), faceMark = new Uint8Array(faces3.length), normalVerts = [], faces = [], still = [], seen = new Uint8Array(H.n3);
+  for (const v of list) mask3[v] = 1;
+  for (const v of list) for (let q = vf3.start[v]; q < vf3.start[v + 1]; q++) for (const c of faces3[vf3.list[q]]) if (wide3[c] && !normalMask[c]) { normalMask[c] = 1; normalVerts.push(c); }
+  for (const v of normalVerts) for (let q = vf3.start[v]; q < vf3.start[v + 1]; q++) { const f = vf3.list[q]; if (faceMark[f]) continue; faceMark[f] = 1; faces.push(f); for (const c of faces3[f]) if (!mask3[c] && !seen[c]) { seen[c] = 1; still.push(c); } }
+  let first = Infinity, last = -1; const { start, list: rows } = H.v3r;
+  for (const v of normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { first = Math.min(first, rows[q]); last = Math.max(last, rows[q]); }
+  legWides.set(H, w = { list, mask3, normalVerts: Uint32Array.from(normalVerts), faces: Uint32Array.from(faces), still: Uint32Array.from(still), rows: { start: first, count: last - first + 1 } });
+  return w;
+}
+function restoreWide() {
+  const w = react.wide; if (!w) return;
+  const pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
+  for (const v of w.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+  for (const a of [pA, nA]) markSkinRange(a, 3 * w.rows.start, 3 * w.rows.count);
+  react.wide = null;
+}
 function writeReaction(lower, tissue, legs = false) {
-  const R = H.reaction, pose = react.pose ?? (lowState.on ? ZERO_POSE : null), pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
+  const R = H.reaction, pose = react.pose ?? (lowState.on || legDrag ? ZERO_POSE : null), pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
   if (!pose || !R) {
     if (!react.written) return false;
+    restoreWide();
     // back to the rest frame, exactly: the rest positions and normals, the shared proxy
     for (const v of react.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
     const { forearm } = H.reaction ?? {};
@@ -706,7 +772,8 @@ function writeReaction(lower, tissue, legs = false) {
   }
   const last = react.last, now = [pose.left, pose.right, ...pose.turns.left.leg, ...pose.turns.right.leg, pose.turns.left.foot[0]];
   const W = reactArrays(), { D0, D1, D2, D3, R3, NR3 } = W, [, l1, l2, l3] = R.lists;
-  if (!lower && !legs && !react.stale && react.written && now.every((v, i) => v === last[i])) {
+  // (a led leg's offsets lie over the skin the tissue's writer just wrote: they are written again)
+  if (!lower && !legs && !react.stale && !(tissue && legDrag) && react.written && now.every((v, i) => v === last[i])) {
     if (tissue) { proxyLegs(W, l1); return true; }
     return false;
   }
@@ -716,7 +783,7 @@ function writeReaction(lower, tissue, legs = false) {
     for (const layer of legwear.values()) layer.warp = react.warp;
     return true;
   }
-  last.set(now); react.stale = false; react.zero = pose === ZERO_POSE;
+  last.set(now); react.stale = false; react.zero = pose === ZERO_POSE && !legDrag;
   // A hand hangs beside its thigh: where the thigh moves toward it, the forearm swings away as far.
   const probes = handProbes();
   for (const [s, side] of [['left', 1], ['right', -1]]) {
@@ -730,15 +797,27 @@ function writeReaction(lower, tissue, legs = false) {
     const arm = pose.turns[s].arm;
     arm[0] = -fz / reach; arm[1] = 0; arm[2] = fx / reach;
   }
-  reactionOffsets(H, pose, D0, R.legEntries);
+  reactionOffsets(H, pose, D0, R.legEntries); addLegDrag(D0, R.legEntries);
   applyRows(H.S1, D0, D1, 3, l1);
   if (lowState.on) { const L = low.disp; for (const i of low.active) { const o = 3 * i; D1[o] += L[o]; D1[o + 1] += L[o + 1]; D1[o + 2] += L[o + 2]; } }
   applyRows(H.S2, D1, D2, 3, l2); applyRows(H.S3, D2, D3, 3, l3);
   for (const v of l3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
   for (const v of R.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
+  const wide = legDrag ? legWide() : null;
+  if (wide) {
+    applyRows(H.S3, D2, D3, 3, wide.list);
+    for (const v of wide.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
+    for (const v of wide.list) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
+  } else restoreWide();
   if (lowState.on && low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
   accumulateNormals(H.faces3, R.faces, R3, NR3, R.normalVerts);
   for (const v of R.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+  if (wide) {
+    accumulateNormals(H.faces3, wide.faces, R3, NR3, wide.normalVerts);
+    for (const v of wide.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+    for (const a of [pA, nA]) markSkinRange(a, 3 * wide.rows.start, 3 * wide.rows.count);
+    react.wide = wide;
+  }
   // the forearms turn rigidly at the elbow, by their refined share: positions and normals turn together
   // (only while a hand has to make room, or once more to put them back)
   const { forearm } = R, L = H.landmarks, turning = pose.turns.left.arm.some(Boolean) || pose.turns.right.arm.some(Boolean);
@@ -756,7 +835,7 @@ function writeReaction(lower, tissue, legs = false) {
   proxyLegs(W, l1);
   followLegs(H, D0);
   react.normalVerts = R.normalVerts; react.rows = R.rows; react.armRows = R.armRows; react.written = true; react.version++;
-  react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version, hand: handOnLegs() };
+  react.warp = { D3, R3, NR3, mask: wide ? wide.mask3 : R.mask3, version: react.version, hand: handOnLegs() };
   for (const layer of legwear.values()) layer.warp = react.warp;
   return true;
 }
@@ -884,7 +963,7 @@ export function finishFrame(elapsed) {
   const fitLayers = changes.skin && changes.cloth && soft.squeeze && bra.state !== 'off';
   if (changes.skin) { writeSkin('live', fitLayers); proxyGeo.attributes.position.needsUpdate = true; }
   const legs = updateLow(changes.legs);
-  if (!react.pose && !react.written && !lowState.on) { if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();} }
+  if (!react.pose && !react.written && !lowState.on && !legDrag) { if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();} }
   else {
     // the cuffs press the rest skin first; the posture and the lower tissue then move skin and fabric together
     if (changes.lower) for (const layer of legwear.values()) syncHosePressure(layer);
@@ -896,7 +975,8 @@ export function finishFrame(elapsed) {
   // fabric still drawn over an earlier posture of the legs
   const warp = react.warp ? react.warp.version : -1;
   for (const layer of legwear.values()) if (layer.mesh.visible && layer.state !== 'detached' && layer.drawnWarp !== warp) { layer.warp = react.warp; layer.redraw(); changes.lower = true; }
-  if (armDrag && (armDrag.dirty || changes.skin)) { const moved = armDrag.dirty; writeArm(changes.skin); if (moved) notify('arm'); }
+  if (armDrag && (armDrag.dirty || changes.skin)) { const moved = armDrag.dirty && !armDrag.led; writeArm(changes.skin); if (moved) notify('arm'); }
+  if (legDrag && legDrag.told === false) { legDrag.told = true; notify('leg'); }
   const wasFlushing = flushing;
   if (flushing) updateFlush(elapsed);
   if (changes.cloth) {
@@ -937,7 +1017,10 @@ export function setBand(band) { params.band = band; fitUpperBody(); }
 export function setLegs(values) { Object.assign(params.legs, values); legsQueued = true; }
 // The stance (one of stanceIds): rebuilt at the next frame like a lower-body change; what is worn stays
 // as it is and is fitted again.
-export function setStance(stance) { if (params.stance === stance) return; params.stance = stance; legsQueued = true; }
+export function setStance(stance) { if (params.stance === stance && !params.legPose) return; params.stance = stance; params.legPose = null; legsQueued = true; }
+// The leg pose (human.js: withLegPose; null: the legs as the stance has them): rebuilt like a stance change. Choosing a
+// stance drops it.
+export function setLegPose(pose) { params.legPose = pose; legsQueued = true; }
 // The arm pose (one of armIds, or each arm's angles: human.js withArms): rebuilt like a stance change.
 export function setArms(arms) { if (params.arms === arms) return; params.arms = arms; legsQueued = true; }
 
@@ -957,8 +1040,19 @@ export function beginArmDrag(side, which) {
   const def = a == null || a === 'down' ? null : typeof a === 'string' ? H.armPoses[a] : a;
   const arms = { L: def?.L ?? null, R: def?.R ?? null }, start = armAngles0(H, side); arms[side] = start;
   const reachArm = new Reach(rig, style, H, X.legDrop ?? 0, side, start, H.armPoses.vee.L);
-  // what may move: this arm's points, the smoothed shoulders and the neck's cap, refined
-  const m0 = new Uint8Array(H.n0); for (const v of rig.lists[side]) if (v < H.n0) m0[v] = 1;
+  armDrag = { ...drawnArms(rig, [side], arms, down), side, which, reach: reachArm };
+  const j = reachArm.joints();
+  // the picking proxy's bounds, once: as they are, and wherever the arm can reach from its shoulder
+  proxyGeo.computeBoundingSphere();
+  const sphere = proxyGeo.boundingSphere, shoulder = new THREE.Vector3(...j.shoulder), arm = reachArm.upperLength + reachArm.table[0][2] + .25;
+  sphere.radius = Math.max(sphere.radius, sphere.center.distanceTo(shoulder) + arm);
+  return j[which];
+}
+// What draws arms where they are led (writeArm), for the arms of `sides` at angles `arms` over `down` (H with its arms
+// hanging): the lists refined, the work arrays, the upper garment following.
+function drawnArms(rig, sides, arms, down) {
+  // what may move: these arms' points, the smoothed shoulders and the neck's cap, refined
+  const m0 = new Uint8Array(H.n0); for (const side of sides) for (const v of rig.lists[side]) if (v < H.n0) m0[v] = 1;
   for (const v of rig.shoulders.region) m0[v] = 1; for (const { loop, ring, ci } of rig.caps) { for (const v of loop) m0[v] = 1; for (const v of ring) m0[v] = 1; m0[ci] = 1; }
   const l0 = []; for (let v = 0; v < H.n0; v++) if (m0[v]) l0.push(v);
   const l1 = reach(H.S1, m0), l2 = reach(H.S2, l1.mask), l3 = reach(H.S3, l2.mask);
@@ -972,16 +1066,10 @@ export function beginArmDrag(side, which) {
   if (armWork?.n3 !== H.n3) armWork = { n3: H.n3, D0: new Float32Array(3 * H.n0), D1: new Float32Array(3 * H.n1), D2: new Float32Array(3 * H.n2), D3: new Float32Array(3 * H.n3), A3: new Float32Array(3 * H.n3), AN3: new Float32Array(3 * H.n3) };
   else for (const k of ['D0', 'D1', 'D2', 'D3']) armWork[k].fill(0);
   armWork.A3.set(P3); armWork.AN3.set(N3);
-  armDrag = { side, which, reach: reachArm, arms, down, lay: down.base0.slice(), l0: Uint32Array.from(l0), l1: l1.list, l2: l2.list, l3: l3.list, faces,
+  bra.follow = armWork.D1;
+  return { arms, down, lay: down.base0.slice(), l0: Uint32Array.from(l0), l1: l1.list, l2: l2.list, l3: l3.list, faces,
     normalVerts: Uint32Array.from(normalVerts), rows: { start: first, count: last - first + 1 }, dirty: true, H, last: null, still: false,
     cost: { reach: 0, pose: 0, refine: 0, pick: 0, bra: 0 } };
-  bra.follow = armWork.D1;
-  const j = reachArm.joints();
-  // the picking proxy's bounds, once: as they are, and wherever the arm can reach from its shoulder
-  proxyGeo.computeBoundingSphere();
-  const sphere = proxyGeo.boundingSphere, shoulder = new THREE.Vector3(...j.shoulder), arm = reachArm.upperLength + reachArm.table[0][2] + .25;
-  sphere.radius = Math.max(sphere.radius, sphere.center.distanceTo(shoulder) + arm);
-  return j[which];
 }
 // The held joint toward a point (body frame); the arm moves as far as it may (src/reach.js).
 export function moveArmDrag(point) {
@@ -998,7 +1086,7 @@ export function moveArmDrag(point) {
 }
 // Letting go: the angles become the arm pose (both arms as they are drawn).
 export function endArmDrag() {
-  if (!armDrag) return;
+  if (!armDrag || armDrag.led) return;
   if (armDrag.goal) followGoal(FOLLOW);
   const { arms } = armDrag; armDrag = null; bra.follow = null;
   reposed = true; setArms({ L: arms.L, R: arms.R });
@@ -1006,7 +1094,7 @@ export function endArmDrag() {
 // For the checks (debug.js): the drag in progress ({side, which, state, joints(), cost}) or null; cost: the ms its frames
 // spent so far following the pointer (reach), posing the arm (pose), refining it into the drawn skin and its normals
 // (refine), on the picking proxy (pick) and on the upper garment (bra).
-export const armDragNow = () => armDrag && { side: armDrag.side, which: armDrag.which, state: { ...armDrag.reach.state }, joints: () => armDrag.reach.joints(), cost: { ...armDrag.cost } };
+export const armDragNow = () => armDrag && !armDrag.led && { side: armDrag.side, which: armDrag.which, state: { ...armDrag.reach.state }, joints: () => armDrag.reach.joints(), cost: { ...armDrag.cost } };
 // ---- one angle of an arm, from the panel ----
 // A slider held: the arm is drawn as a drag draws it (a drag that holds no joint, which === null), moving toward the
 // angles asked for (`goal`, inside the limits: src/pose.js limitArm, the angle just set kept and the others fitted round
@@ -1019,6 +1107,8 @@ export function setArmAngle(side, key, value) {
 }
 // Each arm's angles as the panel shows them: the goal while a slider moves it, else as drawn.
 export const armNow = side => armDrag?.side === side ? { ...armDrag.goal ?? armDrag.reach.state } : armAngles0(H, side);
+// Each arm's angles as it is drawn now (a slider's arm on its way, an arm a led leg leads aside)
+export const armDrawn = side => armDrag ? { ...(armDrag.reach && armDrag.side === side ? armDrag.reach.state : armDrag.arms[side] ?? armAngles0(H, side)) } : armAngles0(H, side);
 // lazy: a slider let go goes the rest of the way in at most FOLLOW steps (1.5 m of the wrist), then stops where it got
 const FOLLOW = 80;
 function followGoal(steps) {
@@ -1055,6 +1145,105 @@ function writeArm(skin) {
   c.pick += performance.now() - t;
   renderer.shadowMap.needsUpdate = true; d.dirty = false;
 }
+
+// ---- dragging a leg ------------------------------------------------------------------------------------------
+// One leg follows the pointer (src/legs.js): its ankle (taken by the shin or the foot) or its knee. The other leg stands:
+// as the led foot leaves the floor it comes in under the body, and the figure moves so that its sole stays where it
+// stood. While it moves the legs are drawn the way the pull reaction draws them: their level-0 offsets from the body
+// drawn when the drag began join the reaction's (addLegDrag), so the skin, the lower tissue, the legwear over it, the
+// picking proxy and the loose garments' collider all follow. Letting go makes the angles the leg pose and rebuilds the
+// body (setLegPose).
+// side 'L' or 'R'; which 'ankle' or 'knee'. Returns where that joint is drawn (body frame).
+const legAt = new THREE.Vector3();
+export function beginLegDrag(side, which) {
+  const rig = H.legRig?.(); if (!rig || !H.reaction || !H.fullBody) return null;
+  // (the weight is taken with the arms as asked for: one led aside by a leg would move it, and so the leg that led it)
+  const stood = H.legBase ?? H.armsDown ?? H, asked = aside ? withArms(H.armsDown, params.arms).base0 : H.base0, legs = new Legs(rig, stood, params.legPose ?? null, asked);
+  const joint = legs.take(side)[which], lay = asked.slice();
+  legDrag = { side, which, legs, lay, stood, off: new Float32Array(3 * H.n0), lists: [rig.L.list, rig.R.list], from: JSON.stringify(legs.pose()), world: null, last: null, still: false, raised: H.raised ?? null,
+    shift0: stood.poseShift ?? 0, shiftX: H.poseShift ?? 0, shiftZ: H.poseShiftZ ?? 0, lift: H.poseLift ?? 0 };
+  proxyGeo.computeBoundingSphere();
+  const sphere = proxyGeo.boundingSphere, f = legs.F[side], hip = new THREE.Vector3(...f.hip);
+  sphere.radius = Math.max(sphere.radius, sphere.center.distanceTo(hip) + Math.hypot(...f.knee.map((x, c) => x - f.hip[c])) + Math.hypot(...f.ankle.map((x, c) => x - f.knee[c])) + .35);
+  return joint;
+}
+// The held joint toward a point (body frame, as the figure stands now): the leg goes there in the frames that follow
+// (stepLegDrag). The point is kept where it is on the stage: the figure moves under it as the weight shifts.
+export function moveLegDrag(point) { if (legDrag) { (legDrag.world ??= new THREE.Vector3()).set(...point).applyMatrix4(body.matrixWorld); invalidate(); } }
+// A led leg's angles set (src/legs.js: LEG_KEYS; a slider's), as far as they may go.
+export function setLegDrag(angles) { if (legDrag) { legDrag.legs.set(angles); legDrag.still = false; invalidate(); } }
+// Once a frame: the led leg a step toward the pointer, the standing leg under the body, both into the drawn offsets and
+// the figure's place. Returns whether anything is still moving.
+function stepLegDrag() {
+  const d = legDrag; if (!d) return false;
+  const { legs, last } = d, at = d.world && legAt.copy(d.world).applyMatrix4(toBody.copy(body.matrixWorld).invert()), point = at && [at.x, at.y, at.z];
+  let moved = false;
+  if (d.goal) {
+    // a slider's angles: a step toward them; there, or held back by the limits, the floor or the body, they are done
+    const before = legs.a[d.side], a = legs.set(d.goal);
+    moved = a !== before && LEG_ANGLES.some(k => a[k] !== before[k]);
+    if (!moved || !legs.held && !legs.capped) d.goal = null;
+    d.still = !d.goal;
+  } else if (point && !(d.still && last && Math.hypot(last[0] - point[0], last[1] - point[1], last[2] - point[2]) < SAME)) {
+    const before = legs.a[d.side], a = d.which === 'ankle' ? legs.toAnkle(point) : legs.toKnee(point);
+    moved = a !== before && LEG_ANGLES.some(k => a[k] !== before[k]);
+    d.last = point.slice(); d.still = !moved || !legs.held && !legs.capped;
+  }
+  if (!moved && legs.still && d.drawn) return false;
+  const settling = legs.settle(d.lay), base = H.base0, { off, lay } = d;
+  for (const list of d.lists) for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; off[o] = lay[o] - base[o]; off[o + 1] = lay[o + 1] - base[o + 1]; off[o + 2] = lay[o + 2] - base[o + 2]; }
+  d.shiftX = d.shift0 + legs.shift[0]; d.shiftZ = legs.shift[1]; d.lift = legs.lift; d.drawn = true;
+  d.raised = legs.low(lay, d.side) > legs.floor + .005 ? (d.side === 'L' ? 'left' : 'right') : null;
+  leadArms(d);
+  react.stale = true; renderer.shadowMap.needsUpdate = true; invalidate(); d.told = false;
+  return settling || !d.still;
+}
+// The arms a led leg comes to, led aside as the leg pose let go will have them (armsAside), drawn the way an arm drag
+// draws its arm, led by nothing (armDrag.led; side and which null; sides: the arms drawn so).
+function leadArms(d) {
+  const led = armsAside(d.stood, d.lay, params.arms);
+  if (!led || !armDrag && !led.aside && !aside || armDrag && !armDrag.led) return;
+  const now = armDrag?.arms ?? { L: armAngles0(H, 'L'), R: armAngles0(H, 'R') }, moved = S => ARM_KEYS.some(k => now[S][k] !== led[S][k]);
+  // an arm is drawn from the first frame it is not as the body has it
+  const sides = ['L', 'R'].filter(S => armDrag?.sides.includes(S) || moved(S));
+  if (!sides.some(moved)) return;
+  if (sides.length > (armDrag?.sides.length ?? 0)) armDrag = { ...drawnArms(H.armRig(), sides, now, H.armsDown ?? H), sides, side: null, which: null, reach: null, led: true };
+  armDrag.arms = { L: led.L, R: led.R }; armDrag.dirty = true; bra.wake(.5);
+}
+// the led legs' level-0 offsets added to a reaction's (out: 3 * n0), over its entries
+function addLegDrag(out, entries) {
+  if (!legDrag?.drawn) return;
+  const { off } = legDrag, idx = H.reaction.idx;
+  for (let e = 0; e < entries.length; e++) { const o = 3 * idx[entries[e]]; out[o] += off[o]; out[o + 1] += off[o + 1]; out[o + 2] += off[o + 2]; }
+}
+// Letting go: the weight settles over the standing foot, and the angles become the leg pose.
+export function endLegDrag() {
+  const d = legDrag; if (!d) return;
+  // lazy: a slider let go goes the rest of its way in at most 120 steps (2.4 m of a joint), then stops where it got
+  for (let n = 0; n < 120 && d.goal; n++) stepLegDrag();
+  for (let it = 0; it < 40 && d.legs.settle(d.lay); it++);
+  const pose = d.legs.pose(); legDrag = null; react.stale = true;
+  if (armDrag?.led) { armDrag = null; bra.follow = null; }
+  if (JSON.stringify(pose) === d.from) { invalidate(); return; }
+  reposed = true; setLegPose(pose);
+}
+// ---- one angle of a leg, from the panel ----
+// A slider held: the leg is led as a drag leads it, by no joint (which === null), toward the angles asked for (`goal`) a
+// step a frame (src/legs.js: set, so as far as the limits, the floor and the body let it). Let go: endLegDrag.
+export function setLegAngle(side, key, value) {
+  if (legDrag && (legDrag.side !== side || legDrag.which !== null)) return;
+  if (!legDrag) { rebuildIfQueued(); beginLegDrag(side, null); if (!legDrag) return; }
+  legDrag.goal = { ...legDrag.goal ?? legDrag.legs.a[side], [key]: value }; legDrag.still = false; invalidate();
+}
+// Each leg's angles as the panel shows them (src/legs.js: LEG_KEYS, from the natural stance): where a slider leads it,
+// else as it was put (a leg that only bears the weight meanwhile shows as it was put).
+export const legNow = side => legDrag?.side === side ? { ...legDrag.goal ?? legDrag.legs.a[side] }
+  : { ...(params.legPose?.[side] ?? legFrames(H.legRig(), H.legBase ?? H.armsDown ?? H)[side].a) };
+// Each leg's angles as it is drawn now (a led leg on its way; the weight-bearing leg's own while the other foot is up)
+export const legDrawn = side => legDrag ? { ...legDrag.legs.a[side] } : params.legPose?.stand?.side === side ? { ...params.legPose.stand.a } : legNow(side);
+// For the checks (debug.js): the leg drag in progress ({side, which, state, pose, joints(), held: kept back by the limits,
+// the floor or the body, target: where the held joint is led, body frame}) or null.
+export const legDragNow = () => legDrag && { side: legDrag.side, which: legDrag.which, state: { ...legDrag.legs.a[legDrag.side] }, pose: legDrag.legs.pose(), joints: () => legDrag.legs.joints(), held: !!legDrag.legs.held, target: legDrag.last?.slice() ?? null };
 export const loadStyle = id => loadBodyStyle(rawBody, id);
 export function useStyle(next) { rawBody = next; fitUpperBody(); }
 

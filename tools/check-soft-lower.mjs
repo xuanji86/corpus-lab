@@ -10,7 +10,8 @@
 //     before) with the fabric drawn exactly where it was, untorn;
 //     with a glove (整手握, 双指捏) no worn fabric is drawn inside it over skin outside it (0.5 mm), and the
 //     whole hand meets neither hanging hand nor the other leg (app/input.js: crowding);
-//   - the same tools on a stocking over the calf (no soft tissue under it) take hold of nothing;
+//   - the same tools on a stocking over the calf (no soft tissue under it) lead the leg by its shin and take hold
+//     of no fabric (let go without a move, nothing has moved);
 // Only the pull (牵拉) takes hold of the lower wear (app/input.js: pick, pointerdown).
 // --only OUTFIT: one outfit (bare, briefs, stockings, pantyhose). --no-pull: without the stocking pull.
 //   - a bounce: the tissue swings, decays and falls asleep at rest within 4 s; the fabric follows it.
@@ -158,8 +159,8 @@ try {
     console.log(outfit, 'bounce: peak', peak.toFixed(2), 'mm at', (peakAt * 2 / 120).toFixed(2), 's, fabric vertices checked', checked, ', under skin', under, ', partial redraws', partial, ', asleep exactly at rest', (1 + settled.seconds).toFixed(1), 's after the bounce');
   }
   if (!only || only === 'stockings') {
-    // the hand tools on a stocking over the calf, with no soft tissue under it: nothing takes hold, as on the
-    // bra away from the breasts
+    // the hand tools on a stocking over the calf, with no soft tissue under it: the hand leads the leg (app/input.js)
+    // and no fabric is taken hold of
     await dress('stockings');
     for (const tool of Object.keys(TOOLS)) {
       await evaluate(`click(${JSON.stringify(TOOLS[tool])}); slp.camera('calf', 0); __lab.tick(2, 1/120); slp.remember(); 0`);
@@ -168,7 +169,7 @@ try {
       const held = await evaluate('slp.cloth()');
       await mouse('up', at); await tick(40);
       const after = await evaluate('slp.cloth()');
-      assert.ok(held.drag === 'view' && !held.gripped && after.moved === 0 && after.tears === 0 && after.worn, `stocking over the calf, ${tool}: nothing may take hold of the fabric. ` + JSON.stringify({ held, after }));
+      assert.ok(held.drag === 'leg' && !held.gripped && after.moved === 0 && after.tears === 0 && after.worn, `stocking over the calf, ${tool}: the hand leads the leg and nothing may take hold of the fabric. ` + JSON.stringify({ held, after }));
       console.log('stocking over the calf', tool, 'holds', held.drag, '· fabric moved', after.moved, 'mm');
     }
   }

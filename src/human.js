@@ -4,6 +4,7 @@ import { catmullClark, applyRows } from './subdiv.js';
 import { CUPS,bandCenterCm,bandInches,cupReference,solveCup,applyCupScale,cupMeasurements,targetBustCm,section } from './cup-size.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
 import { armRig, posedArms, armBody, armEntries, poseArm, ARM_KEYS, HANGING, limitArm } from './pose.js';
+import { legRig, legFrames, poseLeg } from './legs.js';
 
 export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 export const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -172,6 +173,7 @@ export function prepareHuman(j) {
   H.armPoses = Object.fromEntries(Object.entries(j.arms ?? {}).map(([id, a]) => {
     if (typeof a?.label !== 'string') throw new Error('Invalid arm pose in body asset'); return [id, { label: a.label, L: armAngles(a.L), R: armAngles(a.R) }]; }));
   if (j.armRig) { const { armRig: asset, arm, faces } = j; let rig = null; H.armRig = () => rig ??= armRig(asset, n0, arm, faces); }
+  if (j.legRig) { const { legRig: asset, faces } = j; let rig = null; H.legRig = () => rig ??= legRig(asset, n0, faces); }
   H.bodyStyles = j.bodyStyles ?? { standard: { label:'标准' } };
   H.fullBody = Number.isFinite(j.feetY);
   H.floorY = H.fullBody ? j.feetY + SHIFT_Y : -.5;
@@ -778,7 +780,7 @@ export function withStance(H, stance) {
   }
   for (const name of ['leftSole', 'rightSole']) if (landmarks[name]) landmarks[name].position = Array.from(base0.subarray(3 * landmarks[name].vertex, 3 * landmarks[name].vertex + 3));
   if (reference) for (const name of ['leftWrist', 'rightWrist']) landmarks[name].position = reference.landmarks[name].position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? drop - (reference.legDrop ?? 0) : 0));
-  const view = { ...H, base0, natural: H, stance, landmarks, roll: A.roll, poseShift: A.shift };
+  const view = { ...H, base0, natural: H, stance, landmarks, placed: true, roll: A.roll, poseShift: A.shift };
   hangArms(view);
   refineBase(view);
   // the soles as drawn (turned by roll about the floor point): the figure is lifted onto the floor by the
@@ -794,6 +796,38 @@ export function withStance(H, stance) {
   view.bounds = { min, max, height: max[1] - min[1] };
   view.pelvisY = landmarks.pelvis?.position[1] ?? H.pelvisY;
   views.set(stance, view);
+  return view;
+}
+
+// ---- the leg pose (src/legs.js) --------------------------------------------------------------------------------
+// A body as it stands (H: any stance, the arms hanging) with its legs at a leg pose: { L, R: a leg's angles
+// (src/legs.js: LEG_KEYS; null or left out: that leg as the stance has it), shift: [x, z], stand: null or { side, a }, the
+// angles the standing leg bears the weight with while the other foot is off the floor }. Each leg is turned from
+// the stance; the figure is drawn moved by `shift` (what kept the standing foot where it stood while the pose was made:
+// src/legs.js Legs) and lifted so its lowest sole is on the floor. The arms, the trunk and the breasts are H's.
+export function withLegPose(H, pose) {
+  const rig = styleOf(restOf(H)).legRig?.();
+  if (!pose || !rig || !H.reaction || !(pose.L || pose.R)) return H;
+  const F = legFrames(rig, H), base0 = H.base0.slice(), hung = H.hung?.slice(), landmarks = { ...H.landmarks }, L0 = H.landmarks;
+  for (const [S, knee, ankle] of [['L', 'leftKnee', 'leftAnkle'], ['R', 'rightKnee', 'rightAnkle']]) {
+    // (the leg that bears the weight while the other foot is off the floor stands as pose.stand has it: src/legs.js)
+    const angles = pose.stand?.side === S ? pose.stand.a : pose[S]; if (!angles) continue;
+    const J = poseLeg(base0, F[S], angles), list = rig[S].list;
+    landmarks[knee] = { vertex: L0[knee].vertex, position: J.knee }; landmarks[ankle] = { vertex: L0[ankle].vertex, position: J.ankle };
+    if (hung) for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; hung[o] = base0[o]; hung[o + 1] = base0[o + 1]; hung[o + 2] = base0[o + 2]; }
+  }
+  for (const name of ['leftSole', 'rightSole']) landmarks[name] = { vertex: L0[name].vertex, position: Array.from(base0.subarray(3 * L0[name].vertex, 3 * L0[name].vertex + 3)) };
+  const roll = H.roll ?? 0, c = Math.cos(roll), s = Math.sin(roll), Fy = H.floorY, worldY = o => s * base0[o] + c * (base0[o + 1] - Fy) + Fy;
+  const lows = ['L', 'R'].map(S => { let y = Infinity; for (const v of rig[S].sole) y = Math.min(y, worldY(3 * v)); return y; }), low = Math.min(...lows);
+  // a foot off the floor: that leg rides with the body when the figure sways (src/app/figure.js: poseBody)
+  const raised = lows[0] > lows[1] + .005 ? 'left' : lows[1] > lows[0] + .005 ? 'right' : null;
+  const Rr = H.reaction, soles = []; for (let k = 0; k < Rr.idx.length; k++) if (worldY(3 * Rr.idx[k]) < low + .012) soles.push(k);
+  const view = { ...H, base0, hung, natural: restOf(H), landmarks, legPose: pose, legBase: H, placed: true, raised, roll, poseShift: (H.poseShift ?? 0) + (pose.shift?.[0] ?? 0), poseShiftZ: pose.shift?.[1] ?? 0,
+    poseLift: Fy - low, reaction: { ...Rr, soles: Uint32Array.from(soles) } };
+  refineBase(view);
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
+  view.bounds = { min, max, height: max[1] - min[1] };
   return view;
 }
 
@@ -850,9 +884,10 @@ export function layArms(H, def, base0) {
 }
 // An arm's angles as H draws it (side 'L' or 'R'): its pose's, or the hanging arm's (hangArms; a body in its natural
 // stance without the lower-body sliders hangs its arms as HANGING).
-export function armAngles0(H, side) {
-  const a = H.arms, style = styleOf(restOf(H)), down = H.armsDown ?? H;
-  const def = a == null || a === 'down' ? null : typeof a === 'string' ? style.armPoses[a] : a;
+export const armAngles0 = (H, side) => armAnglesOf(H.armsDown ?? H, H.arms, side);
+// The same for an arm pose not laid yet: `arms` as withArms takes it, over `down` (a body with its arms hanging)
+export function armAnglesOf(down, arms, side) {
+  const def = arms == null || arms === 'down' ? null : typeof arms === 'string' ? styleOf(restOf(down)).armPoses[arms] : arms;
   if (def?.[side]) return { ...def[side] };
   return { ...(down.hanging?.[side] ?? HANGING) };
 }

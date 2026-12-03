@@ -1,0 +1,190 @@
+// Posing and dragging a leg (src/legs.js, as the page drags it: src/app/figure.js, and builds it: src/human.js
+// withLegPose), without a browser. In every stance, both legs:
+//   - the rig: a leg's vertices are no arm's, and those between the legs turn with both by no more than their whole;
+//     the right leg's shares are the left one's mirrored;
+//   - a pose at the stance's own angles moves no vertex, and the angles read off a posed body are the pose's (within
+//     READ); each angle alone moves the joints its own way, the right leg as the left one's mirror image;
+//   - scripted drags of the ankle (lifted to the side, forward, back, across the other leg, into the floor, out of reach,
+//     seeded random ones) and of the knee, walked in steps of 1.5 cm. At every step the angles are inside LEG_LIMITS (or
+//     no further out than the stance has them), no joint jumps further than JUMP, the led foot is not under the floor,
+//     the ball of the standing foot stays where it stood on the stage (within PLANT) and the lowest sole is on the floor;
+//     every fourth step the led leg is no deeper than INTO in the trunk and the other leg as they are then; settled with
+//     the led foot off the floor, the centre of the body is over the standing sole (within OVER);
+//   - a leg the stance leaves idle (the S-shaped stance's, the crossed one) stands straight on a flat foot once the other
+//     foot is lifted; the standing leg is back as the stance has it once that foot is put down where it stood;
+//   - the leg let go is withLegPose's own body, bit for bit (level 0), with the figure's shift and lift.
+//   node tools/check-leg-pose.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { prepareHuman, withStance, withLegPose, withArms } from '../src/human.js';
+import { Legs, LEG_KEYS, LEG_LIMITS, flexLimit, legFrames, legJoints, centre, STEP } from '../src/legs.js';
+import { surfaceGrid, nearestOn } from '../src/surface.js';
+import { inside, armsAside } from '../src/reach.js';
+
+// lazy: READ: degrees, a posed leg's angles read back off its skin; JUMP: a joint's move in one step (src/legs.js: STEP,
+// and the foot's own turn where it clears the floor); INTO: the led leg stops GAP (3 mm, level 0) off the trunk and the
+// standing leg, and where it starts nearer comes no nearer; PLANT: the standing foot's ball on the stage; OVER: the centre
+// of the body from the middle of the standing sole (src/legs.js: ZONE, and half a centimetre)
+const READ = .05, JUMP = STEP + .005, INTO = .001, PLANT = .0005, OVER = [.025, .065], FLOOR = 1e-4;
+const read = name => JSON.parse(readFileSync(new URL('../public/' + name, import.meta.url)));
+const H0 = prepareHuman(read('body.json')), rig = H0.legRig(), arm = H0.armRig();
+const STANCES = ['natural', 'sway', 'wide', 'tiptoe', 'cross', 'stride'];
+const mm = v => (1000 * v).toFixed(2), dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+const add = (a, b) => a.map((x, c) => x + b[c]), lerp = (a, b, f) => a.map((x, c) => x + f * (b[c] - x));
+const random = seed => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const zero = Object.fromEntries(LEG_KEYS.map(k => [k, 0]));
+const rows = [];
+
+// ---- the rig ----------------------------------------------------------------------------------------------------------
+{
+  const armOwn = new Uint8Array(rig.n0); for (const S of ['L', 'R']) for (const v of arm.lists[S]) if (v < rig.n0) armOwn[v] = 1;
+  for (const S of ['L', 'R']) for (const v of rig[S].list) { assert.ok(!armOwn[v], `leg ${S} vertex ${v} is an arm's too`); assert.ok(rig.L.thigh[v] + rig.R.thigh[v] <= 1 + 1e-6, `vertex ${v} turns with both legs by more than its whole`); }
+  for (const part of ['thigh', 'shin', 'foot', 'toes']) { let l = 0, r = 0; for (let v = 0; v < rig.n0; v++) { l += rig.L[part][v]; r += rig.R[part][v]; } assert.ok(Math.abs(l - r) < 1e-3 * l, `${part}: the right leg's shares are not the left one's (${l} / ${r})`); }
+  // the page draws a led leg through the pull reaction's leg entries (src/app/figure.js: writeReaction, addLegDrag)
+  const R = H0.reaction, entry = new Uint8Array(rig.n0); for (const k of R.legEntries) entry[R.idx[k]] = 1;
+  for (const S of ['L', 'R']) for (const part of ['thigh', 'shin', 'foot', 'toes']) for (let v = 0; v < rig.n0; v++) assert.ok(!rig[S][part][v] || entry[v], `leg ${S}: vertex ${v} turns with the ${part} but the page does not draw it while the leg is led: leave it out of the rig (tools/build-body.mjs: legRigAsset)`);
+  rows.push(`rig: ${rig.L.list.length} vertices a leg, none an arm's, each drawn while the leg is led`);
+}
+
+// ---- a pose: nothing at the stance's own angles, the angles read back, each angle's direction --------------------------
+for (const st of STANCES) {
+  const H = withStance(H0, st), F = legFrames(rig, H);
+  const same = withLegPose(H, { L: { ...F.L.a }, R: { ...F.R.a }, shift: [0, 0] });
+  let worst = 0; for (let i = 0; i < H.base0.length; i++) worst = Math.max(worst, Math.abs(same.base0[i] - H.base0[i]));
+  assert.ok(worst < 1e-6, `${st}: a pose at the stance's own angles moves a vertex ${mm(worst)} mm`);
+  const r = random(11 + st.length); let off = 0;
+  for (let k = 0; k < 6; k++) {
+    const pose = {}; for (const S of ['L', 'R']) { const a = {}; for (const key of LEG_KEYS) { const [lo, hi] = LEG_LIMITS[key]; a[key] = lo + r() * ((key === 'flex' ? 80 : hi) - lo); } pose[S] = a; }
+    const back = legFrames(rig, withLegPose(H, { ...pose, shift: [0, 0] }));
+    for (const S of ['L', 'R']) for (const key of LEG_KEYS) off = Math.max(off, Math.abs(back[S].a[key] - pose[S][key]));
+  }
+  assert.ok(off < READ, `${st}: a posed leg's angles read back ${off.toFixed(3)} degrees off`);
+  rows.push(`${st}: its own angles move ${worst.toExponential(1)} m; random poses read back within ${off.toFixed(4)}°`);
+}
+{
+  const H = withStance(H0, 'natural'), F = legFrames(rig, H), at = (S, a) => legJoints(F[S], { ...zero, ...a }), J0 = { L: at('L', {}), R: at('R', {}) };
+  // [angle, joint, axis, sign for the left leg, mirrored on the right for x]: what a positive angle does
+  const ways = [['flex', 'knee', 2, 1], ['abduct', 'knee', 0, 1], ['knee', 'ankle', 2, -1], ['pitch', 'toe', 1, -1], ['out', 'toe', 0, 1]];
+  for (const [key, joint, axis, sign] of ways) for (const S of ['L', 'R']) {
+    const d = at(S, { [key]: 20 })[joint][axis] - J0[S][joint][axis], want = sign * (axis === 0 && S === 'R' ? -1 : 1);
+    assert.ok(d * want > .005, `${key} +20° moves the ${S} ${joint} ${mm(d)} mm along axis ${axis}`);
+  }
+  // the thigh's turn outward: the toes go out; the toes up: the foot's turn changes about the foot's left-right line only
+  for (const S of ['L', 'R']) { const d = at(S, { turn: 20 }).toe[0] - J0[S].toe[0]; assert.ok(d * (S === 'L' ? 1 : -1) > .005, `turn +20° moves the ${S} toes ${mm(d)} mm`); }
+  let mirror = 0;
+  for (const a of [{ flex: 40, abduct: 20, turn: 10, knee: 60, pitch: 15, out: 10, tilt: 5 }, { flex: -15, abduct: -10, turn: -20, knee: 20 }]) {
+    const l = at('L', a), r = at('R', a); for (const j of ['knee', 'ankle', 'toe']) mirror = Math.max(mirror, dist(l[j], [-r[j][0], r[j][1], r[j][2]]) - dist(J0.L[j], [-J0.R[j][0], J0.R[j][1], J0.R[j][2]]));
+  }
+  assert.ok(mirror < .001, `the right leg is not the left one's mirror image (${mm(mirror)} mm)`);
+  rows.push(`directions: each angle moves its joint its own way; right against left within ${mm(mirror)} mm`);
+}
+
+// ---- drags ------------------------------------------------------------------------------------------------------------
+function drags(legs, S) {
+  const s = S === 'L' ? 1 : -1, J = legs.joints(), A = J.ankle, K = J.knee, m = ([x, y, z]) => [s * x, y, z];
+  const out = {
+    'lifted out to the side': [A, add(A, m([.12, .1, 0])), add(A, m([.35, .3, 0]))],
+    'forward and up': [A, add(A, [0, .08, .15]), add(A, [0, .45, .4])],
+    'back': [A, add(A, [0, .06, -.15]), add(A, [0, .3, -.4])],
+    'across the other leg': [A, add(A, m([-.05, .05, .12])), add(A, m([-.3, .08, .15]))],
+    'into the floor': [A, add(A, m([.1, .1, .1])), add(A, m([.15, -.3, .1]))],
+    'out of reach': [A, add(A, m([.9, .2, .5]))],
+    'lifted and put back': [A, add(A, m([.02, .12, .02])), A],
+    'the knee, forward then out': ['knee', add(K, [0, .2, .3]), add(K, m([.3, .15, .1]))],
+  };
+  for (let k = 0; k < 3; k++) { const r = random(31 + k), pts = [A]; for (let j = 0; j < 4; j++) pts.push(add(A, m([(r() - .3) * .5, r() * .5, (r() - .4) * .7]))); out['random ' + (k + 1)] = pts; }
+  return out;
+}
+const steps = pts => { const out = []; for (let k = 1; k < pts.length; k++) { const n = Math.max(1, Math.ceil(dist(pts[k], pts[k - 1]) / .015)); for (let j = 1; j <= n; j++) out.push(lerp(pts[k - 1], pts[k], j / n)); } return out; };
+const hit = new Float64Array(5);
+let deepest = 0, jumpest = 0, planted = 0, count = 0, over = [0, 0], poses = 0;
+for (const st of STANCES) for (const S of ['L', 'R']) {
+  const H = withStance(H0, st), O = S === 'L' ? 'R' : 'L', W = rig[S];
+  for (const name of (() => { const l = new Legs(rig, H); l.take(S); return Object.keys(drags(l, S)); })()) {
+    // the full set in the natural and the S-shaped stances, three drags in the others
+    if (st !== 'natural' && st !== 'sway' && !['lifted out to the side', 'lifted and put back', 'random 1'].includes(name)) continue;
+    const legs = new Legs(rig, H), start = legs.take(S), lay = H.base0.slice(), id = `${st} ${S}, ${name}`;
+    let pts = drags(legs, S)[name]; const knee = pts[0] === 'knee'; if (knee) pts = [start.knee, ...pts.slice(1)];
+    legs.settle(lay);
+    const from = legs.F[S].a, base = { ...legs.a[O] }, world = () => { const t = legs.J[O].toe; return [legs.cos * t[0] - legs.sin * t[1] + legs.shift[0], t[2] + legs.shift[1]]; }, w0 = world();
+    let last = legs.joints(), n = 0;
+    const each = () => {
+      const a = legs.a[S], J = legs.joints(); count++;
+      for (const key of LEG_KEYS) {
+        let [lo, hi] = LEG_LIMITS[key]; if (key === 'flex') hi = flexLimit(a.knee);
+        assert.ok(a[key] >= Math.min(lo, from[key]) - 1e-6 && a[key] <= Math.max(hi, from[key]) + 1e-6, `${id}: ${key} ${a[key].toFixed(2)} outside its limits at step ${n}`);
+      }
+      const jump = Math.max(dist(J.knee, last.knee), dist(J.ankle, last.ankle)); jumpest = Math.max(jumpest, jump); last = J;
+      assert.ok(jump <= JUMP, `${id}: a joint jumps ${mm(jump)} mm at step ${n}`);
+      const floor = legs.low(lay, O), led = legs.low(lay, S);
+      assert.ok(led >= floor - FLOOR, `${id}: the led foot is ${mm(floor - led)} mm under the floor at step ${n}`);
+      assert.ok(Math.abs(legs.floorY - Math.min(floor, led) - legs.lift) < 1e-9, `${id}: the lowest sole is not on the floor at step ${n}`);
+      const w = world(), slip = Math.hypot(w[0] - w0[0], w[1] - w0[1]); planted = Math.max(planted, slip);
+      assert.ok(slip <= PLANT, `${id}: the standing foot slips ${mm(slip)} mm on the stage at step ${n}`);
+      if (n % 4 === 0) {
+        // the body round the led leg as it is now: the trunk and the other leg
+        const grid = surfaceGrid(lay, rig.faces, v => W.thigh[v] < .05 && H.arm0[v] < .05, .03);
+        for (const v of legs.probes) if (nearestOn(grid, lay[3 * v], lay[3 * v + 1], lay[3 * v + 2], .03, hit, true) && inside(hit)) {
+          deepest = Math.max(deepest, hit[0]);
+          assert.ok(hit[0] <= INTO, `${id}: the led leg is ${mm(hit[0])} mm inside the body at step ${n} (vertex ${v})`);
+        }
+      }
+    };
+    const lead = p => { const was = legs.a[S], now = knee ? legs.toKnee(p) : legs.toAnkle(p); return LEG_KEYS.some(key => now[key] !== was[key]); };
+    for (const p of steps(pts)) { n++; lead(p); legs.settle(lay); each(); }
+    // the pointer rests (the page leads the leg on while anything moves: src/app/figure.js stepLegDrag), then lets go: the
+    // weight settles, and the pose is withLegPose's own body
+    for (let it = 0, p = pts[pts.length - 1]; it < 120; it++) { const led = lead(p), stood = legs.settle(lay); n++; each(); if (!led && !stood) break; }
+    for (let it = 0; it < 80 && legs.settle(lay); it++) { n++; each(); }
+    const lifted = legs.low(lay, S) - legs.low(lay, O);
+    if (lifted > .035) {
+      const mid = [0, 0, 0]; legs.low(lay, O, mid); const c = centre(lay, rig.faces), ex = Math.abs(c[0] - mid[0]), ez = Math.abs(c[2] - mid[2]);
+      over = [Math.max(over[0], ex), Math.max(over[1], ez)];
+      assert.ok(ex <= OVER[0] && ez <= OVER[1], `${id}: let go, the centre of the body is ${mm(ex)} / ${mm(ez)} mm off the standing sole`);
+      if (base.knee >= 10) {
+        const a = legs.a[O], up = legs.J[O].Rf, tilt = Math.acos(Math.min(1, legs.sin * up[1] + legs.cos * up[4])) * 180 / Math.PI;
+        assert.ok(a.knee < 1, `${id}: the idle leg stands with its knee bent ${a.knee.toFixed(1)}°`);
+        assert.ok(tilt < 1, `${id}: the idle leg stands on a foot tilted ${tilt.toFixed(2)}°`);
+      }
+    }
+    if (name === 'lifted and put back') {
+      for (const key of LEG_KEYS) assert.ok(Math.abs(legs.a[O][key] - base[key]) < .05, `${id}: put back, the standing leg's ${key} is ${legs.a[O][key].toFixed(2)}, not ${base[key].toFixed(2)}`);
+      assert.ok(dist(legs.joints().ankle, start.ankle) < .002, `${id}: put back, the ankle is ${mm(dist(legs.joints().ankle, start.ankle))} mm from where it stood`);
+    }
+    const pose = legs.pose(), view = withLegPose(H, pose); poses++;
+    let off = 0; for (let i = 0; i < lay.length; i++) off = Math.max(off, Math.abs(view.base0[i] - lay[i]));
+    assert.equal(off, 0, `${id}: let go, withLegPose's body is ${mm(off)} mm from the dragged one`);
+    assert.ok(Math.abs(view.poseLift - legs.lift) < 1e-6 && Math.abs(view.poseShift - (H.poseShift ?? 0) - legs.shift[0]) < 1e-12 && Math.abs(view.poseShiftZ - legs.shift[1]) < 1e-12, `${id}: let go, the figure stands elsewhere (lift ${mm(view.poseLift - legs.lift)} mm)`);
+    assert.equal(view.raised, lifted > .005 ? (S === 'L' ? 'left' : 'right') : lifted < -.005 ? (O === 'L' ? 'left' : 'right') : null, `${id}: the raised leg`);
+    for (const [mark, j] of [[S === 'L' ? 'leftKnee' : 'rightKnee', 'knee'], [S === 'L' ? 'leftAnkle' : 'rightAnkle', 'ankle']]) assert.ok(dist(view.landmarks[mark].position, legs.joints()[j]) < 1e-9, `${id}: let go, the ${j}'s landmark is off`);
+  }
+}
+rows.push(`drags: ${count} steps, ${poses} let go; a joint moves at most ${mm(jumpest)} mm a step (${mm(JUMP)}); the led leg at most ${mm(deepest)} mm inside the body (${mm(INTO)}); the standing foot slips ${mm(planted)} mm (${mm(PLANT)}); let go, the centre of the body within ${mm(over[0])} / ${mm(over[1])} mm of the standing sole (${mm(OVER[0])} / ${mm(OVER[1])})`);
+// ---- an arm in the leg's way (src/reach.js: armsAside) ------------------------------------------------------------------
+// A leg swung out under the hanging hand leads that arm aside: no deeper than ARM inside the leg then (it is, by over a
+// centimetre, left hanging); the angles a drag draws (from the legs as it lays them) are the ones the pose let go has
+// (within SAME_ARM°: the page draws the one, then builds the other); with the legs as the stance has them no arm is led.
+{
+  const ARM = .001, SAME_ARM = .02, hitA = new Float64Array(5); let n = 0, most = 0, deepest = 0, apart = 0;
+  for (const st of ['natural', 'sway']) for (const S of ['L', 'R']) {
+    const X = withStance(H0, st), s = S === 'L' ? 1 : -1, mask = new Uint8Array(rig.n0); for (const v of rig[S].list) mask[v] = 1;
+    assert.equal(armsAside(X, X.base0, 'down').aside, false, `${st}: an arm is led aside with the legs as the stance has them`);
+    const own = []; for (const v of arm.lists[S]) if (v < rig.n0 && X.arm0[v] >= .9) own.push(v);
+    const deep = (P, legs0) => { const grid = surfaceGrid(legs0, arm.faces, v => mask[v], .03); let d = 0; for (const v of own) if (nearestOn(grid, P[3 * v], P[3 * v + 1], P[3 * v + 2], .03, hitA, true) && inside(hitA)) d = Math.max(d, hitA[0]); return d; };
+    for (const [name, to, must] of [['swung out', { abduct: 45 }, true], ['out and forward', { abduct: 30, flex: 40, knee: 60 }, false], ['the knee raised', { flex: 80, knee: 90 }, false], ['out, the knee bent back', { abduct: 40, knee: 100, turn: 20 }, true]]) {
+      const legs = new Legs(rig, X), lay = X.base0.slice(), id = `${st} ${S}, ${name}`; legs.take(S);
+      for (let k = 0, moved = true; k < 400 && moved; k++) { const before = legs.a[S], a = legs.set(to); moved = LEG_KEYS.some(key => a[key] !== before[key]); legs.settle(lay); }
+      for (let k = 0; k < 60 && legs.settle(lay); k++);
+      const B = withLegPose(X, legs.pose()), led = armsAside(X, B.base0, 'down'), drawn = armsAside(X, lay, 'down');
+      for (const A of ['L', 'R']) for (const key of Object.keys(led[A])) { const d = Math.abs(led[A][key] - drawn[A][key]); apart = Math.max(apart, d); assert.ok(d <= SAME_ARM, `${id}: the ${A} arm's ${key} is ${drawn[A][key]} while the leg is led, ${led[A][key]} let go`); }
+      const O = S === 'L' ? 'R' : 'L', hung = deep(B.base0, B.base0), after = deep(withArms(B, led.aside ? { L: led.L, R: led.R } : 'down').base0, B.base0);
+      // (the S-shaped stance hangs the hands clear of its hips: there a thigh swung out may pass under the hand)
+      if (must && st === 'natural') assert.ok(led.aside && hung > .01 && led[S].off > led[O].off + 3, `${id}: the hand hangs ${mm(hung)} mm inside the thigh and must be led aside (off ${led[S].off})`);
+      assert.ok(after <= ARM, `${id}: the arm is ${mm(after)} mm inside the leg (off ${led[S].off}, ${mm(hung)} mm left hanging)`);
+      n++; most = Math.max(most, led[S].off - led[O].off); deepest = Math.max(deepest, after);
+    }
+  }
+  rows.push(`arms: ${n} leg poses; an arm in the leg's way swung out by up to ${most.toFixed(1)}°, at most ${mm(deepest)} mm inside the leg then (${mm(ARM)}); led and let go within ${apart.toFixed(4)}° (${SAME_ARM})`);
+}
+console.log(rows.join('\n'));
+console.log('ok');

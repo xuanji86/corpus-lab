@@ -8,7 +8,8 @@
 // Dragging empty space takes the camera down under the floor to look up at the soles (the feet framing and the
 // whole figure) and back, smoothly, the fill turning to come from below and back.
 // In the sole view the pull tears the sole of the stockings and of the pantyhose (skin shows in the hole) and a
-// light pull does not; the other tools turn the view there.
+// light pull does not; the other tools lead the leg by its foot there (app/input.js: a hand on the shin or the foot),
+// and a press let go without a move leaves it where it stood.
 import assert from 'node:assert/strict';
 import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
@@ -199,12 +200,12 @@ try {
       let best = Infinity, at = 0; for (let i = 0; i < K.count; i++) { const d = v.fromBufferAttribute(K, i).distanceToSquared(run.c); if (d < best) { best = d; at = i; } }
       const w = g.mesh.localToWorld(v.fromBufferAttribute(G.attributes.position, at)), q = feet.pixel(w.toArray()); return __lab.pickAt(q.x, q.y)?.kind; })()`);
     r.wale = await evaluate(`(() => { const run = feet.layer().runs.items[0]; return run ? +Math.abs(run.s.z).toFixed(3) : null; })()`);
-    // the hand tools turn the view on the sole
+    // the hand tools lead the leg by the sole (let go without a move: the leg stays)
     r.tools = {};
     for (const tool of ['Hold', 'Squeeze', 'Push']) {
       await evaluate(`feet.click('#tool${tool}'); 0`);
       const q = { x: p.x + 30, y: p.y + 20 };
-      await mouse('mousePressed', q); await mouse('mouseMoved', { x: q.x + 10, y: q.y }); r.tools[tool] = await evaluate('__lab.dragKind'); await mouse('mouseReleased', { x: q.x + 10, y: q.y });
+      await mouse('mousePressed', q); r.tools[tool] = await evaluate('__lab.dragKind'); await mouse('mouseReleased', q);
     }
     await evaluate(`feet.pick('hoseChoices', '${hose}'); 0`); // dressed again
     report.pulls[hose] = r;
@@ -255,7 +256,7 @@ try {
     assert.ok(r.hard >= 1, `${hose}: a hard pull must tear the sole. ` + JSON.stringify(r));
     assert.equal(r.hole, 'skin', `${hose}: skin must show in the hole`);
     assert.ok(r.wale > .9, `${hose}: the run follows the wale along the foot. ` + JSON.stringify(r));
-    for (const [tool, kind] of Object.entries(r.tools)) assert.equal(kind, 'view', `${hose}: ${tool} on the sole turns the view`);
+    for (const [tool, kind] of Object.entries(r.tools)) assert.equal(kind, 'leg', `${hose}: ${tool} on the sole leads the leg`);
   }
   plainFeet('standard (连裤袜)', report.pantyhose);
   assert.deepEqual(consoleErrors, [], 'Console errors (shader compile failures report here)');

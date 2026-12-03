@@ -8,6 +8,7 @@
 import { JOINT_LIMITS, ARM_KEYS, armEntries, poseArm, armBody, limitArm, withinLimits } from './pose.js';
 export { withinLimits };
 import { surfaceGrid, nearestOn } from './surface.js';
+import { restOf, styleOf, armAnglesOf } from './human.js';
 
 const deg = Math.PI / 180, OUT = 1e4, smooth =t => { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); };
 // lazy: the forearm, the hand, the elbow and the lower two thirds of the upper arm keep GAP off the body's level-0 cage (the
@@ -25,6 +26,7 @@ export const relaxed = (a, raised) => smooth((a.off - 11) / (raised.off - 11)) *
 // A nearest point (src/surface.js: nearestOn's out) the point is inside of: behind the surface, mostly along its normal (not
 // beside the edge of a surface left open, where the shoulders' own skin is cut out of it).
 export const inside = hit => hit[1] < -.5 * hit[0];
+const NEAR = .015, FINE = .002, TIGHT = 2e-5, AROUND = .03, all = () => true;
 
 export class Reach {
   // rig: H.armRig(); style: the body the arms are posed on (its base0); drawn: the body as drawn (H) and `drop` (y) from the
@@ -116,6 +118,67 @@ export class Reach {
     this.push = push;
     return lo > 0 ? this.settle(at(lo)) : this.state;
   }
+  // The arm swung out from the shoulder (off) as little as clears a part of the body that came to it: the level-0 faces
+  // `faces` of points P (the drawn frame). From the start angles each time, whatever was asked before: the answer depends
+  // on nothing but where the part is (to FINE°, TIGHT m). The start's own object when the arm is clear as it is.
+  // near: the off found last time, for a part that has not moved far since: looked for from there first (the same answer,
+  // in fewer tries).
+  clear(P, faces, near = null) {
+    const body = this.grid, at = off => limitArm({ ...this.start, off }, 'off');
+    let a = this.start;
+    this.grid = this.around(P, faces, a, 0);
+    if (withinLimits(a) && this.slack(a, true) < 0) {
+      let found = null;
+      if (near !== null && near > a.off) {
+        // from `near`: the clearance of the probe nearest brought to nothing, by how fast it grows as the arm swings out
+        this.grid = this.around(P, faces, at(near), AROUND);
+        for (let th = near, it = 0; it < 8 && th > a.off && Math.abs(th - near) < 2; it++) {
+          const b = at(th), s = this.slack(b), k = this.worst;
+          if (s === Infinity) break;
+          if (Math.abs(s) < TIGHT) { found = b; break; }
+          const rate = (this.slack(at(th + .05), false, k) - s) / .05;
+          if (!(rate > 1e-5)) break;
+          th -= Math.max(-1, Math.min(1, s / rate));
+        }
+      }
+      if (!found) {
+        // lazy: looked for every 3° up to 90° further out; an arm that is not clear by then stays swung out that far
+        this.grid = surfaceGrid(P, faces, all, NEAR);
+        let lo = a.off, hi = lo;
+        for (let n = 0; n < 30; n++) { hi += 3; if (this.slack(at(hi), true) >= 0) break; lo = hi; }
+        while (hi - lo > FINE) { const m = (lo + hi) / 2; if (this.slack(at(m), true) >= 0) hi = m; else lo = m; }
+        found = at(hi);
+      }
+      a = found;
+    }
+    this.grid = body;
+    return a;
+  }
+  // the grid of those of `faces` within NEAR + more of where the probes are at angles a
+  around(P, faces, a, more) {
+    this.pose(a, this.probeList);
+    const { Q, probes, drop } = this, r = NEAR + more, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let k = 0; k < probes.length; k++) for (let o = 3 * probes[k], c = 0; c < 3; c++) { const x = Q[o + c] - (c === 1 ? drop : 0); if (x < lo[c]) lo[c] = x; if (x > hi[c]) hi[c] = x; }
+    const by = f => { for (let c = 0; c < 3; c++) { let l = Infinity, h = -Infinity; for (let q = 0; q < f.length; q++) { const x = P[3 * f[q] + c]; if (x < l) l = x; if (x > h) h = x; } if (l > hi[c] + r || h < lo[c] - r) return false; } return true; };
+    return surfaceGrid(P, faces.filter(by), all, NEAR);
+  }
+  // The least clearance left at angles a (m): over the probes within NEAR of the grid, a probe's distance off it (negative
+  // inside) less what it must keep (allowed's contact test; NEAR is more than the probes lie apart, so an arm that passes
+  // through the surface has one that reads it). Infinity when none is near. this.worst: that probe. first: stop at the
+  // first probe with none left; only: that probe alone.
+  slack(a, first = false, only = -1) {
+    const { Q, probes, grid, hit, drop, gap0 } = this;
+    if (only < 0) this.pose(a, this.probeList);
+    else { const one = this.one ??= Uint32Array.from([...this.jointList, 0]); one[one.length - 1] = probes[only]; this.pose(a, one); }
+    let least = Infinity; this.worst = -1;
+    for (let k = only < 0 ? 0 : only, n = only < 0 ? probes.length : only + 1; k < n; k++) {
+      const o = 3 * probes[k];
+      if (!nearestOn(grid, Q[o], Q[o + 1] - drop, Q[o + 2], NEAR, hit, true)) continue;
+      const left = (inside(hit) ? -hit[0] : hit[0]) - (Math.min(GAP, gap0[k]) - 1e-5);
+      if (left < least) { least = left; this.worst = k; if (first && left < 0) break; }
+    }
+    return least;
+  }
   settle(a) { this.state = a; this.pose(a, this.jointList); this.elbowAt = this.joint(this.Q, 'elbow'); this.wristAt = this.joint(this.Q, 'wrist'); return a; }
   // the wrist relaxed for the upper arm at a.off and the elbow at a.bend, from the start (inside the limits: the curl gives
   // way to the wrist's spread, which only the user sets)
@@ -194,6 +257,41 @@ export class Reach {
     const out = {}; for (const k of ['shoulder', 'elbow', 'wrist']) { const p = this.joint(this.Q, k); out[k] = [this.s * p[0], p[1] - this.drop, p[2]]; }
     return out;
   }
+}
+// ---- an arm in a leg's way ----
+// A posed leg that comes to where an arm is (a thigh swung out under a hanging hand) leads that arm aside: swung out from
+// the shoulder as little as clears the leg of its own side (Reach.clear), from the arm pose asked for (`arms`, as
+// src/human.js withArms takes it). stood: the body with its legs as the stance has them, the arms hanging; base0: its
+// level 0 with the legs where they are now (a leg drag's, or the leg pose's: withLegPose). Returns each arm's angles
+// ({L, R}) and `aside`: whether any was led aside; null for a body without the rigs.
+// lazy: only the leg of the arm's own side, and only by swinging out; an arm does not hold a leg back (src/legs.js).
+const asides = new WeakMap(); // stood → { key: the arms asked for, L, R: { reach, list, faces: the leg's level-0 vertices and faces, box: the arm's bounds as asked for, off: the off it was last led to } }
+export function armsAside(stood, base0, arms) {
+  const X = restOf(stood), style = styleOf(X), rig = style.armRig?.(), legs = stood.legRig?.(), key = JSON.stringify(arms);
+  if (!rig || !legs) return null;
+  let Y = asides.get(stood);
+  if (Y?.key !== key) {
+    Y = { key };
+    for (const S of ['L', 'R']) {
+      const list = legs[S].list, mask = new Uint8Array(stood.n0); for (const v of list) mask[v] = 1;
+      const reach = new Reach(rig, style, stood, X.legDrop ?? 0, S, limitArm(armAnglesOf(stood, arms, S)), stood.armPoses.vee.L), box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+      for (const v of reach.probes) for (let c = 0; c < 3; c++) { const x = reach.Q[3 * v + c] - (c === 1 ? reach.drop : 0); box[c] = Math.min(box[c], x - NEAR); box[c + 3] = Math.max(box[c + 3], x + NEAR); }
+      Y[S] = { reach, list, faces: rig.faces.filter(f => f.every(v => mask[v])), box, off: null };
+    }
+    asides.set(stood, Y);
+  }
+  const out = { aside: false };
+  for (const S of ['L', 'R']) {
+    const y = Y[S], { reach, list, box } = y;
+    // the leg's bounds: apart from the arm's as asked for, the arm is clear of it
+    const leg = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (let k = 0; k < list.length; k++) for (let o = 3 * list[k], c = 0; c < 3; c++) { const x = base0[o + c]; if (x < leg[c]) leg[c] = x; if (x > leg[c + 3]) leg[c + 3] = x; }
+    const far = [0, 1, 2].some(c => leg[c] > box[c + 3] || leg[c + 3] < box[c]);
+    out[S] = far ? reach.start : reach.clear(base0, y.faces, y.off);
+    y.off = out[S] === reach.start ? null : out[S].off;
+    if (out[S] !== reach.start) out.aside = true;
+  }
+  return out;
 }
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];

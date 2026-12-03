@@ -14,6 +14,7 @@
 <body>
 <main id="stage">
   <canvas id="scene" tabindex="0" aria-keyshortcuts="G" aria-label="三维人体模型。在整手握或双指捏模式下，按住 G 抓握，松开回弹。拖动空白处或按方向键旋转，滚轮或加减键缩放，空格弹跳，0 复位。"></canvas>
+  <svg id="rings" aria-label="关节旋转环"></svg>
   <header class="stage-head">
     <h1 class="brand"><i lang="en">Corpus</i><span>人体实验室</span></h1>
     <div class="look">
@@ -39,7 +40,7 @@
     <div class="glass dock" role="toolbar" aria-label="交互工具">
       <span id="handHint" aria-live="polite">按住一侧，整手包握</span>
       <span class="keys" aria-hidden="true"><kbd>G</kbd>抓握 <kbd>←→↑↓</kbd>旋转 <kbd>+ −</kbd>缩放 <kbd>空格</kbd>弹跳 <kbd>0</kbd>复位</span>
-      <button id="toolHold" aria-pressed="true">整手握</button><button id="toolSqueeze" aria-pressed="false">双指捏</button><button id="toolPinch" aria-pressed="false">牵拉</button><button id="toolPush" aria-pressed="false">按压</button>
+      <button id="toolHold" aria-pressed="true">整手握</button><button id="toolSqueeze" aria-pressed="false">双指捏</button><button id="toolPinch" aria-pressed="false">牵拉</button><button id="toolPush" aria-pressed="false">按压</button><button id="toolPose" aria-pressed="false">摆姿势</button>
       <span class="sep"></span><button id="bounce">弹跳</button><button id="dress" aria-label="重新穿上" hidden><span>重新</span>穿上</button><button id="undo" hidden>撤销</button>
     </div>
     <button id="panelToggle" class="glass" aria-controls="panel" aria-expanded="true">参数</button>

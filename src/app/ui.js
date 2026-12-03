@@ -2,7 +2,8 @@
 // to the figure / view / input / stage operations. Reflects state back through syncUI and the change notifications.
 import { US_CUPS } from '../cup-size.js';
 import { bodyBands, CUPS, LEG_KEYS, LEG_PRESETS } from '../human.js';
-import { armRange } from '../pose.js';
+import { LIMBS } from './limbs.js';
+import * as rings from './rings.js';
 import { setSideLight, onChange } from './stage.js';
 import * as figure from './figure.js';
 import * as view from './view.js';
@@ -23,7 +24,7 @@ const clothCamera = $('clothCamera');
 const fitMessage={loose:'下围偏松，后围自然垂落。',open:'后扣或系带未合拢。','cannot-pull-over':'这件上衣的下围无法套过当前胸廓。'};
 onChange(what => {
   switch (what) {
-    case 'reposed': syncUI(false); break; // an arm let go: no arm chip is its pose
+    case 'reposed': syncUI(false); break; // an arm or a leg let go: no arm or stance chip is its pose
     case 'redress': clothCamera.hidden = true; break;
     case 'dressed': {
       const fitStatus=$('braFitStatus');
@@ -67,7 +68,7 @@ function updateSizing() {
 }
 export function syncUI(sliders = true) {
   updateSizing();
-  for (const [group,value] of [['bodyStyles',figure.H.styleId],['stances',params.stance],['arms',params.arms],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
+  for (const [group,value] of [['bodyStyles',figure.H.styleId],['stances',params.legPose?null:params.stance],['arms',params.arms],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
     for (const b of document.querySelectorAll('#'+group+' [data-v]')) b.setAttribute('aria-pressed',b.dataset.v===value);
   }
   for (const b of document.querySelectorAll('#garments .chip')) b.setAttribute('aria-pressed', b.dataset.v === params.garment);
@@ -148,18 +149,7 @@ for (const input of document.querySelectorAll('#panel input[type=range][data-leg
   input.oninput = () => { figure.setLegs({ [input.dataset.leg]: +input.value }); syncUI(false); };
 }
 
-// ---- a limb's angles: limb → joint → direction ----
-// Each limb: its chip, how its angles are read (state), bounded (range: [lo, hi] for a key, given the others) and set
-// while a slider moves (set) and let go (end); its joints, each a name and its directions {key, name}. A slider's range
-// follows the others (src/pose.js armRange); one pushed out of it by another is shown where the limits brought it.
-const armLimb = side => ({
-  label: side === 'L' ? '左臂' : '右臂', side,
-  state: () => figure.armNow(side), range: armRange, set: (key, v) => figure.setArmAngle(side, key, v), end: () => figure.endArmDrag(),
-  joints: [{ name: '肩', dirs: [{ key: 'off', name: '抬起' }, { key: 'fwd', name: '前后' }, { key: 'roll', name: '旋转' }] },
-    { name: '肘', dirs: [{ key: 'bend', name: '弯曲' }] }, { name: '前臂', dirs: [{ key: 'pronate', name: '旋转' }] },
-    { name: '腕', dirs: [{ key: 'curl', name: '屈伸' }, { key: 'spread', name: '侧偏' }] }],
-});
-export const LIMBS = { armL: armLimb('L'), armR: armLimb('R') };
+// ---- a limb's angles: limb → joint → direction (limbs.js) ----
 let limb = 'armL', held = null;
 const limbSliders = {};
 for (const [id, L] of Object.entries(LIMBS)) {
@@ -174,7 +164,7 @@ for (const [id, L] of Object.entries(LIMBS)) {
       const input = document.createElement('input'); input.type = 'range'; input.step = '1'; input.dataset.angle = d.key;
       input.setAttribute('aria-label', L.label + j.name + d.name);
       input.oninput = () => { held = input; L.set(d.key, +input.value); syncLimb(); };
-      input.onchange = () => { held = null; L.end(); };
+      input.onchange = () => { held = null; L.end(); syncLimb(); };
       field.append(input); list.append(field); limbSliders[id].push(input);
     }
     row.append(name, list); box.append(row);
@@ -194,11 +184,11 @@ function syncLimb() {
     input.setAttribute('aria-valuetext', Math.round(a[key]) + '°'); showFill(input);
   }
 }
-// An arm dragged on the stage: its sliders shown, following it
+// An arm or a leg dragged on the stage: its sliders shown, following it
 onChange(what => {
-  if (what !== 'arm' && what !== 'reshaped') return;
-  const side = figure.armDragNow()?.side, id = Object.keys(LIMBS).find(k => LIMBS[k].side === side);
-  if (id) limb = id;
+  if (what !== 'arm' && what !== 'leg' && what !== 'reshaped') return;
+  const side = (what === 'leg' ? figure.legDragNow() : figure.armDragNow())?.side;
+  if (LIMBS[what + side]) limb = what + side;
   syncLimb();
 });
 const bands=[32,34,36,38,40,42,44,46];
@@ -257,9 +247,9 @@ for (const input of document.querySelectorAll('#panel input[type=range][data-k]'
 }
 
 // ---- toolbar, stage buttons, tabs, panel ----------------------------------------------
-const toolBtns = { hold: $('toolHold'), squeeze: $('toolSqueeze'), pinch: $('toolPinch'), push: $('toolPush') };
+const toolBtns = { hold: $('toolHold'), squeeze: $('toolSqueeze'), pinch: $('toolPinch'), push: $('toolPush'), pose: $('toolPose') };
 for (const [k, b] of Object.entries(toolBtns)) b.onclick = () => {
-  input.setTool(k);
+  input.setTool(k); if (k !== 'pose') rings.clear();
   for (const [key, button] of Object.entries(toolBtns)) button.setAttribute('aria-pressed', key === k);
 };
 $('bounce').onclick = figure.bounce;

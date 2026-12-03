@@ -7,6 +7,8 @@ import { ray, setRay } from './view.js';
 import { pick, dragKind } from './input.js';
 import { update, perf, pace } from './loop.js';
 import * as sound from './sound.js';
+import * as rings from './rings.js';
+import { LIMBS } from './limbs.js';
 
 export function installDebug() {
   window.__lab = { legwear: figure.legwear, get humanData() { return figure.H; }, async shot() { composer.render(); const b = await (await fetch(canvas.toDataURL('image/png'))).blob(); await fetch('/__shot', { method: 'POST', body: b }); return b.size; }, tick(n = 30, dt = 1 / 60) { for (let i = 0; i < n; i++) update(dt); renderer.shadowMap.needsUpdate = true; composer.render(); figure.markUploaded(); }, // the moving picture's quality on a slow device (loop.js): { on, slow, moving, now }
@@ -23,6 +25,15 @@ export function installDebug() {
     // the arm pose, 'down', one of the body's arm poses (figure.armIds) or each arm's angles ({L, R}: src/pose.js,
     // ARM_KEYS; human.js: withArms), rebuilt at once
     setArms(arms) { figure.setArms(arms); figure.rebuildIfQueued(); },
+    // the leg pose ({L, R: a leg's angles, src/legs.js LEG_KEYS, or null; shift: [x, z]}; null: the legs as the stance has
+    // them; human.js: withLegPose), rebuilt at once; legPose: the one worn now
+    setLegPose(pose) { figure.setLegPose(pose); figure.rebuildIfQueued(); },
+    get legPose() { return figure.params.legPose ?? null; },
+    // the leg drag in progress ({side, which, state, pose, joints()} or null; figure.js beginLegDrag)
+    get legDrag() { return figure.legDragNow(); },
+    // one angle of one leg as its slider sets it (followed over the next frames), then let go (rebuilt at once)
+    setLegAngle(side, key, value) { figure.setLegAngle(side, key, value); },
+    endLegAngle() { figure.endLegDrag(); figure.rebuildIfQueued(); },
     // each arm's angles as drawn ({L, R}: human.js armAngles0), and the arm drag in progress ({side, which, state, joints()}
     // or null; figure.js beginArmDrag)
     get armState() { return { L: armAngles0(figure.H, 'L'), R: armAngles0(figure.H, 'R') }; },
@@ -30,6 +41,10 @@ export function installDebug() {
     // one angle of one arm as its slider sets it (followed over the next frames), then let go (rebuilt at once)
     setArmAngle(side, key, value) { figure.setArmAngle(side, key, value); },
     endArmAngle() { figure.endArmDrag(); figure.rebuildIfQueued(); },
+    // the joint whose rotation rings are shown ({limb, joint, keys} or null; rings.js), and a limb's ring joints as drawn
+    // now ([{ name, centre, axes: {key: axis} }], body frame; limbs.js)
+    get rings() { return rings.selected(); },
+    ringJoints(limb) { const L = LIMBS[limb]; return L.rings(L.drawn()).map(r => ({ name: r.joint.name, centre: r.centre, axes: r.axes })); },
     // the groove under brief leg openings, on or off (before/after views)
     setLegOpeningMarks: figure.setLegOpeningMarks,
     // the drawn pull reaction: pose (null at rest), drawn, offsets { D0, D1, D2, D3, R3, NR3 } while drawn

@@ -110,14 +110,14 @@ export class HosieryPressure {
     const donor=fitGarment(layer.asset,layer.H.standard.base0),sides=this.sides=cuffCourses(layer.asset,layer.wornX,layer.pantyhose);
     this.coarseOffset=new Float32Array(layer.rest.length);this.coarseRest=layer.rest.slice();this.fineRest=layer.fineRest.slice();
     this.own=new Float32Array(base.length/3);this.sideSignature=[];this.affected=sides.map(()=>new Uint32Array(0));this.center=new Vector2();
-    const {legs,arms}=weights(layer.H),c=this.center;
+    const {legs,arms}=weights(layer.H),c=this.center,at=layer.stood?.skin??base; // where the skin is read (Legwear.asStood)
     this.mask=layer.pantyhose?arms.map(w=>1-smooth(w/.16)):legs.map(w=>smooth((Math.abs(w)-.08)/.32));
     for(let part=0;part<sides.length;part++){
       const s=sides[part],chart=charts[part],sign=part?-1:1;
       s.chart=chart;s.relaxed=s.rows.map(r=>perimeter(donor,r));s.points=[];
       for(let i=0;i<legs.length;i++){
-        const o=3*i,y=base[o+1];if(!this.mask[i] || !layer.pantyhose && legs[i]*sign<=0 || y>chart.top+.10||y<chart.top-chart.maxDrop-.22)continue;
-        const u=bin(chart,base[o],y,base[o+2],c),k=Math.floor(u);
+        const o=3*i,y=at[o+1];if(!this.mask[i] || !layer.pantyhose && legs[i]*sign<=0 || y>chart.top+.10||y<chart.top-chart.maxDrop-.22)continue;
+        const u=bin(chart,at[o],y,at[o+2],c),k=Math.floor(u);
         s.points.push({i,k,f:u-k,y});
       }
     }
@@ -137,10 +137,10 @@ export class HosieryPressure {
     const l=this.layer,enabled=l.mesh.visible&&l.state!=='detached',revision=l.cuffRevision||0;
     if(this.base===base&&this.revision===revision&&this.enabled===enabled)return null;
     const baseChanged=this.base!==base;this.base=base;this.revision=revision;this.enabled=enabled;
-    const changed=new Set();
+    const changed=new Set(),rest=l.asStood(l.rest,l.restSeed,base,this.healthyNormals);
     for(let part=0;part<this.sides.length;part++){
       const side=this.sides[part],intact=enabled && ![...side.topFaces].some(fi=>l.damageFaces.has(fi));
-      const levels=intact?side.rows.map(r=>sliceProfile(r,l.rest,side.chart)):null;
+      const levels=intact?side.rows.map(r=>sliceProfile(r,rest,side.chart)):null;
       const signature=levels?levels.flatMap(a=>Array.from(a)):[];const old=this.sideSignature[part];
       if(!baseChanged&&old&&old.length===signature.length&&old.every((v,k)=>Math.abs(v-signature[k])<.000005))continue;
       this.sideSignature[part]=signature;
@@ -171,12 +171,13 @@ export class HosieryPressure {
   }
   fitCloth(input,out,seeds,coarse) {
     const l=this.layer,N=this.healthyNormals,c=this.center,deltas=this.coarseOffset,X=restOf(l.H).base3; // sides in the natural stance
+    const at=l.asStood(input,seeds,this.base,N); // the fabric where the charts read it
     out.set(input);
     for(let i=0;i<seeds.length;i++){
-      const o=3*i,s=this.sides[this.layer.legCuffs&&X[3*seeds[i]]<0?1:0],y=input[o+1],j=3*seeds[i];
+      const o=3*i,s=this.sides[this.layer.legCuffs&&X[3*seeds[i]]<0?1:0],y=at[o+1],j=3*seeds[i];
       let d=0;
       if(s.engaged&&y<s.chart.top+.10&&y>s.chart.top-s.chart.maxDrop-.22){
-        const u=bin(s.chart,input[o],y,input[o+2],c),k=Math.floor(u);
+        const u=bin(s.chart,at[o],y,at[o+2],c),k=Math.floor(u);
         d=distanceFromRest(s,y,k,u-k)*this.mask[seeds[i]];
       }
       for(let a=0;a<3;a++){

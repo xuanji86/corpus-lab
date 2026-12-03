@@ -20,6 +20,10 @@ button { cursor:pointer; background:none; border:0; padding:0 }
 body.panel-closed #stage { right:0 }
 #scene { display:block; width:100%; height:100%; touch-action:none; cursor:grab; outline-offset:-3px }
 #scene.grab { cursor:crosshair } #scene.grabbing { cursor:grabbing }
+#rings { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; overflow:visible }
+#rings path { fill:none; stroke-width:2.5; stroke-linecap:round; stroke:#f3d9a4 } #rings .n1 { stroke:#8fe0d2 } #rings .n2 { stroke:#d9b3f5 }
+#rings .back { opacity:.35 } #rings.held path:not(.held):not(.hit) { opacity:.2 } #rings .held { stroke-width:4 }
+#rings .hit { stroke:transparent; stroke-width:22; pointer-events:stroke; cursor:grab; touch-action:none } #rings.held .hit { cursor:grabbing }
 
 /* The heights of the head row, the toolbar and the tool hint feed frameHome() in view.js: changing them moves the camera. */
 .glass { display:flex; gap:2px; padding:4px; border:1px solid var(--glass-line); border-radius:calc(var(--stage-hit)/2 + 5px); background:var(--glass); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); pointer-events:auto }

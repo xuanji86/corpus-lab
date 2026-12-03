@@ -202,16 +202,78 @@ function layOver(outer,inner,innerPos) {
 const HELD=.00085;
 const CLOSED=new Set(); // no seam open (joinSeams)
 // Each edge of a face list once, as vertex pairs.
+// Fabric points P carried with the skin vertices they lie on (seed): from the skin S (normals N) to the skin R
+// (normals NR), each at its skin vertex's place there plus its offset from it turned as the skin turned there: as
+// its normal turned (so the clearance stays along the normal), then about that normal as the skin's two edges E
+// (edgePair) turned in its plane (the rotation of their 2 x 2 stretch). Without that twist the fabric on the side of
+// a thigh raised forward, where the normal lies along the hip's axis and does not turn, stays as it hung: a
+// stocking's top breaks up there and the skin shows through it. mask: the skin vertices that moved (null: all);
+// only: the points to carry (null: all). out may be P.
+// lazy: one skin vertex per fabric vertex, turned but not stretched; interpolate over the seed's skin faces if
+// fabric is ever carried that stands far from its skin.
+function carry(P,seed,S,N,R,NR,mask,out,E,only=null){
+  const tick=++E.tick,{a:ea,b:eb,cos,sin,at}=E;
+  for(let q=0,count=only?only.length:seed.length;q<count;q++){
+    const i=only?only[q]:q,o=3*i,s=seed[i],j=3*s;
+    if(mask&&!mask[s]){out[o]=P[o];out[o+1]=P[o+1];out[o+2]=P[o+2];continue;}
+    const x=P[o]-S[j],y=P[o+1]-S[j+1],z=P[o+2]-S[j+2],ax=N[j],ay=N[j+1],az=N[j+2],bx=NR[j],by=NR[j+1],bz=NR[j+2];
+    const c=ax*bx+ay*by+az*bz,wx=ay*bz-az*by,wy=az*bx-ax*bz,wz=ax*by-ay*bx,k=1/(1+Math.max(c,-.9)),f=(wx*x+wy*y+wz*z)*k;
+    let px=c*x+wy*z-wz*y+wx*f,py=c*y+wz*x-wx*z+wy*f,pz=c*z+wx*y-wy*x+wz*f;
+    if(at[s]!==tick){
+      at[s]=tick;cos[s]=1;sin[s]=0;
+      const u=3*ea[s],v=3*eb[s];
+      // the two edges as the normal's turn alone carries them (m), and as they are drawn (g), in the drawn skin's plane
+      const d1x=S[u]-S[j],d1y=S[u+1]-S[j+1],d1z=S[u+2]-S[j+2],d2x=S[v]-S[j],d2y=S[v+1]-S[j+1],d2z=S[v+2]-S[j+2];
+      const f1=(wx*d1x+wy*d1y+wz*d1z)*k,f2=(wx*d2x+wy*d2y+wz*d2z)*k;
+      const q1x=c*d1x+wy*d1z-wz*d1y+wx*f1,q1y=c*d1y+wz*d1x-wx*d1z+wy*f1,q1z=c*d1z+wx*d1y-wy*d1x+wz*f1;
+      const q2x=c*d2x+wy*d2z-wz*d2y+wx*f2,q2y=c*d2y+wz*d2x-wx*d2z+wy*f2,q2z=c*d2z+wx*d2y-wy*d2x+wz*f2;
+      const h=q1x*bx+q1y*by+q1z*bz;let e1x=q1x-h*bx,e1y=q1y-h*by,e1z=q1z-h*bz;const l=Math.hypot(e1x,e1y,e1z);
+      if(l>1e-9){
+        e1x/=l;e1y/=l;e1z/=l;
+        const e2x=by*e1z-bz*e1y,e2y=bz*e1x-bx*e1z,e2z=bx*e1y-by*e1x;
+        const D1x=R[u]-R[j],D1y=R[u+1]-R[j+1],D1z=R[u+2]-R[j+2],D2x=R[v]-R[j],D2y=R[v+1]-R[j+1],D2z=R[v+2]-R[j+2];
+        const m11=l,m12=q2x*e1x+q2y*e1y+q2z*e1z,m22=q2x*e2x+q2y*e2y+q2z*e2z; // m21 = 0
+        const g11=D1x*e1x+D1y*e1y+D1z*e1z,g21=D1x*e2x+D1y*e2y+D1z*e2z,g12=D2x*e1x+D2y*e1y+D2z*e1z,g22=D2x*e2x+D2y*e2y+D2z*e2z;
+        // F = g m^-1 (times det m > 0); its rotation: atan2(F21 - F12, F11 + F22)
+        const co=g11*m22+g22*m11-g21*m12,si=g21*m22+g11*m12-g12*m11,r=Math.hypot(co,si);
+        if(m11*m22>1e-12&&r>1e-12){cos[s]=co/r;sin[s]=si/r;}
+      }
+    }
+    const co=cos[s],si=sin[s];
+    if(si!==0||co!==1){
+      const t=(bx*px+by*py+bz*pz)*(1-co),tx=by*pz-bz*py,ty=bz*px-bx*pz,tz=bx*py-by*px;
+      px=px*co+tx*si+bx*t;py=py*co+ty*si+by*t;pz=pz*co+tz*si+bz*t;
+    }
+    out[o]=R[j]+px;out[o+1]=R[j+1]+py;out[o+2]=R[j+2]+pz;
+  }
+  return out;
+}
+// For carry: the two skin vertices beside each skin vertex in its first face (itself where it has none), and the
+// twist read from them, kept per skin vertex through one carry.
+const edgePairs=new WeakMap();
+function edgePair(H){
+  let E=edgePairs.get(H.vf3);
+  if(!E){
+    const {start,list}=H.vf3,n=start.length-1,a=new Uint32Array(n),b=new Uint32Array(n);
+    for(let v=0;v<n;v++){
+      a[v]=b[v]=v;if(start[v]===start[v+1])continue;
+      const f=H.faces3[list[start[v]]],m=f.length,k=f.indexOf(v);a[v]=f[(k+1)%m];b[v]=f[(k+m-1)%m];
+    }
+    edgePairs.set(H.vf3,E={a,b,cos:new Float64Array(n),sin:new Float64Array(n),at:new Uint32Array(n),tick:0});
+  }
+  return E;
+}
 function fineEdges(faces){
   const seen=new Set(),out=[];
   for(const f of faces)for(let k=0;k<f.length;k++){const a=f[k],b=f[(k+1)%f.length],key=a<b?a*4194304+b:b*4194304+a;if(!seen.has(key)){seen.add(key);out.push(a,b);}}
   return Uint32Array.from(out);
 }
 export class Legwear {
-  constructor(asset,shape,H,skin,normals) {
+  // stood: the body as it stood before its leg pose (figure.js: {shape, skin, normals, H}; fitPattern), or null
+  constructor(asset,shape,H,skin,normals,stood=null) {
     this.H=H;this.skin=skin;this.skinNormals=normals;this.hose=asset.category==='hosiery';this.briefs=asset.category==='briefs';this.belt=asset.category==='belt';this.lace=asset.alphaMode==='lace';
     this.pantyhose=asset.waistband==='pelvis';this.legCuffs=this.hose&&!this.pantyhose;
-    const fitted=fitWornGarment(H,asset,shape);
+    const fitted=fitWornGarment(H,asset,stood?.shape??shape);
     // The side seams of briefs and of the suspender belt's waistband are cut on this first fit; a refit to
     // another body keeps the cut (source.src).
     const pattern=this.briefs||this.belt?splitBriefSeams(asset,fitted):{asset,seams:[],src:null};
@@ -223,7 +285,7 @@ export class Legwear {
     const F=this.fine,n=asset.n;
     this.fineSeams=!this.seams.length?[]:refinedSeams(refinedSeams(this.seams,asset.faces,this.mid,n),this.mid.faces,F,this.mid.n);
     this.all=Uint32Array.from({length:F.n},(_,i)=>i);
-    const fit=this.fitPattern(fitted);
+    const fit=this.fitPattern(fitted,stood);
     this.rest=fit.rest;this.seed=fit.seed;this.fineSeed=fit.fineSeed;
     this.pos=this.rest.slice();this.prev=this.rest.slice();this.offset=new Float32Array(3*n);this.shifted=new Float32Array(3*n);
     this.disp1=new Float32Array(3*this.mid.n);this.disp2=new Float32Array(3*F.n);
@@ -309,7 +371,14 @@ export class Legwear {
   // The pattern on this.H, fitted: the source garment's fit to it (fitWornGarment), on the cut pattern. Its rest
   // and the skin seeds under it, then its refinement (draft) fitted the same way (fineRest, fineSeed), every
   // seam closed. this.skin is the skin of this.H.
-  fitPattern(fitted) {
+  // A leg pose turns the legs too far for a fit bound to the coarse skin (fitGarment keeps each vertex's offset from
+  // it as the pattern was cut, unturned: on a thigh raised level the fabric lies centimetres along it and off it).
+  // The garment is then fitted to the body as it stood (stood.skin, the same skin vertices before the pose) and
+  // carried to the pose with the skin it lies on: where it is drawn while the leg is led (bend), so letting go of
+  // the leg moves no fabric (tools/check-leg-drag-page.mjs).
+  fitPattern(fitted,stood=null) {
+    const posed=this.skin,posedNormals=this.skinNormals;this.stood=stood;
+    if(stood){this.skin=stood.skin;this.skinNormals=stood.normals;}
     const G=this.asset,n=G.n,b=G.bind,src=this.source.src,rest=new Float32Array(3*n);
     for(let i=0;i<n;i++){const v=3*(src?src[i]:i);rest[3*i]=fitted[v];rest[3*i+1]=fitted[v+1];rest[3*i+2]=fitted[v+2];}
     const seed=Uint32Array.from({length:n},(_,i)=>{
@@ -324,6 +393,11 @@ export class Legwear {
     // twice: in a deep crease (the groin of a leg turned in under the pelvis) the first push out from one side can
     // leave the vertex nearer the other side, under its skin; the second pass sees that side
     nearestSeeds(this.H,this.skin,fineRest,fineSeed);this.correctSkin(fineRest,fineSeed,this.all);this.correctSkin(fineRest,fineSeed,this.all);this.joinSeams(fineRest,CLOSED);
+    if(stood){
+      this.skin=posed;this.skinNormals=posedNormals;
+      const E=edgePair(this.H);carry(rest,seed,stood.skin,stood.normals,posed,posedNormals,null,rest,E);
+      for(const P of [draft,fineRest])carry(P,fineSeed,stood.skin,stood.normals,posed,posedNormals,null,P,E);
+    }
     return {rest,seed,draft,fineRest,fineSeed};
   }
   // The same garment on a reshaped body H (figure.js: a body style, band or leg change; this.skin now H's
@@ -331,9 +405,9 @@ export class Legwear {
   // its open seams, missing faces, runs and the shift they gave its pattern, a lowered edge stays as far down
   // on the new body's charts, a detached garment stays where it lies (only colliding with the new legs). Only
   // redress() puts it back as fitted. Its pressure on the skin comes off; the next applyCuffPressure presses anew.
-  refit(H,shape) {
+  refit(H,shape,stood=null) {
     this.unpress();this.H=H;this.warp=null;
-    const fit=this.fitPattern(fitWornGarment(H,this.source.asset,shape)),n=this.asset.n;
+    const fit=this.fitPattern(fitWornGarment(H,this.source.asset,stood?.shape??shape),stood),n=this.asset.n;
     this.worn.set(fit.rest);this.wornSeed.set(fit.seed);this.fineWorn.set(fit.fineRest);this.fineWornSeed.set(fit.fineSeed);
     if(this.hose)restretch(this,fit.draft);
     this.measureTops();
@@ -411,7 +485,7 @@ export class Legwear {
     if(!this.hose && !this.briefs || !this.cuffPressure && !this.mesh.visible)return null;
     if(!this.cuffPressure && this.briefs)this.cuffPressure=new BriefPressure(this,healthy);
     if(!this.cuffPressure) {
-      const charts=this.tops.map((top,part)=>{
+      const charts=this.stood?this.stoodSections(healthy):this.tops.map((top,part)=>{
         if(!this.sections.has(part))this.sections.set(part,new BodySections(this,this.legCuffs?(part?-1:1):0,top));
         return this.sections.get(part);
       });
@@ -419,6 +493,21 @@ export class Legwear {
     }
     this.updateSection();
     return this.cuffPressure.apply(skin,healthy);
+  }
+  // A leg pose turns a thigh up to level, and a stocking's pressure reads its leg level by level (BodySections,
+  // HosieryPressure: heights, angles about an upright leg): pressed as the leg is posed, the welt's groove runs
+  // along a raised thigh. With a leg pose the pressure is read on the body as it stood (this.stood), where the fabric
+  // was fitted, and laid on the posed skin along its normals.
+  // asStood: fabric points P on the skin (positions, normals) under them, carried back to the body as it stood (P
+  // itself without a leg pose). stoodSections: the charts of the legs as they stood, the fabric on them as worn.
+  asStood(P,seeds,skin,normals) {
+    const s=this.stood;return s?carry(P,seeds,skin,normals,s.skin,s.normals,null,new Float32Array(P.length),edgePair(this.H)):P;
+  }
+  stoodSections(healthy) {
+    const s=this.stood,worn=this.asStood(this.worn,this.wornSeed,healthy,this.skinNormals),tops=this.tops.map(()=>-Infinity);
+    for(let i=0;i<worn.length/3;i++){const p=this.legCuffs&&this.wornX[i]<0?1:0;tops[p]=Math.max(tops[p],worn[3*i+1]);}
+    const as=Object.create(this,{H:{value:s.H},skin:{value:s.skin},worn:{value:worn},fineWorn:{value:this.asStood(this.fineWorn,this.fineWornSeed,healthy,this.skinNormals)}});
+    return tops.map((top,part)=>new BodySections(as,this.legCuffs?(part?-1:1):0,top));
   }
   fitOver(briefs,belt) {
     const under=briefs?.mesh.visible && briefs.state!=='detached' ? briefs:null;
@@ -844,21 +933,12 @@ export class Legwear {
     return this.part={changed,mask,all:faces,revision:this.surfaceRevision,bend:Uint32Array.from(bend),verts:Uint32Array.from(verts),faces:Uint32Array.from(list),rows:Uint32Array.from(rows)};
   }
   redraw() {if(this.drawn)this.drawSurface(this.drawn,true);}
-  // Carry each fine vertex with the skin vertex it lies on: that vertex's drawn position, plus the
-  // fabric's offset from it turned as its normal turned (so the clearance stays along the normal).
-  // lazy: one skin vertex per fabric vertex and no twist about the normal (sub-mm for the ~20° pose);
-  // interpolate over the seed's skin faces if the reaction ever bends a joint much further.
+  // Each fine vertex carried with the skin vertex it lies on, to where that skin is drawn (carry).
   bend(P,{D3,R3,NR3,mask,hand},only=null) {
     if(this.bent?.length!==P.length)this.bent=new Float32Array(P.length);
-    const out=this.bent,seed=this.fineSeed,S=this.skin,N=this.skinNormals;
+    const out=this.bent,seed=this.fineSeed;
     // only: the fine vertices to bend again (drawSurface), the others kept from the last draw
-    for(let q=0,count=only?only.length:seed.length;q<count;q++){
-      const i=only?only[q]:q,o=3*i,s=seed[i],j=3*s;
-      if(!mask[s]){out[o]=P[o];out[o+1]=P[o+1];out[o+2]=P[o+2];continue;}
-      const x=P[o]-S[j],y=P[o+1]-S[j+1],z=P[o+2]-S[j+2],ax=N[j],ay=N[j+1],az=N[j+2],bx=NR3[j],by=NR3[j+1],bz=NR3[j+2];
-      const c=ax*bx+ay*by+az*bz,wx=ay*bz-az*by,wy=az*bx-ax*bz,wz=ax*by-ay*bx,f=(wx*x+wy*y+wz*z)/(1+Math.max(c,-.9));
-      out[o]=R3[j]+c*x+wy*z-wz*y+wx*f;out[o+1]=R3[j+1]+c*y+wz*x-wx*z+wy*f;out[o+2]=R3[j+2]+c*z+wx*y-wy*x+wz*f;
-    }
+    carry(P,seed,this.skin,this.skinNormals,R3,NR3,mask,out,edgePair(this.H),only);
     // A hand holding the tissue under the fabric (figure.js): the skin leaves 1.4 mm under the glove. The fabric
     // that stands into the glove comes down its own skin's normal to HELD over that skin, and the fabric around
     // follows by 0.6 a ring, as cloth drapes over a fingertip: nearer its skin, never along it (pushed out of the
