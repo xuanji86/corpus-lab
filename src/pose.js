@@ -18,7 +18,10 @@
 //   {bone, bend}                 degrees of flexion in the bone's MakeHuman rotation plane
 //                                (knee, elbow: positive flexes; e.g. {bone:'lowerleg01.L',bend:25}); with
 //                                plane:[joint, joint, joint], in that plane (its normal the same way round)
-//   {bone, curl} / {bone, spread} finger flexion toward the palm / abduction in the palm plane
+//   {bone, curl} / {bone, spread} finger flexion toward the palm / abduction in the palm plane (on the wrist: the hand
+//                                turned on MakeHuman's weights, as the build's stance turns it)
+//   {bone:'wrist.L', flex} / {bone:'wrist.L', deviate}  the wrist bent as curl / spread turn the hand, spread along the
+//                                wrist (bendAlong): the arm's curl and spread
 //   {bone, ..., extra:{bone:s}}  also move the weights of other bones, scaled by s
 //   {bone, ..., about:'otherBone'} turn about that bone's head instead of this one's
 // Entries for one bone apply in list order. '.L' bones are on +x.
@@ -50,6 +53,41 @@ export function turn(P, list, pivot, axis, ang, w) {
   }
 }
 
+// The wrist bent `ang` radians about unit axis k (square to unit a, the forearm's line, through the wrist O) evenly over
+// WRIST_BEND along a, `before` the wrist to `after` it (fractions of the forearm's length `fore`: the build poses in
+// decimetres, the page in metres): a line along a keeps its length and curves to an arc, and the skin past the span turns
+// as a whole, as the hand turns by `ang` about k. The line is shifted off the wrist's middle toward the outside of the
+// bend by `shift` (WRIST_BEND.flex / deviate: [extension or radial, flexion or ulnar], the same fractions), which moves
+// strain between the outside's stretch and the inside's squeeze; tuned for the widest bend each way that keeps the skin
+// inside SKIN. Each point of `list` moves by its share w[i] (the forearm's and the hand's: none elsewhere). MakeHuman's weights hand the skin from the forearm to the hand
+// within a few millimetres, so a hand turned on them folds the wrist at once (tools/check-wrist.mjs shows both).
+// lazy: one span for every body style and either way, tuned on the three styles by tools/check-wrist.mjs; corrective
+// shapes, or the span fitted per side of the wrist, would bend it further without folding.
+export const WRIST_BEND = { before: .2, after: .2, flex: [.04, .01], deviate: [.02, .02] };
+const BENT = {}, Q3 = new Float64Array(3), N3 = new Float64Array(3);
+function bendAlong(P, list, w, O, a, k, ang, fore, shift) {
+  if (Math.abs(ang) < 1e-9) return;
+  const before = WRIST_BEND.before * fore;
+  shift *= fore;
+  const L = before + WRIST_BEND.after * fore, rho = L / ang, sg = Math.sign(ang);
+  setCross(N3, k, a); // the way the line bends
+  // the arc's centre: rho off the shifted line's start (rho takes the bend's sign)
+  for (let c = 0; c < 3; c++) Q3[c] = O[c] - before * a[c] - sg * shift * N3[c] + rho * N3[c];
+  const n = list ? list.length : P.length / 3, k0 = k[0], k1 = k[1], k2 = k[2];
+  for (let j = 0; j < n; j++) {
+    const i = list ? list[j] : j, wi = w[i]; if (!wi) continue;
+    const o = 3 * i, s = (P[o] - O[0]) * a[0] + (P[o + 1] - O[1]) * a[1] + (P[o + 2] - O[2]) * a[2] + before;
+    if (s <= 0) continue;
+    const u = Math.min(L, s), phi = ang * u / L, cs = Math.cos(phi), sn = Math.sin(phi);
+    // back along the line by u, then about k through the centre by phi
+    const v0 = P[o] - u * a[0] - Q3[0], v1 = P[o + 1] - u * a[1] - Q3[1], v2 = P[o + 2] - u * a[2] - Q3[2];
+    const c0 = k1 * v2 - k2 * v1, c1 = k2 * v0 - k0 * v2, c2 = k0 * v1 - k1 * v0, kd = (k0 * v0 + k1 * v1 + k2 * v2) * (1 - cs);
+    P[o] += wi * (Q3[0] + v0 * cs + c0 * sn + k0 * kd - P[o]);
+    P[o + 1] += wi * (Q3[1] + v1 * cs + c1 * sn + k1 * kd - P[o + 1]);
+    P[o + 2] += wi * (Q3[2] + v2 * cs + c2 * sn + k2 * kd - P[o + 2]);
+  }
+}
+
 const WRIST = { L: 'wrist.L', R: 'wrist.R' };
 // head->tail (or head->`to`'s head) of bone b, as it lies now, into `out`
 function along(P, rig, b, e, out) { rig.point(P, e.to ? rig.bones[e.to].head : b.tail, E); rig.point(P, b.head, D); return setUnit(out, setSub(out, E, D)); }
@@ -74,6 +112,21 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
       const i = list ? list[k] : k;
       w[i] = c[i] ? c[i] * clamp01(((P[3 * i] - head[0]) * AXIS[0] + (P[3 * i + 1] - head[1]) * AXIS[1] + (P[3 * i + 2] - head[2]) * AXIS[2]) / length) : 0;
     }
+  } else if (e.flex !== undefined || e.deviate !== undefined) {
+    if (!bone.startsWith('wrist.')) throw Error(`${bone}: flex and deviate bend the wrist; write them on wrist${bone.slice(-2)}`);
+    const [p, q, r] = rig.planes[b.rotation_plane];
+    rig.point(P, p, A); rig.point(P, q, B); rig.point(P, r, C);
+    setUnit(C, setCross(C, setSub(B, B, A), setSub(C, C, A))); // the palm's normal
+    if (e.deviate !== undefined) { AXIS.set(C); ang = e.deviate * deg; }
+    else { along(P, rig, b, e, A); setUnit(AXIS, setCross(AXIS, C, A)); ang = e.flex * deg; }
+    // about an axis square to the forearm's line (elbow -> wrist), bent over WRIST_BEND along it
+    rig.point(P, bones[LOWER[bone.slice(-1)]].head, B); setSub(A, head, B);
+    const fore = Math.hypot(A[0], A[1], A[2]); setUnit(A, A);
+    const d = dot(AXIS, A); AXIS[0] -= d * A[0]; AXIS[1] -= d * A[1]; AXIS[2] -= d * A[2]; setUnit(AXIS, AXIS);
+    // (the anatomical way: a flex's sign is the mirror's on the right, as a curl's)
+    const shift = e.flex !== undefined ? WRIST_BEND.flex[(bone.endsWith('.R') ? -ang : ang) < 0 ? 0 : 1] : WRIST_BEND.deviate[ang < 0 ? 0 : 1];
+    bendAlong(P, list, rig.carry(LOWER[bone.slice(-1)]), head, A, AXIS, ang, fore, shift);
+    w = BENT;
   } else if (e.aim) {
     along(P, rig, b, e, A); setUnit(B, e.aim); setCross(C, A, B);
     const l = Math.hypot(C[0], C[1], C[2]);
@@ -103,7 +156,7 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
     w = rig.carry(bone);
     if (e.extra) { w = w.slice(); for (const [x, s] of Object.entries(e.extra)) for (const [i, v] of rig.W[x] ?? []) w[i] = Math.min(1, w[i] + s * v / rig.total[i]); }
   }
-  turn(P, list, PIVOT, AXIS, ang, w);
+  if (w !== BENT) turn(P, list, PIVOT, AXIS, ang, w);
   // frame = rotation(AXIS, ang) · frame
   const c = Math.cos(ang), s = Math.sin(ang), t = 1 - c, x = AXIS[0], y = AXIS[1], z = AXIS[2];
   M[0] = t * x * x + c; M[1] = t * x * y - s * z; M[2] = t * x * z + s * y; M[3] = t * x * y + s * z; M[4] = t * y * y + c;
@@ -127,19 +180,32 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
 export const ARM_KEYS = ['off', 'fwd', 'roll', 'bend', 'swing', 'pronate', 'curl', 'spread'];
 // the hanging arm's own angles (the build's stance hangs it so: tools/body-pose.mjs restPose)
 export const HANGING = Object.freeze({ off: 11, fwd: 0, roll: 0, bend: 0, swing: 0, pronate: 0, curl: 0, spread: 0 });
-// How far each angle may go (degrees; the arm's angles above, each alone from the hanging arm):
-//   lowerarm01.pronate, wrist.curl, wrist.spread: each keeps the skin of the forearm and hand inside SKIN
-//     (tools/pose-metrics.mjs) on every body style, two to four degrees short of where it first leaves it;
-//     tools/check-wrist.mjs sweeps them and prints where that is. The forearm's rotation keeps its skin far beyond a real
-//     forearm's (past 200 degrees): its limit is anatomy's.
-//     lazy: the wrist bends where MakeHuman's weights hand the skin from the forearm to the hand, within a few millimetres,
-//     so the skin there folds at once and the wrist bends little; spread the bend over the wrist (as pronate spreads the
-//     forearm's rotation) or add corrective shapes to open these up.
-//   upperarm01, lowerarm01.bend: tools/check-arm-limits.mjs measures them (the forearm's skin, the elbow folding onto
-//     itself). off stops at 150 (MakeHuman's skinning crushes the shoulder past it); `behind` bounds the upper arm's angle
-//     behind the coronal plane; fwd, behind and roll are anatomy's (a shoulder turns out as the arm rises: the presets
-//     do); bend stops where the inside of the elbow starts folding into itself.
-export const JOINT_LIMITS = { upperarm01: { off: [0, 150], fwd: [-90, 135], behind: 45, roll: [-60, 120] }, lowerarm01: { bend: [0, 120], pronate: [-90, 90] }, wrist: { curl: [-12, 20], spread: [-10, 18] } };
+// How far each angle may go (degrees). Each limit is the nearer of anatomy's and of what the skin takes, measured: the
+// skin of the forearm and hand inside SKIN (tools/pose-metrics.mjs) on every body style, a few degrees short of where it
+// first leaves it, the elbow not folding into itself (tools/check-wrist.mjs, tools/check-arm-limits.mjs sweep them and
+// print where the skin gives out). The shoulder's limits are linked, as a shoulder's are (armRange, limitArm below):
+//   off      to 150: MakeHuman's skinning crushes the shoulder past it (the page smooths it: mush)
+//   fwd      -90 (straight back) to 135 (across the front), and no further behind the coronal plane than BEHIND allows
+//            at that height
+//   roll     the clinical rotation (axial, below) inside ROTATION at that height and in that plane
+//   bend     to where the inside of the elbow starts folding into itself
+//   pronate  anatomy's: the skin takes past 200 degrees (the rotation is spread along the forearm)
+//   curl, spread  the skin's (the wrist bent along its length: bendAlong; anatomy allows some 80 / 70 and 20 / 30), and
+//            together inside the ellipse through the four (a wrist circles, it does not reach a corner)
+export const JOINT_LIMITS = { upperarm01: { off: [0, 150], fwd: [-90, 135] }, lowerarm01: { bend: [0, 120], pronate: [-90, 90] }, wrist: { curl: [-70, 72], spread: [-20, 30] } };
+// The upper arm's angle behind the coronal plane at most, by its angle off straight down ([off, behind], linear between):
+// some 50 hanging (the arm swung back), 35 raised level, none to speak of overhead.
+export const BEHIND = [[50, 50], [90, 35], [150, 5]];
+// The clinical rotation's limits ([turned in, turned out]) by the upper arm's angle off straight down, from the sagittal
+// plane (raised in front) to the coronal one (out to the side; between, by cos² fwd, and as the sagittal behind the back
+// and across the front): hanging some 90 in and 80 out; raised level 70 in and 95 out; overhead only a narrow turn about
+// where the rise itself takes it, turned out in the coronal plane (a shoulder raised to the side turns out to clear), much
+// less in front. [off, [in, out] sagittal, [in, out] coronal], linear between.
+export const ROTATION = [[30, [-90, 80], [-90, 80]], [90, [-70, 95], [-70, 95]], [150, [-30, 40], [50, 105]]];
+// The hanging arm's clinical rotation, turned in (tools/body-pose.mjs restPose hangs it so; measured on the standard body,
+// the full one is turned in 34, the mature one 44: tools/check-arm-limits.mjs).
+// lazy: one figure for every body style; read each style's own from its rig to take the few degrees apart out.
+export const HUNG_IN = 40;
 // the bones of an arm, from the trunk to the hand (the hand and the fingers turn with the wrist)
 export const ARM_BONES = ['clavicle', 'shoulder01', 'upperarm01', 'upperarm02', 'lowerarm01', 'lowerarm02', 'wrist'];
 const SIDED = { L: ARM_BONES.map(b => b + '.L'), R: ARM_BONES.map(b => b + '.R') }, B_ = n => ({ L: n + '.L', R: n + '.R' });
@@ -159,8 +225,8 @@ export function armEntries(side, a, out = null) {
   bend.bone = LOWER[side]; bend.bend = a.bend; bend.plane = HINGE[side];
   swing.bone = LOWER[side]; swing.axis[0] = 0; swing.axis[1] = 0; swing.axis[2] = s; swing.angle = a.swing;
   rot.bone = LOWER[side]; rot.pronate = a.pronate;
-  curl.bone = WRIST[side]; curl.curl = s * a.curl; // a curl's axis is a polar vector: the mirror turns it round
-  spread.bone = WRIST[side]; spread.spread = a.spread;
+  curl.bone = WRIST[side]; curl.flex = s * a.curl; // a curl's axis is a polar vector: the mirror turns it round
+  spread.bone = WRIST[side]; spread.deviate = a.spread;
   return out;
 }
 // Poses one arm: the entries in order down the arm's bones (as the build's tree walk takes them: a bone's head where the
@@ -173,6 +239,69 @@ export function poseArm(P, list, rig, side, entries, frame) {
     for (const e of entries) if (e.bone === bone) { if (!head) head = rig.point(P, rig.bones[bone].head, rig.head); poseEntry(P, list, rig, bone, e, head, frame); }
   }
 }
+
+// ---- an arm's limits ---------------------------------------------------------------------------------------------
+// The clinical (axial) rotation of an upper arm at angles a (degrees, outward positive): the elbow's crease (the way the
+// forearm goes as the elbow bends) against the crease of an arm swung from hanging straight down, crease forward, by the
+// shortest turn. So the crease is neutral facing forward at the side raised level, up straight ahead, and turns back past
+// overhead in front (the globe's convention: it measures the turn a shoulder takes as it rises the way a shoulder does).
+// An arm's roll counts from the hanging arm swung by the shortest turn (armEntries' aim), which the build hangs turned in
+// by HUNG_IN: axial = roll + (the twist between the two swings) - HUNG_IN.
+const DOWN = Float64Array.of(0, -1, 0), REST = upperArm(new Float64Array(3), 11, 0), U3 = new Float64Array(3), F3 = new Float64Array(3), Z3 = new Float64Array(3);
+// v turned by the shortest turn from unit `from` to unit `to`, in place
+function swingTo(v, from, to) {
+  setCross(A, from, to); const l = Math.hypot(A[0], A[1], A[2]), c = dot(from, to);
+  if (l < 1e-12) return v;
+  A[0] /= l; A[1] /= l; A[2] /= l; setCross(B, A, v); const kd = dot(A, v) * (1 - c);
+  for (let i = 0; i < 3; i++) v[i] = v[i] * c + B[i] * l + A[i] * kd;
+  return v;
+}
+// v turned by t radians about unit k, in place
+function about(v, k, t) { const c = Math.cos(t), s = Math.sin(t); setCross(B, k, v); const kd = dot(k, v) * (1 - c); for (let i = 0; i < 3; i++) v[i] = v[i] * c + B[i] * s + k[i] * kd; return v; }
+export function axial(a) {
+  const u = upperArm(U3, a.off, a.fwd);
+  F3[0] = 0; F3[1] = 0; F3[2] = 1; swingTo(about(F3, REST, HUNG_IN * deg), REST, u); // the crease at roll 0
+  Z3[0] = 0; Z3[1] = 0; Z3[2] = 1; swingTo(Z3, DOWN, u); // the neutral crease
+  setCross(C, Z3, F3);
+  return a.roll - Math.atan2(dot(C, u), dot(Z3, F3)) / deg;
+}
+const lerp = (x, y, f) => x + f * (y - x), clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+// a table's row pair about x ([x, ...rest] rows, linear between, flat outside)
+function rows(table, x) { let k = 0; while (k + 2 < table.length && table[k + 1][0] < x) k++; const r = table[k], q = table[k + 1]; return [r, q, clamp((x - r[0]) / (q[0] - r[0]), 0, 1)]; }
+// The legal range [lo, hi] of one angle of an arm, the others as they are in a (src: JOINT_LIMITS, BEHIND, ROTATION).
+export function armRange(a, key) {
+  const L = JOINT_LIMITS, U = L.upperarm01;
+  if (key === 'fwd') {
+    const [r, q, f] = rows(BEHIND, a.off), most = lerp(r[1], q[1], f), s = Math.sin(a.off * deg);
+    return [s > Math.sin(most * deg) ? Math.max(U.fwd[0], -Math.asin(Math.sin(most * deg) / s) / deg) : U.fwd[0], U.fwd[1]];
+  }
+  if (key === 'roll') {
+    const [r, q, f] = rows(ROTATION, a.off), c = Math.max(0, Math.cos(a.fwd * deg)) ** 2, at = k => lerp(lerp(r[1][k], r[2][k], c), lerp(q[1][k], q[2][k], c), f);
+    const zero = axial({ off: a.off, fwd: a.fwd, roll: 0 });
+    return [at(0) - zero, at(1) - zero];
+  }
+  if (key === 'curl' || key === 'spread') {
+    // the ellipse through the four limits, in the quadrant the other angle is in
+    const other = key === 'curl' ? 'spread' : 'curl', [lo, hi] = L.wrist[key], o = a[other] ?? 0, edge = L.wrist[other][o < 0 ? 0 : 1];
+    const k = Math.sqrt(Math.max(0, 1 - (o / edge) ** 2));
+    return [lo * k, hi * k];
+  }
+  return key === 'off' ? U.off : L.lowerarm01[key];
+}
+// The nearest arm inside the limits to angles a: a new object, every angle already inside kept bit for bit. Each in turn
+// is held to its range given the ones before it (off, fwd, roll: the rotation's range moves as the arm rises); the wrist's
+// two are brought onto the ellipse together, or, when `keep` names one of them (the one just set), by the other alone.
+export function limitArm(a, keep = null) {
+  const o = { ...a }, fit = k => { const [lo, hi] = armRange(o, k); if (!(o[k] >= lo)) o[k] = lo; else if (!(o[k] <= hi)) o[k] = hi; };
+  for (const k of ['off', 'fwd', 'roll', 'bend', 'pronate']) fit(k);
+  const W = JOINT_LIMITS.wrist;
+  for (const k of ['curl', 'spread']) o[k] = clamp(o[k] ?? 0, ...W[k]);
+  const e = (o.curl / W.curl[o.curl < 0 ? 0 : 1]) ** 2 + (o.spread / W.spread[o.spread < 0 ? 0 : 1]) ** 2;
+  if (e > 1) { if (keep === 'curl') fit('spread'); else if (keep === 'spread') fit('curl'); else { const k = 1 / Math.sqrt(e); o.curl *= k; o.spread *= k; } }
+  return o;
+}
+// Is every angle of a inside the limits?
+export function withinLimits(a) { const o = limitArm(a); return ARM_KEYS.every(k => k === 'swing' || Math.abs(o[k] - a[k]) < 1e-9); }
 
 // ---- the neck's cut ----------------------------------------------------------------------------------------------------
 // The head is cropped away (tools/build-body.mjs): the ragged loop of the cut is flattened onto its mean plane (Newell

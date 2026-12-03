@@ -45,6 +45,7 @@ export function mirror(entry) {
   if(entry.aim)out.aim=[-entry.aim[0],entry.aim[1],entry.aim[2]];
   if(entry.twist)out.twist=-entry.twist;
   if(entry.curl)out.curl=-entry.curl; // palm normal x bone: a polar vector, like the twist axis
+  if(entry.flex)out.flex=-entry.flex;
   // bend and spread turn about a plane normal, which mirrors as an axial vector already
   if(entry.to)out.to=entry.to.replace(SIDE,swap);
   if(entry.about)out.about=entry.about.replace(SIDE,swap);

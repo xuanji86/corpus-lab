@@ -2,7 +2,7 @@
 // (and the elbow) from the hanging arm: raised out to the side and overhead, straight ahead, across the body, behind the
 // back, into the trunk, out of reach, along the hip and thigh, and seeded random ones; on every body style, in the natural
 // and the S-shaped stances, the left arm (and the right one mirrored on the standard body). At every step:
-//   - the angles are inside JOINT_LIMITS (the elbow's bend never negative);
+//   - the angles are inside the limits (src/pose.js: limitArm; the elbow's bend never negative);
 //   - the pose follows on from the last one: no joint jumps further than JUMP in one step;
 //   - every other step, on the posed body (level 1): the forearm and hand skin inside SKIN, the arm (forearm, hand, elbow,
 //     the lower two thirds of the upper arm) no deeper than INTO in the trunk, the legs or the other arm, and the breasts'
@@ -11,13 +11,13 @@
 //     by the body.
 // Then: a drag starts where the arm is drawn (from the hanging arm in every stance, with and without the lower-body
 // sliders, within START; from a preset, exactly), and the arm let go is withArms' own body, bit for bit (level 0; the
-// drawn skin refined from the drag's offsets within DRAWN).
+// drawn skin refined from the drag's offsets within DRAWN); a wrist set by hand is kept under the drag's relaxing.
 //   node tools/check-arm-drag.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { prepareHuman, applyBodyStyle, withBand, withLegs, withStance, withArms, layArms, armAngles0, restOf, styleOf, reach as reachOf } from '../src/human.js';
 import { applyRows } from '../src/subdiv.js';
-import { Reach, withinLimits, inside } from '../src/reach.js';
+import { Reach, withinLimits, inside, relaxed } from '../src/reach.js';
 import { surfaceGrid, nearestOn } from '../src/surface.js';
 import { forearmEdges, stretch, SKIN } from './pose-metrics.mjs';
 
@@ -140,6 +140,23 @@ for (const legs of [{}, LEGS[1]]) { // let go: the drag's own offsets (as figure
   let w = 0; for (let o = 0; o < D3.length; o++) w = Math.max(w, Math.abs(N.base3[o] + D3[o] - V.base3[o]));
   console.log(`let go: level 0 bit for bit; the drawn skin, refined from the drag's offsets, within ${mm(w)} mm of withArms' own`);
   assert.ok(w <= DRAWN, `the drawn skin moves ${mm(w)} mm when the arm is let go`);
+}
+// ---- a wrist set by hand (the panel's sliders) is kept: the drag's relaxing adds to it as the arm rises, and gives it back
+// as the arm comes down; the spread is never touched
+{
+  const N = withStance(withBand(H0, 32), 'natural'), X = restOf(N), hand = { ...armAngles0(N, 'L'), pronate: -40, curl: -30, spread: 15 }; // (the hand clear of the thigh)
+  const r = new Reach(rig, styleOf(X), N, X.legDrop ?? 0, 'L', hand, N.armPoses.vee.L), W = N.landmarks.leftWrist.position, S = N.landmarks.leftShoulder.position;
+  const out = steps([W, [S[0] + .35, S[1] + .25, .15]]), top = [];
+  for (const p of out) { const a = r.toWrist(p); assert.equal(a.spread, 15, 'a drag must not touch the wrist\'s spread'); }
+  for (let k = 0; k < 40; k++) r.toWrist(out[out.length - 1]); // caught up with the pointer
+  top.push({ ...r.state });
+  for (const p of steps([out[out.length - 1], W])) r.toWrist(p);
+  for (let k = 0; k < 40; k++) r.toWrist(W);
+  const back = r.state, k = relaxed(top[0], N.armPoses.vee.L) - relaxed(hand, N.armPoses.vee.L);
+  assert.ok(top[0].curl > hand.curl + 10 && top[0].pronate > hand.pronate + 40, `raised, the wrist relaxes from the one set by hand: ${JSON.stringify(top[0])}`);
+  assert.ok(Math.abs(top[0].pronate - (hand.pronate + N.armPoses.vee.L.pronate * k)) < 1e-6, `relaxing adds to the wrist set by hand: pronate ${top[0].pronate.toFixed(2)} for ${(hand.pronate + N.armPoses.vee.L.pronate * k).toFixed(2)}`);
+  for (const key of ['pronate', 'curl']) assert.ok(Math.abs(back[key] - hand[key]) < 1, `back down, the wrist set by hand comes back: ${key} ${back[key].toFixed(2)} for ${hand[key]}`);
+  console.log(`a wrist set by hand (pronate ${hand.pronate}, curl ${hand.curl}, spread ${hand.spread}): raised to off ${top[0].off.toFixed(0)} it relaxes to pronate ${top[0].pronate.toFixed(1)}, curl ${top[0].curl.toFixed(1)}; back down, pronate ${back.pronate.toFixed(2)}, curl ${back.curl.toFixed(2)}`);
 }
 console.log(`arm drag ok: ${rows.length} drags, ${count} posed bodies checked in ${((performance.now() - t0) / 1000).toFixed(0)} s; deepest into the body ${mm(deepest)} mm (allowed ${mm(INTO)}), ` +
   `the hand and forearm (where they hang 6 mm or more off it) come within ${mm(closest)} mm of the body, ` +

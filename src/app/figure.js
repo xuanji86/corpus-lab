@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
 import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withArms, restOf, styleOf, layArms, armAngles0, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Reach } from '../reach.js';
-import { ARM_KEYS } from '../pose.js';
+import { ARM_KEYS, HANGING, limitArm } from '../pose.js';
 import { Legwear } from '../legwear.js';
 import { legOpenings } from '../hosiery-pressure.js';
 import { setHosieryLook } from '../hosiery-material.js';
@@ -32,7 +32,11 @@ export const stanceIds=['natural',...Object.keys(rawBody.stances)];
 { const asked=new URLSearchParams(location.search).get('stance'); params.stance=stanceIds.includes(asked)?asked:stanceIds[1]??'natural'; }
 // 'down' (the arms hang, the default) or one of the body's arm poses (human.js: withArms), over any stance; ?arms=<id> opens in it
 export const armIds=['down',...Object.keys(rawBody.armPoses)];
-{ const asked=new URLSearchParams(location.search).get('arms'); params.arms=armIds.includes(asked)?asked:'down'; }
+// ?arms= one of armIds, or each arm's angles as JSON ({"L":{"off":150,"bend":20}}: an angle not given is the hanging arm's,
+// an arm not given hangs; human.js withArms brings them inside the limits)
+{ const asked=new URLSearchParams(location.search).get('arms'), arm=v=>v&&typeof v==='object'?{...HANGING,...Object.fromEntries(ARM_KEYS.filter(k=>Number.isFinite(v[k])).map(k=>[k,v[k]]))}:null;
+  let json=null; try { json=JSON.parse(asked); } catch { /* a preset's id, or nothing */ }
+  params.arms=armIds.includes(asked)?asked:json?.L||json?.R?{L:arm(json.L),R:arm(json.R)}:'down'; }
 export let H=withArms(withStance(withBand(rawBody,params.band),params.stance),params.arms);
 fitStageTo(H);
 params.garment = H.garment.id;
@@ -845,6 +849,7 @@ export function beginFrame() { changes.skin = changes.cloth = changes.lower = ch
 export function stepBody(STEP) {
   const moving = updateBody(STEP);
   if (moving) { soft.wake(1); low?.wake(1); }
+  if (armDrag?.goal) followGoal(1);
   if (low) followPosture();
   const target = bra.support, rate = 11 - 5 * Math.min(1.2, params.size);
   for (let s = 0; s < 2; s++) supDisplay[s] += (target[s] - supDisplay[s]) * (1-Math.exp(-STEP*rate));
@@ -891,7 +896,7 @@ export function finishFrame(elapsed) {
   // fabric still drawn over an earlier posture of the legs
   const warp = react.warp ? react.warp.version : -1;
   for (const layer of legwear.values()) if (layer.mesh.visible && layer.state !== 'detached' && layer.drawnWarp !== warp) { layer.warp = react.warp; layer.redraw(); changes.lower = true; }
-  if (armDrag && (armDrag.dirty || changes.skin)) writeArm(changes.skin);
+  if (armDrag && (armDrag.dirty || changes.skin)) { const moved = armDrag.dirty; writeArm(changes.skin); if (moved) notify('arm'); }
   const wasFlushing = flushing;
   if (flushing) updateFlush(elapsed);
   if (changes.cloth) {
@@ -994,6 +999,7 @@ export function moveArmDrag(point) {
 // Letting go: the angles become the arm pose (both arms as they are drawn).
 export function endArmDrag() {
   if (!armDrag) return;
+  if (armDrag.goal) followGoal(FOLLOW);
   const { arms } = armDrag; armDrag = null; bra.follow = null;
   reposed = true; setArms({ L: arms.L, R: arms.R });
 }
@@ -1001,6 +1007,30 @@ export function endArmDrag() {
 // spent so far following the pointer (reach), posing the arm (pose), refining it into the drawn skin and its normals
 // (refine), on the picking proxy (pick) and on the upper garment (bra).
 export const armDragNow = () => armDrag && { side: armDrag.side, which: armDrag.which, state: { ...armDrag.reach.state }, joints: () => armDrag.reach.joints(), cost: { ...armDrag.cost } };
+// ---- one angle of an arm, from the panel ----
+// A slider held: the arm is drawn as a drag draws it (a drag that holds no joint, which === null), moving toward the
+// angles asked for (`goal`, inside the limits: src/pose.js limitArm, the angle just set kept and the others fitted round
+// it) one step of the physics at a time (src/reach.js: advance, so as far as the body lets it, and no joint further than
+// STEP a step). Let go (endArmDrag), the rest of the way is gone at once and the arm pose rebuilt.
+export function setArmAngle(side, key, value) {
+  if (armDrag && (armDrag.side !== side || armDrag.which !== null)) return;
+  if (!armDrag) { rebuildIfQueued(); beginArmDrag(side, null); if (!armDrag) return; }
+  armDrag.goal = limitArm({ ...armDrag.goal ?? armDrag.reach.state, [key]: value }, key);
+}
+// Each arm's angles as the panel shows them: the goal while a slider moves it, else as drawn.
+export const armNow = side => armDrag?.side === side ? { ...armDrag.goal ?? armDrag.reach.state } : armAngles0(H, side);
+// lazy: a slider let go goes the rest of the way in at most FOLLOW steps (1.5 m of the wrist), then stops where it got
+const FOLLOW = 80;
+function followGoal(steps) {
+  const d = armDrag, r = d.reach;
+  for (let n = 0; n < steps && d.goal; n++) {
+    const before = r.state, a = r.advance(d.goal);
+    if (a !== before) { d.arms[d.side] = a; d.dirty = true; }
+    // there, or held back by the body: the slider shows where the arm stopped
+    if (a === before || !r.capped) d.goal = null;
+  }
+  if (d.dirty) { bra.wake(.5); invalidate(); }
+}
 // The arm as it is now, into the drawn skin, its normals and the picking proxy.
 // skin: the simulated skin was written this frame (writeSkin: P3 and N3 where it is live).
 function writeArm(skin) {
