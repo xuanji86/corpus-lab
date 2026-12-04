@@ -17,7 +17,9 @@
 //   - the thigh is still the hand's (the soft tissue), 牵拉 on the shin still takes the stocking, and a drag on the
 //     background still turns the view.
 // In the S-shaped stance: the weight-bearing leg lifted, the idle one straightens to stand (the pose's `stand`); let go
-// and taken again, nothing jumps; put down where it stood, the stance is back.
+// and taken again, nothing jumps; put down where it stood, the stance is back. The lifted leg let go in the air and the
+// other one taken by its shin: nothing jumps, that one is led too (its ankle following the pointer within FOLLOW), the
+// first leg stays as it was put and the figure hangs where it was (within PLANT); let go, both legs are in the air.
 // No error on the console. Prints the drawn frame's time while the leg moves, at the page's speed and four times slower.
 import assert from 'node:assert/strict';
 import { AWAKE } from './chrome.mjs';
@@ -246,6 +248,31 @@ async function session(stance, rate) {
       const off = back.stand ? Math.max(...Object.keys(back.stand.a).map(k => Math.abs(back.stand.a[k] - back[idleSide][k]))) : 0;
       console.log(`put down again: the other leg ${back.stand ? `still stands ${round(back.stand.a)}, ${off.toExponential(1)}° from how the stance has it` : 'is as the stance has it'}`);
       assert.equal(back.stand, null, 'the foot put down again, the idle leg is back as the stance has it');
+      // ---- lifted again and let go in the air; the other leg taken ------------------------------------------------------
+      const g1 = await mark(bearing + 'Ankle', [0, .14, .02]); await press(g1);
+      let up = g1; for (let k = 1; k <= 20; k++) { up = { x: g1.x + out * 4 * k, y: g1.y - 5 * k }; await mouse('mouseMoved', up); await frames(1); }
+      await frames(120); await mouse('mouseReleased', up); await frames(3);
+      assert.equal(await evaluate('__lab.legPose?.stand?.side'), idleSide, 'the lifted leg let go in the air, the idle leg bears the weight');
+      const B = bearing === 'right' ? 'R' : 'L', lifted = await evaluate('__lab.legPose'), trunk = 'staged(__lab.humanData.landmarks.pelvis.position)', at0 = await evaluate(trunk), shown = await evaluate('drawn().skin');
+      const g2 = await mark((idleSide === 'L' ? 'left' : 'right') + 'Ankle', [0, .14, .02]); await press(g2, 3);
+      assert.deepEqual(await evaluate('[__lab.dragKind, __lab.legDrag?.side]'), ['leg', idleSide], 'the leg that bears the weight is taken by its shin');
+      const took = await evaluate(`apart(drawn().skin, ${JSON.stringify(shown)})`);
+      assert.ok(took <= RELEASE, `the drawn skin jumps ${(1000 * took).toFixed(2)} mm when the other leg is taken`);
+      const from = await evaluate('px(__lab.legDrag.joints().ankle)');
+      let to2 = g2; for (let k = 1; k <= 20; k++) { to2 = { x: g2.x - out * 3 * k, y: g2.y - 4 * k }; await mouse('mouseMoved', to2); await frames(1); }
+      await frames(120); await rested();
+      const other = await evaluate(`({ held: __lab.legDrag.held, state: __lab.legDrag.state, pose: __lab.legDrag.pose, ankle: px(__lab.legDrag.joints().ankle), at: ${trunk} })`);
+      const stray = Math.hypot(other.ankle.x - (from.x + to2.x - g2.x), other.ankle.y - (from.y + to2.y - g2.y)), moved = Math.hypot(...other.at.map((v, c) => v - at0[c]));
+      console.log(`the other leg taken while one is in the air: led ${round(other.state)}, its ankle within ${stray.toFixed(1)} px of where the pointer leads it; the figure hangs ${(1000 * moved).toFixed(2)} mm from where it was`);
+      assert.ok(!other.held, 'the other leg taken while one is in the air must not be held back');
+      assert.ok(stray <= FOLLOW, `the other leg's ankle strays ${stray.toFixed(1)} px from where the pointer leads it`);
+      assert.ok(same(other.pose[B], lifted[B]) && other.pose.stand === null, `the leg lifted first must stay as it was put, no leg standing: ${round(other.pose)}`);
+      assert.ok(moved <= PLANT, `the figure moves ${(1000 * moved).toFixed(2)} mm with both feet off the floor`);
+      const before2 = await evaluate('drawn()');
+      await mouse('mouseReleased', to2); await frames(3);
+      const hung = await evaluate(`(()=>{ const d = drawn(), b = ${JSON.stringify(before2)}; const under = i => d.pressed[i] || b.pressed[i]; return { skin: apartWhere(d.skin, b.skin, i => !under(i)), raised: __lab.humanData.raised, pose: __lab.legPose }; })()`);
+      assert.ok(same(hung.pose, other.pose) && hung.raised === 'both', `let go, both legs are in the air as dragged (raised: ${hung.raised})`);
+      assert.ok(hung.skin <= RELEASE, `the drawn skin jumps ${(1000 * hung.skin).toFixed(2)} mm when the second leg is let go`);
     }
     assert.deepEqual(errors, [], 'console errors');
     console.log(`leg drag in the page ok (${stance})`);

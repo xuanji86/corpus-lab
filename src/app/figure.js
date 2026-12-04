@@ -561,7 +561,7 @@ function poseBody(p) {
   if (!raised) { const [ll, lr] = lift(); O[2] += (lr - ll) / (legs[0][1][0] - legs[1][1][0]); }
   for (const [s, hip, ankle] of legs) {
     const t = reactPose.turns[s];
-    if (s === raised) { t.leg.fill(0); t.foot.fill(0); continue; }
+    if (s === raised || raised === 'both') { t.leg.fill(0); t.foot.fill(0); continue; }
     const rx = hip[0] - pivot[0], ry = hip[1] - pivot[1], rz = hip[2], dy = ankle[1] - hip[1];
     const hx = O[1] * rz - O[2] * ry + shift[0], hz = O[0] * ry - O[1] * rx + shift[1];
     const bz = hx / dy, bx = -hz / dy;
@@ -1164,7 +1164,7 @@ function writeArm(skin) {
 // ---- dragging a leg ------------------------------------------------------------------------------------------
 // One leg follows the pointer (src/legs.js): its ankle (taken by the shin or the foot) or its knee. The other leg stands:
 // as the led foot leaves the floor it comes in under the body, and the figure moves so that its sole stays where it
-// stood. While it moves the legs are drawn the way the pull reaction draws them: their level-0 offsets from the body
+// stood. (A leg taken while the other foot is in the air: nothing stands, the figure hangs where it is.) While it moves the legs are drawn the way the pull reaction draws them: their level-0 offsets from the body
 // drawn when the drag began join the reaction's (addLegDrag), so the skin, the lower tissue, the legwear over it, the
 // picking proxy and the loose garments' collider all follow. Letting go makes the angles the leg pose and rebuilds the
 // body (setLegPose).
@@ -1208,7 +1208,7 @@ function stepLegDrag() {
   const settling = legs.settle(d.lay), base = H.base0, { off, lay } = d;
   for (const list of d.lists) for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; off[o] = lay[o] - base[o]; off[o + 1] = lay[o + 1] - base[o + 1]; off[o + 2] = lay[o + 2] - base[o + 2]; }
   d.shiftX = d.shift0 + legs.shift[0]; d.shiftZ = legs.shift[1]; d.lift = legs.lift; d.drawn = true;
-  d.raised = legs.low(lay, d.side) > legs.floor + .005 ? (d.side === 'L' ? 'left' : 'right') : null;
+  d.raised = legs.free ? 'both' : legs.low(lay, d.side) > legs.floor + .005 ? (d.side === 'L' ? 'left' : 'right') : null;
   leadArms(d);
   react.stale = true; renderer.shadowMap.needsUpdate = true; invalidate(); d.told = false;
   return settling || !d.still;

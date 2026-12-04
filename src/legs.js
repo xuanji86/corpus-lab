@@ -250,7 +250,7 @@ const inside = hit => hit[1] < -.5 * hit[0], ALL = () => true;
 // Both legs of a body while one is led by the pointer or by its angles, the other standing under the body.
 //   const legs = new Legs(rig, H, pose, drawn)   // H: the body as it stands without a leg pose (its stance); pose: the leg pose
 //                                         // it wears now, or null
-//   legs.take(side)                       // that leg is led: the other one stands
+//   legs.take(side)                       // that leg is led: the other one stands, if its foot is on the floor
 //   legs.toAnkle(point) / legs.toKnee(point) / legs.set(angles)   // the led leg, as far as the limits, the body and the
 //                                         // floor allow; points in the body's frame
 //   legs.settle(base0)                    // both legs laid into base0 (the body's level-0 points) and the weight brought
@@ -259,13 +259,15 @@ const inside = hit => hit[1] < -.5 * hit[0], ALL = () => true;
 //                                         // was put, null: as the stance has it; shift: the figure's, which keeps the
 //                                         // standing foot where it stood; stand: null or { side, a }, the angles the
 //                                         // standing leg bears the weight with while the other foot is off the floor:
-//                                         // that foot put down again, it stands as it was put)
+//                                         // that foot put down again, it stands as it was put; lift: only where a leg
+//                                         // was led with the other foot in the air too, the height the figure hangs at
+//                                         // (the figure's own lift; otherwise its lowest sole is on the floor)
 export class Legs {
   // drawn: the body's level-0 points as drawn now
   constructor(rig, H, pose = null, drawn = H.base0) {
     const F = legFrames(rig, H), roll = H.roll ?? 0;
     const put = { L: { ...(pose?.L ?? F.L.a) }, R: { ...(pose?.R ?? F.R.a) } }, stand = pose?.stand ?? null, now = S => stand?.side === S ? { ...stand.a } : { ...put[S] };
-    Object.assign(this, { rig, H, F, put, stand, a: { L: now('L'), R: now('R') }, shift: [...(pose?.shift ?? [0, 0])], side: null, sin: Math.sin(roll), cos: Math.cos(roll), floorY: H.floorY });
+    Object.assign(this, { rig, H, F, put, stand, a: { L: now('L'), R: now('R') }, shift: [...(pose?.shift ?? [0, 0])], hang: pose?.lift ?? null, side: null, sin: Math.sin(roll), cos: Math.cos(roll), floorY: H.floorY });
     this.Q = Float32Array.from(drawn); this.hit = new Float64Array(5); this.J = { L: legJoints(F.L, this.a.L), R: legJoints(F.R, this.a.R) };
   }
   // a point's height as the figure is drawn (turned by the stance's roll about the floor), before its lift
@@ -291,34 +293,41 @@ export class Legs {
     for (const S of ['L', 'R']) this.J[S] = poseLeg(P, this.F[S], this.a[S]);
     return P;
   }
-  // Side S is led from now on, from where it is: the other leg stands. (A standing leg that was itself in the air comes
-  // back down as the stance has it.)
+  // Side S is led from now on, from where it is. The other leg stands under the body if its foot is on the floor. With
+  // that foot in the air too nothing stands (this.free): the figure hangs where it is, at the height it has, the other
+  // leg stays as it is, and the led foot comes down no further than the floor.
   take(S) {
     const O = S === 'L' ? 'R' : 'L', { rig, H, Q } = this;
     this.side = S; this.other = O; this.start = { ...this.a[S] }; this.put[S] = this.start; this.from = this.F[S].a;
     this.lay(Q);
-    if (this.low(Q, O) > this.low(Q, S) + .005) this.a[O] = { ...(this.put[O] = { ...this.F[O].a }) };
-    // The standing leg as it was put (base: both feet on the floor at floor0), its ankle slid from `plant` by `slide` as
-    // the weight comes over it. One that is idle as put (its knee bent, the foot on its toes) takes the weight as the led
-    // leg bore it in the stance: the knee straight under the hip, the foot flat and turned as the led one's mirror image.
-    const fo = this.F[O], down = [-this.sin, -this.cos, 0], base = this.base = { ...this.put[O] }, Jb = legJoints(fo, base);
-    this.idle = base.knee >= IDLE; this.floor0 = this.soleLow(O, base); this.lay(Q);
-    if (this.idle) {
-      const m = this.F[S].Rf, foot = Float64Array.of(m[0], -m[1], -m[2], -m[3], m[4], m[5], -m[6], m[7], m[8]), n = apply(foot, Y), up = [this.sin, this.cos, 0];
-      const axis = cross(n, up), l = norm(axis), level = l < 1e-9 ? ID() : about(scale(axis, 1 / l), Math.atan2(l, dot(n, up)));
-      this.foot = mul(level, foot, new Float64Array(9)); this.seed = { ...base, turn: this.F[S].a.turn, toes: this.F[S].a.toes };
-      this.plant = add(fo.hip, scale(down, Math.max(...this.table(O).map(r => r[1]))));
-    } else { this.foot = Jb.Rf.slice(); this.seed = null; this.plant = Jb.ankle.slice(); }
-    // the floor the led foot comes down to: the standing sole's level, no lower than as the standing leg was put
-    this.floor = Math.max(this.floor0, this.low(Q, O));
-    // where the standing leg already bears the weight (a leg let go in the air and taken again), its slide goes on from there
-    // (lazy: an idle leg let go part of the way up starts over: a step of a few millimetres)
-    const borne = LEG_KEYS.some(k => this.a[O][k] !== base[k]) && (!this.idle || this.low(Q, S) - this.floor >= LIFT), at = this.J[O].ankle;
-    this.slide = borne ? [at[0] - this.plant[0], at[2] - this.plant[2]] : [0, 0];
-    // solved: the slide (and, for an idle leg, the lift) the standing leg's angles were last read from (settle)
-    this.solved = borne ? [this.slide[0], this.slide[1], 1] : null;
-    // the ball of the standing foot, where it stands: the figure's shift keeps it there
-    this.stood = this.J[O].toe.slice(); this.shift0 = this.shift.slice(); this.still = false;
+    // the floor in the body's frame: under the lowest sole, or, the figure hanging (a pose's `lift`), where it hangs over
+    this.lift = this.hang ?? this.floorY - Math.min(this.low(Q, 'L'), this.low(Q, 'R'));
+    const ground = this.floorY - this.lift;
+    this.free = this.low(Q, O) > ground + .005; this.still = false;
+    if (this.free) { this.put[O] = { ...this.a[O] }; this.base = { ...this.a[O] }; this.floor0 = this.floor = ground; }
+    else {
+      // The standing leg as it was put (base: both feet on the floor at floor0), its ankle slid from `plant` by `slide` as
+      // the weight comes over it. One that is idle as put (its knee bent, the foot on its toes) takes the weight as the led
+      // leg bore it in the stance: the knee straight under the hip, the foot flat and turned as the led one's mirror image.
+      const fo = this.F[O], down = [-this.sin, -this.cos, 0], base = this.base = { ...this.put[O] }, Jb = legJoints(fo, base);
+      this.idle = base.knee >= IDLE; this.floor0 = this.soleLow(O, base); this.lay(Q);
+      if (this.idle) {
+        const m = this.F[S].Rf, foot = Float64Array.of(m[0], -m[1], -m[2], -m[3], m[4], m[5], -m[6], m[7], m[8]), n = apply(foot, Y), up = [this.sin, this.cos, 0];
+        const axis = cross(n, up), l = norm(axis), level = l < 1e-9 ? ID() : about(scale(axis, 1 / l), Math.atan2(l, dot(n, up)));
+        this.foot = mul(level, foot, new Float64Array(9)); this.seed = { ...base, turn: this.F[S].a.turn, toes: this.F[S].a.toes };
+        this.plant = add(fo.hip, scale(down, Math.max(...this.table(O).map(r => r[1]))));
+      } else { this.foot = Jb.Rf.slice(); this.seed = null; this.plant = Jb.ankle.slice(); }
+      // the floor the led foot comes down to: the standing sole's level, no lower than as the standing leg was put
+      this.floor = Math.max(this.floor0, this.low(Q, O));
+      // where the standing leg already bears the weight (a leg let go in the air and taken again), its slide goes on from there
+      // (lazy: an idle leg let go part of the way up starts over: a step of a few millimetres)
+      const borne = LEG_KEYS.some(k => this.a[O][k] !== base[k]) && (!this.idle || this.low(Q, S) - this.floor >= LIFT), at = this.J[O].ankle;
+      this.slide = borne ? [at[0] - this.plant[0], at[2] - this.plant[2]] : [0, 0];
+      // solved: the slide (and, for an idle leg, the lift) the standing leg's angles were last read from (settle)
+      this.solved = borne ? [this.slide[0], this.slide[1], 1] : null;
+      // the ball of the standing foot, where it stands: the figure's shift keeps it there
+      this.stood = this.J[O].toe.slice(); this.shift0 = this.shift.slice();
+    }
     // the probes: every second vertex wholly on this leg below the upper third of the thigh; the body round it: all that
     // this leg does not move, but for the arms: the trunk as it stands, and the standing leg as it is now (standGrid, laid
     // again whenever that leg moves: settle)
@@ -467,6 +476,8 @@ export class Legs {
   settle(P) {
     this.lay(P);
     const S = this.side, O = this.other; if (!S) return false;
+    // nothing stands: no weight to bring over a foot
+    if (this.free) { this.still = true; return false; }
     const mid = [0, 0, 0], floor = Math.max(this.floor0, this.low(P, O, mid)), lift = smooth((this.low(P, S) - floor - DOWN) / LIFT), c = centre(P, this.rig.faces);
     const ex = c[0] - mid[0], ez = c[2] - mid[2], mx = lift * EASE * (ex - clamp(ex, -ZONE[0], ZONE[0])), mz = lift * EASE * (ez - clamp(ez, -ZONE[1], ZONE[1]));
     // the slide: on toward under the centre by how far the led foot is off the floor, back by what is left of that (a
@@ -513,6 +524,7 @@ export class Legs {
   pose() {
     const S = this.side, O = this.other, out = { L: { ...this.put.L }, R: { ...this.put.R }, shift: this.shift.slice(), stand: this.stand };
     if (S) { out[S] = { ...this.a[S] }; out.stand = LEG_KEYS.some(k => this.a[O][k] !== this.base[k]) ? { side: O, a: { ...this.a[O] } } : null; }
+    if (S ? this.free : this.hang !== null) out.lift = S ? this.lift : this.hang;
     return out;
   }
 }

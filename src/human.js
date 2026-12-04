@@ -808,9 +808,10 @@ export function withStance(H, stance) {
 // ---- the leg pose (src/legs.js) --------------------------------------------------------------------------------
 // A body as it stands (H: any stance, the arms hanging) with its legs at a leg pose: { L, R: a leg's angles
 // (src/legs.js: LEG_KEYS; null or left out: that leg as the stance has it), shift: [x, z], stand: null or { side, a }, the
-// angles the standing leg bears the weight with while the other foot is off the floor }. Each leg is turned from
-// the stance; the figure is drawn moved by `shift` (what kept the standing foot where it stood while the pose was made:
-// src/legs.js Legs) and lifted so its lowest sole is on the floor. The arms, the trunk and the breasts are H's.
+// angles the standing leg bears the weight with while the other foot is off the floor, lift: left out, or the height the
+// figure hangs at with both feet off the floor }. Each leg is turned from the stance; the figure is drawn moved by `shift`
+// (what kept the standing foot where it stood while the pose was made: src/legs.js Legs) and lifted so its lowest sole is
+// on the floor, or by the pose's `lift` (raised: 'left', 'right', 'both' or null). The arms, the trunk and the breasts are H's.
 export function withLegPose(H, pose) {
   const rig = styleOf(restOf(H)).legRig?.();
   if (!pose || !rig || !H.reaction || !(pose.L || pose.R)) return H;
@@ -826,10 +827,10 @@ export function withLegPose(H, pose) {
   const roll = H.roll ?? 0, c = Math.cos(roll), s = Math.sin(roll), Fy = H.floorY, worldY = o => s * base0[o] + c * (base0[o + 1] - Fy) + Fy;
   const lows = ['L', 'R'].map(S => { let y = Infinity; for (const v of rig[S].sole) y = Math.min(y, worldY(3 * v)); return y; }), low = Math.min(...lows);
   // a foot off the floor: that leg rides with the body when the figure sways (src/app/figure.js: poseBody)
-  const raised = lows[0] > lows[1] + .005 ? 'left' : lows[1] > lows[0] + .005 ? 'right' : null;
+  const hangs = pose.lift != null && low > Fy - pose.lift + .005, raised = hangs ? 'both' : lows[0] > lows[1] + .005 ? 'left' : lows[1] > lows[0] + .005 ? 'right' : null;
   const Rr = H.reaction, soles = []; for (let k = 0; k < Rr.idx.length; k++) if (worldY(3 * Rr.idx[k]) < low + .012) soles.push(k);
   const view = { ...H, base0, hung, natural: restOf(H), landmarks, legPose: pose, legBase: H, placed: true, raised, roll, poseShift: (H.poseShift ?? 0) + (pose.shift?.[0] ?? 0), poseShiftZ: pose.shift?.[1] ?? 0,
-    poseLift: Fy - low, reaction: { ...Rr, soles: Uint32Array.from(soles) } };
+    poseLift: pose.lift ?? Fy - low, reaction: { ...Rr, soles: Uint32Array.from(soles) } };
   refineBase(view);
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }

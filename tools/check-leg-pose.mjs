@@ -12,6 +12,8 @@
 //     the led foot off the floor, the centre of the body is over the standing sole (within OVER);
 //   - a leg the stance leaves idle (the S-shaped stance's, the crossed one) stands straight on a flat foot once the other
 //     foot is lifted; the standing leg is back as the stance has it once that foot is put down where it stood;
+//   - the other leg taken while one is in the air: nothing stands; the first leg and the figure stay as they were, the
+//     figure hanging at its height (the pose's `lift`, raised: 'both'), and a foot led down again stops on the floor;
 //   - the thigh raised with the knee bent: the buttock does not hang lower than HANG under the hip, and the thigh is
 //     no thinner at its root than further on; the hip alone turned, the skin from the knee down keeps its edges;
 //   - the leg let go is withLegPose's own body, bit for bit (level 0), with the figure's shift and lift.
@@ -135,7 +137,7 @@ function drags(legs, S) {
 }
 const steps = pts => { const out = []; for (let k = 1; k < pts.length; k++) { const n = Math.max(1, Math.ceil(dist(pts[k], pts[k - 1]) / .015)); for (let j = 1; j <= n; j++) out.push(lerp(pts[k - 1], pts[k], j / n)); } return out; };
 const hit = new Float64Array(5);
-let deepest = 0, jumpest = 0, planted = 0, count = 0, over = [0, 0], poses = 0;
+let deepest = 0, jumpest = 0, planted = 0, count = 0, over = [0, 0], poses = 0, others = 0;
 for (const st of STANCES) for (const S of ['L', 'R']) {
   const H = withStance(H0, st), O = S === 'L' ? 'R' : 'L', W = rig[S];
   for (const name of (() => { const l = new Legs(rig, H); l.take(S); return Object.keys(drags(l, S)); })()) {
@@ -195,8 +197,36 @@ for (const st of STANCES) for (const S of ['L', 'R']) {
     assert.ok(Math.abs(view.poseLift - legs.lift) < 1e-6 && Math.abs(view.poseShift - (H.poseShift ?? 0) - legs.shift[0]) < 1e-12 && Math.abs(view.poseShiftZ - legs.shift[1]) < 1e-12, `${id}: let go, the figure stands elsewhere (lift ${mm(view.poseLift - legs.lift)} mm)`);
     assert.equal(view.raised, lifted > .005 ? (S === 'L' ? 'left' : 'right') : lifted < -.005 ? (O === 'L' ? 'left' : 'right') : null, `${id}: the raised leg`);
     for (const [mark, j] of [[S === 'L' ? 'leftKnee' : 'rightKnee', 'knee'], [S === 'L' ? 'leftAnkle' : 'rightAnkle', 'ankle']]) assert.ok(dist(view.landmarks[mark].position, legs.joints()[j]) < 1e-9, `${id}: let go, the ${j}'s landmark is off`);
+    // The other leg taken while this one is in the air: nothing stands. Taking it moves nothing; led forward and up it
+    // goes there, the first leg and the figure's place and height as they were, no foot under the floor; let go, the body
+    // is withLegPose's own, hanging at that height with both legs riding (raised: 'both'); led down again it stops on the
+    // floor, and only the first leg is in the air.
+    // (where the leg could be lifted: the crossed stance's rear leg is held by the one crossed in front of it)
+    if (name === 'lifted out to the side' && lifted > .035) {
+      const next = new Legs(rig, H, pose, view.base0), was = { L: { ...next.a.L }, R: { ...next.a.R } }, lay2 = view.base0.slice(), id2 = `${id}, then the other leg`;
+      const kept = what => { for (const key of LEG_KEYS) assert.equal(next.a[S][key], was[S][key], `${id2} ${what}: the first leg's ${key} moves`); assert.deepEqual([next.shift, next.lift], [pose.shift, view.poseLift], `${id2} ${what}: the figure moves`); };
+      const over = side => next.low(lay2, side) + next.lift - next.floorY;
+      const A = next.take(O).ankle; others++;
+      assert.ok(next.free, `${id2}: with the first foot ${mm(lifted)} mm up nothing stands`);
+      for (const key of LEG_KEYS) assert.equal(next.a[O][key], was[O][key], `${id2}: taking it moves its ${key}`);
+      const up = add(A, [0, .15, .1]);
+      for (const p of [...steps([A, up]), ...Array(40).fill(up)]) { next.toAnkle(p); assert.equal(next.settle(lay2), false, `${id2}: the weight moves with no foot on the floor`); kept('led up'); assert.ok(over(O) >= -FLOOR, `${id2}: its foot is ${mm(-over(O))} mm under the floor`); }
+      assert.ok(dist(next.joints().ankle, up) < .002, `${id2}: led forward and up 18 cm, its ankle stops ${mm(dist(next.joints().ankle, up))} mm short`);
+      const both = next.pose(), hung = withLegPose(H, both);
+      let off2 = 0; for (let i = 0; i < lay2.length; i++) off2 = Math.max(off2, Math.abs(hung.base0[i] - lay2[i]));
+      assert.equal(off2, 0, `${id2}: let go, withLegPose's body is ${mm(off2)} mm from the dragged one`);
+      assert.ok(over(O) > .035 && over(S) > .035 && hung.raised === 'both' && hung.poseLift === view.poseLift && both.stand === null, `${id2}: let go, the figure must hang as it was with both feet up (${mm(over(S))} / ${mm(over(O))} mm over the floor, raised ${hung.raised})`);
+      const again = new Legs(rig, H, both, hung.base0); again.take(S); assert.ok(again.free, `${id2}: the first leg taken again, nothing stands`);
+      // down again, 10 cm into the floor
+      const down = add(A, [0, -.1, 0]);
+      for (const p of [...steps([up, down]), ...Array(40).fill(down)]) { next.toAnkle(p); next.settle(lay2); kept('led down'); assert.ok(over(O) >= -FLOOR, `${id2}: led down, its foot is ${mm(-over(O))} mm under the floor`); }
+      assert.ok(over(O) < .002, `${id2}: led down, its foot stops ${mm(over(O))} mm over the floor`);
+      assert.equal(withLegPose(H, next.pose()).raised, S === 'L' ? 'left' : 'right', `${id2}: put down, only the first leg is in the air`);
+    }
   }
 }
+assert.ok(others >= 8, `the other leg was taken only ${others} times`);
+rows.push(`the other leg taken while one is in the air: ${others} times; nothing stands, the figure hangs where it was, the foot led down stops on the floor`);
 rows.push(`drags: ${count} steps, ${poses} let go; a joint moves at most ${mm(jumpest)} mm a step (${mm(JUMP)}); the led leg at most ${mm(deepest)} mm inside the body (${mm(INTO)}); the standing foot slips ${mm(planted)} mm (${mm(PLANT)}); let go, the centre of the body within ${mm(over[0])} / ${mm(over[1])} mm of the standing sole (${mm(OVER[0])} / ${mm(OVER[1])})`);
 // ---- an arm in the leg's way (src/reach.js: armsAside) ------------------------------------------------------------------
 // A leg swung out under the hanging hand leads that arm aside: no deeper than ARM inside the leg then (it is, by over a
