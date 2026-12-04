@@ -104,9 +104,14 @@ export class HandContact {
       this.bodyXYZ=new Float32Array(size);this.materialFloor=new Float32Array(size);
     }
     const {t,b,n,wall,front,bodyXYZ:P}=this, {base,baseN}=soft.g, R=soft.restL;
+    // span: tissue of the other side that is one piece with this side's (soft.g.span: the belly across the mirror
+    // plane), the same material under the hand
+    const span=soft.g.span?.[side], lists=span?[soft.vset[side],span.verts]:[soft.vset[side]];
+    if (this.spanned?.length!==soft.g.n) this.spanned=new Uint8Array(soft.g.n);
+    this.spanned.fill(0); if (span) for (const i of span.verts) this.spanned[i]=1;
     for (const surface of [wall,front]) {
       surface.fill(-Infinity,0,count);
-      for (const i of soft.vset[side]) {
+      for (const list of lists) for (const i of list) {
         const o=3*i, normalDepth=(R[o]-base[o])*baseN[o]+(R[o+1]-base[o+1])*baseN[o+1]+(R[o+2]-base[o+2])*baseN[o+2];
         const minimum=Math.min(normalDepth,.15*normalDepth);
         const x=surface===front?R[o]:base[o]+minimum*baseN[o], y=surface===front?R[o+1]:base[o+1]+minimum*baseN[o+1], z=surface===front?R[o+2]:base[o+2]+minimum*baseN[o+2];
@@ -123,9 +128,23 @@ export class HandContact {
           F[o]=incidence>.15 ? P[o+2]-F[o+1]*P[o]-F[o+2]*P[o+1] : -Infinity;
         }
       }
-      const faces=soft.tris[side];
-      for (let i=0;i<faces.length;i+=3) this.rasterBody(surface,3*faces[i],3*faces[i+1],3*faces[i+2]);
+      for (const faces of span?[soft.tris[side],span.tris]:[soft.tris[side]])
+        for (let i=0;i<faces.length;i+=3) this.rasterBody(surface,3*faces[i],3*faces[i+1],3*faces[i+2]);
     }
+    // cover: the outer skin of that side, where the tissue gives it (soft.g.skin: tissue with patches that stay put,
+    // and other tissue behind them along this normal). The ceiling starts over it, not over what shows through.
+    const skin=soft.g.skin?.[side];
+    if(skin){
+      if (!this.cover || this.cover.length<count) this.cover=new Float32Array(count);
+      this.cover.fill(-Infinity,0,count);
+      for (const i of skin.verts) {
+        const o=3*i, x=R[o], y=R[o+1], z=R[o+2];
+        const X=e[0]*x+e[4]*y+e[8]*z+e[12]-this.ox, Y=e[1]*x+e[5]*y+e[9]*z+e[13]-this.oy, Z=e[2]*x+e[6]*y+e[10]*z+e[14]-this.oz;
+        P[o]=(t.x*X+t.y*Y+t.z*Z)/CELL-this.left; P[o+1]=(b.x*X+b.y*Y+b.z*Z)/CELL-this.bottom; P[o+2]=n.x*X+n.y*Y+n.z*Z;
+      }
+      for (let i=0;i<skin.tris.length;i+=3) this.rasterBody(this.cover,3*skin.tris[i],3*skin.tris[i+1],3*skin.tris[i+2]);
+    }
+    this.covered=Boolean(skin);
     this.buildTissueRoof();
     let hard=0;
     for (let o=0;o<this.xyz.length;o+=3) {
@@ -139,15 +158,18 @@ export class HandContact {
   // sheds its load into nearby skin over a proportional distance. An abrupt jump
   // from the back of a knuckle to air would launch a particle whenever it crossed an edge.
   buildTissueRoof() {
-    const {w,h,wall,front}=this, count=w*h;
+    const {w,h,wall,front}=this, count=w*h, cover=this.covered?this.cover:null;
     if (!this.roof || this.roof.length<count) this.roof=new Float32Array(count);
     const roof=this.roof;
     this.roofReady=false; roof.fill(Infinity,0,count);
     for (let y=0;y<h;y++) for (let x=0;x<w;x++) {
       const k=y*w+x;
       if (!Number.isFinite(front[k])) continue;
-      const z=front[k]+.08;
-      roof[k]=z-(this.head[k]<0 ? 0 : this.correction(x+.5,y+.5,z,.00045));
+      // (where other tissue lies behind the skin along this normal (cover), only the glove makes a ceiling: a cell it
+      // leaves free takes its ceiling from the cells around it. Started over its own skin instead, a cell that sees
+      // only a layer far behind the skin beside it would carry that start sideways under the nearer skin)
+      const z=(cover?Math.max(front[k],cover[k]):front[k])+.08, push=this.head[k]<0 ? 0 : this.correction(x+.5,y+.5,z,.00045);
+      if(push>0||!cover)roof[k]=z-push;
     }
     const rise=CELL*1.25, diagonal=1.41421356*rise;
     for (const step of [1,-1]) {
@@ -334,7 +356,7 @@ export class HandContact {
       // larger pressure boost used with pad-only contact would double-count it.
       if(free && !this.grasp.wholeHand && this.soft)free[i]=Math.min(free[i],2*this.soft.g.mob[i]);
       const particleZ=nx*x+ny*y+nz*z+z0;
-      const materialSide=solid ? false : free&&this.soft ? this.soft.g.side[i]===this.grasp.side : null;
+      const materialSide=solid ? false : free&&this.soft ? this.soft.g.side[i]===this.grasp.side || this.spanned[i]===1 : null;
       const F=this.materialFloor,lower=materialSide ? F[o]+u*F[o+1]+v*F[o+2] : -Infinity;
       const push=this.correction(u,v,particleZ,clearance,materialSide,lower,towardBody);
       if (free && this.gap < .004) {

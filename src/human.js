@@ -408,12 +408,18 @@ export function applyBodyStyle(H, id, asset) {
 // Each slider runs -1..1 between two ends built against the posed body: level-0 offsets, how far the
 // soles move (leg length), the moved joint markers and the change of the full-load pull reaction.
 export const LEG_KEYS = ['hips', 'buttocks', 'thigh', 'calf', 'length'];
+// The waist's sliders (tools/build-body.mjs: WAIST_SHAPES) are shipped and applied with them: the lower belly and the
+// flanks, both under the line the chest keeps. SHAPE_KEYS: every slider withLegs takes.
+export const WAIST_KEYS = ['belly', 'flank'];
+// perk: how high the buttocks sit (tools/build-body.mjs: buttockLift), shipped and applied like the others. It is not
+// one of LEG_KEYS: the checks walk every corner of those five.
+export const SHAPE_KEYS = [...LEG_KEYS, ...WAIST_KEYS, 'perk'];
 export const LEG_PRESETS = {
-  standard:  { hips: 0, buttocks: 0, thigh: 0, calf: 0, length: 0 },
-  hourglass: { hips: .6, buttocks: .5, thigh: .2, calf: 0, length: .2 },
-  pear:      { hips: .9, buttocks: .4, thigh: .8, calf: .3, length: -.3 },
-  athletic:  { hips: -.2, buttocks: .7, thigh: .3, calf: .6, length: .3 },
-  slim:      { hips: -.6, buttocks: -.5, thigh: -.8, calf: -.6, length: .4 },
+  standard:  { hips: 0, buttocks: 0, thigh: 0, calf: 0, length: 0, perk: 0 },
+  hourglass: { hips: .6, buttocks: .5, thigh: .2, calf: 0, length: .2, perk: 0 },
+  pear:      { hips: .9, buttocks: .4, thigh: .8, calf: .3, length: -.3, perk: 0 },
+  athletic:  { hips: -.2, buttocks: .7, thigh: .3, calf: .6, length: .3, perk: 0 },
+  slim:      { hips: -.6, buttocks: -.5, thigh: -.8, calf: -.6, length: .4, perk: 0 },
 };
 // The ends of body.json or of a style file (integers, 10 µm; a style's are differences from `base`), dense.
 function legEnds(H, ends, base = null) {
@@ -425,7 +431,7 @@ function legEnds(H, ends, base = null) {
     }
     return into;
   };
-  for (const key of LEG_KEYS) out[key] = ends[key].map((e, s) => {
+  for (const key of SHAPE_KEYS) out[key] = ends[key].map((e, s) => {
     const b = base?.[key][s], d = add(e.idx, e.d, b ? b.d.slice() : new Float32Array(3 * H.n0), H.n0), landmarks = { ...b?.landmarks };
     for (const [name, v] of Object.entries(e.landmarks)) landmarks[name] = v.map((x, c) => x * 1e-5 + (landmarks[name]?.[c] ?? 0));
     for (let i = 0; i < H.n0; i++) if (d[3 * i] || d[3 * i + 1] || d[3 * i + 2]) moved[i] = 1;
@@ -522,19 +528,19 @@ export function legShapes(H) {
   if (!decodedEnds.has(ends)) decodedEnds.set(ends, legEnds(standard, ends, ends === standard.legAsset ? null : legShapes(standard)));
   return decodedEnds.get(ends);
 }
-// The body with lower-body slider values (legs: { hips, buttocks, thigh, calf, length }, each -1..1; zero
-// or missing keeps the shape): each end's offsets by the slider's share, opposing skin kept from crossing
+// The body with lower-body and waist slider values (legs: { hips, buttocks, thigh, calf, length, belly, flank, perk }, each
+// -1..1; zero or missing keeps the shape): each end's offsets by the slider's share, opposing skin kept from crossing
 // the mirror plane (the buttock cleft), and the whole body set back on the floor after a change of leg length.
 // All zero returns the body itself. Shares the topology, bindings and caches keyed on them, like a body style.
 const legViews = new WeakMap();
 export function withLegs(H, legs) {
   const src = H.legSource ?? H, shapes = legShapes(src);
-  if (!shapes || !LEG_KEYS.some(k => legs?.[k])) return src;
-  const tag = LEG_KEYS.map(k => legs[k] || 0).join('/'), last = legViews.get(src);
+  if (!shapes || !SHAPE_KEYS.some(k => legs?.[k])) return src;
+  const tag = SHAPE_KEYS.map(k => legs[k] || 0).join('/'), last = legViews.get(src);
   if (last?.tag === tag) return last.view;
   const base0 = src.base0.slice(), R = src.reaction, pull = R.pull.slice(), right = R.right.slice(), marks = {};
   let feet = 0;
-  for (const key of LEG_KEYS) {
+  for (const key of SHAPE_KEYS) {
     const s = clamp(legs[key] || 0, -1, 1); if (!s) continue;
     const e = shapes[key][s > 0 ? 1 : 0], w = Math.abs(s);
     for (let o = 0; o < base0.length; o++) base0[o] += w * e.d[o];
@@ -550,7 +556,7 @@ export function withLegs(H, legs) {
   }
   swingHands(src, base0, marks);
   for (let o = 1; o < base0.length; o += 3) base0[o] -= feet;
-  const view = { ...src, base0, legs: Object.fromEntries(LEG_KEYS.map(k => [k, legs[k] || 0])), legSource: src, legDrop: feet, reaction: { ...R, pull, right } };
+  const view = { ...src, base0, legs: Object.fromEntries(SHAPE_KEYS.map(k => [k, legs[k] || 0])), legSource: src, legDrop: feet, reaction: { ...R, pull, right } };
   view.landmarks = Object.fromEntries(Object.entries(src.landmarks).map(([name, { vertex, position }]) =>
     [name, { vertex, position: position.map((x, c) => x + (marks[name]?.[c] ?? 0) - (c === 1 ? feet : 0)) }]));
   hangArms(view);
@@ -1250,16 +1256,22 @@ function simTopology(H, P1, mob) {
   return { edges, tris };
 }
 
-// ---- the lower body's soft tissue (buttocks, hips and upper thighs) --------------------------------
+// ---- the lower body's soft tissue (buttocks, hips, upper thighs, belly and flanks) -------------------
 // The same simulation as the breasts (soft.js), on its own vertices: where the lean ends of the lower-body
 // sliders (buttocks, thigh, hips at -1) take tissue away there is tissue to move. Its depth over the
 // muscle sets how soft and how heavy it is, so a fuller buttock or thigh is softer and swings more.
 // The region keeps clear of the mirror plane (the cleft and the crotch stay put), of the hands and of
 // the knees, and lies inside the reach of the pull reaction (figure.js draws both through the same
 // offsets). Null for a body without lower-body sliders. Built once per body (H); callers treat it as read-only.
+// The belly and the flanks (the waist sliders) are tissue where their full ends add it: a thin layer on a flat
+// belly, as much thicker as the slider has put on (the end's own offset: real millimetres), so a fuller belly is
+// softer and swings more. The belly runs across the mirror plane, and over skin the breasts' writer draws
+// (H.wide3: figure.js draws the tissue there as it draws a led leg's offsets); it stops WAIST_RIM rings of
+// vertices short of the edge of the pull reaction's reach and where the breasts' tissue begins.
 // lazy: per-style depth and laxity are a hand-set table; derive them from the macro targets' fat
 // thickness at build time (tools/build-body.mjs) if more styles come.
 export const LOWER_STYLE = { standard: { depth: 1, lax: .3 }, full: { depth: 1.3, lax: .45 }, mature: { depth: 1.1, lax: .6 } };
+const WAIST_RIM = 4, WAIST_LAYER = [.010, .008, .005]; // m: the layer on a flat belly, more where the full end adds most; the least there is
 const lowerFrames = new WeakMap();
 export function lowerBody(H) {
   if (lowerFrames.has(H)) return lowerFrames.get(H);
@@ -1267,15 +1279,21 @@ export function lowerBody(H) {
   if (!shapes) { lowerFrames.set(H, null); return null; }
   // sides and the distance from the mirror plane are read on the natural stance (restOf)
   const n0 = H.n0, n1 = H.n1, P1 = H.base1, X1 = restOf(H).base1, L = H.landmarks, legs = H.legs ?? {};
-  // how much each lean end takes away, 0..1 (level 0), refined to the simulated level
-  const share = key => {
-    const d = shapes[key][0].d, f = new Float32Array(n0); let most = 0;
-    for (let i = 0; i < n0; i++) { f[i] = Math.hypot(d[3 * i], d[3 * i + 1], d[3 * i + 2]); most = Math.max(most, f[i]); }
+  // how far an end moves the skin (level 0, metres), refined to the simulated level
+  const moved = (key, end) => {
+    const d = shapes[key][end].d, f = new Float32Array(n0);
+    for (let i = 0; i < n0; i++) f[i] = Math.hypot(d[3 * i], d[3 * i + 1], d[3 * i + 2]);
+    return f;
+  };
+  // how much each lean end takes away, 0..1
+  const share = (key, end = 0) => {
+    const f = moved(key, end); let most = 0;
+    for (let i = 0; i < n0; i++) most = Math.max(most, f[i]);
     for (let i = 0; i < n0; i++) f[i] /= most || 1;
     return applyRows(H.S1, f, new Float32Array(n1), 1);
   };
-  const b = share('buttocks'), t = share('thigh'), h = share('hips'), support = H.reaction.lists[1], inside = new Uint8Array(n1);
-  for (const v of support) inside[v] = 1;
+  const b = share('buttocks'), t = share('thigh'), h = share('hips'), support = H.reaction.lists[1], inside = new Uint8Array(n1), reached = new Uint8Array(n1);
+  for (const v of support) inside[v] = reached[v] = 1;
   // nor may it reach the skin the breasts and the cup fit draw (H.wide3), down to the lower belly
   const breast2 = new Uint8Array(H.n2);
   for (const v of H.wide3.list) for (let k = H.S3.rowStart[v]; k < H.S3.rowStart[v + 1]; k++) breast2[H.S3.col[k]] = 1;
@@ -1298,6 +1316,28 @@ export function lowerBody(H) {
     mob[i] = m;
     depth[i] = m * style.depth * (.010 + full('buttocks', .022 * b[i]) + full('thigh', .016 * t[i]) + full('hips', .010 * h[i]));
   }
+  // across: the tissue of the waist, one piece from side to side (a hand on the belly lies over the mirror plane)
+  const across = new Uint8Array(n1);
+  if (shapes.belly && shapes.flank) {
+    // rings of vertices from the nearest one the reaction cannot move, or the breasts' tissue moves
+    const rim = new Uint8Array(n1).fill(WAIST_RIM); let ring = [];
+    for (let i = 0; i < n1; i++) if (!reached[i] || H.mob1[i] > 0) { rim[i] = 0; ring.push(i); }
+    for (let r = 1; r < WAIST_RIM; r++) { const next = []; for (const v of ring) for (let q = H.vf1.start[v]; q < H.vf1.start[v + 1]; q++) for (const c of H.faces1[H.vf1.list[q]]) if (rim[c] > r) { rim[c] = r; next.push(c); } ring = next; }
+    const waist = ['belly', 'flank'].map(key => {
+      const s = clamp(legs[key] || 0, -1, 1);
+      return { fat: share(key, 1), more: applyRows(H.S1, moved(key, s > 0 ? 1 : 0), new Float32Array(n1), 1), s };
+    });
+    for (let i = 0; i < n1; i++) {
+      if (!rim[i] || H.arm1[i] > .02) continue;
+      const o = 3 * i, x = X1[o], y = X1[o + 1], f = Math.max(waist[0].fat[i], waist[1].fat[i]);
+      // across the mirror plane from the pubic bone up (below it: the crotch, which stays put)
+      const m = smooth(.1, .45, f) * Math.max(smooth(.006, .035, Math.abs(x)), smooth(hip - .01, hip + .03, y)) * smooth(0, WAIST_RIM, rim[i]) * (1 - smooth(0, .25, near[i]));
+      if (m < .02) continue;
+      const d = Math.max(WAIST_LAYER[2], style.depth * (WAIST_LAYER[0] + WAIST_LAYER[1] * f) + waist[0].s * waist[0].more[i] + waist[1].s * waist[1].more[i]);
+      if (m > mob[i]) mob[i] = m;
+      depth[i] = Math.max(depth[i], m * d); across[i] = 1;
+    }
+  }
   // the muscle under it lies one tissue depth in along the rest normal
   const all1 = Uint32Array.from({ length: n1 }, (_, i) => i), baseN = new Float32Array(3 * n1);
   accumulateNormals(H.faces1, null, P1, baseN, all1);
@@ -1305,9 +1345,28 @@ export function lowerBody(H) {
   for (let i = 0; i < n1; i++) { const o = 3 * i; side[i] = X1[o] >= 0 ? 1 : -1; for (let c = 0; c < 3; c++) base[o + c] -= depth[i] * baseN[o + c]; }
   const { edges, tris } = simTopology(H, X1, mob);
   const origin = { 1: L.leftHip.position.slice(), [-1]: L.rightHip.position.slice() };
+  // skin: the whole skin of each side from under the knees to over the waist, arms apart (triangles and their
+  // vertices). The region has patches that stay put (by the hands) with other tissue behind them from the side: a
+  // hand's contact reads the outer skin from this, not what shows through those patches (hand-contact.js: cover).
+  let top = -Infinity; for (let i = 0; i < n1; i++) if (mob[i] > 0) top = Math.max(top, X1[3 * i + 1]);
+  const skin = { 1: { tris: [], verts: new Set() }, [-1]: { tris: [], verts: new Set() } };
+  for (const f of H.faces1) {
+    if (f.some(v => H.arm1[v] > .5 || X1[3 * v + 1] < knee - .05 || X1[3 * v + 1] > top + .05)) continue;
+    const s = skin[X1[3 * f[0]] + X1[3 * f[1]] + X1[3 * f[2]] + X1[3 * f[3]] >= 0 ? 1 : -1];
+    s.tris.push(f[0], f[1], f[2], f[0], f[2], f[3]); for (const v of f) s.verts.add(v);
+  }
+  for (const s of [1, -1]) skin[s] = { tris: Uint32Array.from(skin[s].tris), verts: Uint32Array.from(skin[s].verts) };
+  // span: per side, the waist's tissue of the other half (triangles and their vertices): one piece with this side's
+  // across the mirror plane, so a hand on one half presses the other as the same material (hand-contact.js)
+  const span = {};
+  for (const s of [1, -1]) {
+    const o = tris[-s], t = [], vs = new Set();
+    for (let k = 0; k < o.length; k += 3) if (across[o[k]] && across[o[k + 1]] && across[o[k + 2]]) { t.push(o[k], o[k + 1], o[k + 2]); vs.add(o[k]).add(o[k + 1]).add(o[k + 2]); }
+    span[s] = { tris: Uint32Array.from(t), verts: Uint32Array.from(vs) };
+  }
   // bulge: what a hand presses in comes up within about 6 cm of it (soft.js), not over the whole region;
   // match: a weak whole-region shape match, so a press stays local
-  const sim = { n: n1, restN: P1, restS: P1, base, baseN, mob, side, lax: style.lax, edges, tris, origin, areola: 0, bulge: .06, match: [.1, 0] };
+  const sim = { n: n1, restN: P1, restS: P1, base, baseN, mob, side, across, skin, span, lax: style.lax, edges, tris, origin, areola: 0, bulge: .06, match: [.1, 0] };
   lowerFrames.set(H, sim);
   return sim;
 }

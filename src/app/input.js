@@ -173,13 +173,16 @@ function beginSqueeze(hit, covered=false, soft=figure.soft) {
     // S-shaped stance comes in toward the other one); score against the drawn skin if a crowded seat is still seen.
     let best = null, last = null;
     for (const turn of [0, .15, -.15, .35, -.35, .6, -.6]) {
-      if (!seat(turn)) continue;
+      if (!seat(turn)) { last = null; continue; } // (a seat that fails leaves no grip)
       last = turn;
-      const crowd = crowding(soft);
-      if (!best || crowd < best.crowd) best = { turn, crowd };
+      const [crowd, arm] = crowding(soft, Boolean(soft.g.across?.[at]));
+      if (!best || crowd < best.crowd) best = { turn, crowd, arm };
       if (!crowd) break;
     }
-    if (!best || best.turn !== last && !seat(best.turn)) return false;
+    // (on the waist a hand that would still lie in the hanging arm, open or closed, is not seated: the arm hangs
+    // against the flank, there is no room between them; ROOM: the glove's summed depth in the arm, m)
+    if (!best || soft.g.across?.[at] && best.arm > ROOM) { soft.endSqueeze(); return false; }
+    if (best.turn !== last && !seat(best.turn)) return false;
   } else if (!seat(0)) return false;
   plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(tmp), hit.point);
   drag = { kind:'squeeze', soft, origin:hit.point.clone(), ray:ray.ray.clone(), closure:0, pressure:1,
@@ -192,35 +195,62 @@ function beginSqueeze(hit, covered=false, soft=figure.soft) {
 }
 // How near the closed glove (handView) of a grip on the buttocks or a thigh comes to the hanging forearms and
 // hands and to the other leg: over every 6th glove vertex, how far it is inside 5 mm off the nearest such
-// vertex of the rest skin (lowerTissue.P3, N3) within 1.5 cm, summed.
-const REACH = .015, MARGIN = .005, keepClear = new WeakMap(), gloveBox = new THREE.Box3(), inverse = new THREE.Matrix4();
-function crowding(soft) {
-  const { side } = soft.squeeze, H = figure.H, { P3, N3 } = figure.lowerTissue;
+// vertex of the rest skin (lowerTissue.P3, N3) within 1.5 cm, summed; with the part of that sum owed to the arms.
+// open: a grip on the waist. Its tissue is one piece across the mirror plane and the hand lies over both halves, so
+// the other half of the belly and the back is not kept clear of; both sums count the arms under the open glove as
+// well (the open hand's fingers reach the forearm that the closed ones clear), and the first the trunk beside the
+// waist's tissue inside the open glove (the wrist of a hand on the upper slope of a full flank would lie in the ribs).
+const REACH = .015, MARGIN = .005, ROOM = .003, keepClear = new WeakMap(), gloveBox = new THREE.Box3(), inverse = new THREE.Matrix4();
+function crowding(soft, open = false) {
+  const { side } = soft.squeeze, H = figure.H, { P3, N3, across3: own } = figure.lowerTissue;
   let clear = keepClear.get(H);
   if (!clear) {
     const arm = H.reaction.forearm, lists = { [1]: [], [-1]: [] };
     for (const v of arm.list3) if (arm.share3[v] > .5) { lists[1].push(v); lists[-1].push(v); }
     const X = restOf(H).base3; // sides in the natural stance
     for (let v = 0; v < P3.length / 3; v++) { const x = X[3 * v]; if (Math.abs(x) > .01 && !(arm.share3[v] > .5)) lists[x > 0 ? -1 : 1].push(v); }
-    keepClear.set(H, clear = { [1]: Uint32Array.from(lists[1]), [-1]: Uint32Array.from(lists[-1]) });
+    const soft3 = new Uint8Array(P3.length / 3), trunk = []; for (const v of figure.lowerTissue.dyn3) soft3[v] = 1;
+    for (let v = 0; v < soft3.length; v++) if (!soft3[v] && !(arm.share3[v] > .5)) trunk.push(v);
+    keepClear.set(H, clear = { [1]: Uint32Array.from(lists[1]), [-1]: Uint32Array.from(lists[-1]), trunk: Uint32Array.from(trunk), scratch: new Float32Array(P3.length) });
   }
-  handView.update(soft.squeeze, false, soft); // seats the wrist, at the open hand as poseGrip does
-  soft.squeezeTo(0, 0, 0, 1); handView.update(soft.squeeze, false, soft);
-  const mesh = handView.activeMesh, count = mesh.geometry.attributes.position.count;
-  inverse.copy(body.matrixWorld).invert().multiply(mesh.matrixWorld);
-  const glove = new Float32Array(3 * Math.ceil(count / 6)); gloveBox.makeEmpty();
-  for (let v = 0, k = 0; v < count; v += 6, k += 3) { mesh.getVertexPosition(v, tmp).applyMatrix4(inverse).toArray(glove, k); gloveBox.expandByPoint(tmp); }
+  const sunk = () => {
+    const mesh = handView.activeMesh, count = mesh.geometry.attributes.position.count;
+    mesh.updateWorldMatrix(true, false); inverse.copy(body.matrixWorld).invert().multiply(mesh.matrixWorld);
+    const glove = new Float32Array(3 * Math.ceil(count / 6)); gloveBox.makeEmpty();
+    for (let v = 0, k = 0; v < count; v += 6, k += 3) { mesh.getVertexPosition(v, tmp).applyMatrix4(inverse).toArray(glove, k); gloveBox.expandByPoint(tmp); }
+    gloveBox.expandByScalar(REACH);
+    const near = [];
+    for (const v of clear[side]) if (!(open && own[v]) && gloveBox.containsPoint(tmp.fromArray(P3, 3 * v))) near.push(3 * v);
+    let depth = 0, arms = 0; const share = H.reaction.forearm.share3;
+    for (let k = 0; k < glove.length && near.length; k += 3) {
+      let best = REACH * REACH, o = -1;
+      for (const q of near) { const d2 = (glove[k] - P3[q]) ** 2 + (glove[k + 1] - P3[q + 1]) ** 2 + (glove[k + 2] - P3[q + 2]) ** 2; if (d2 < best) { best = d2; o = q; } }
+      if (o < 0) continue;
+      const d = Math.max(0, MARGIN - ((glove[k] - P3[o]) * N3[o] + (glove[k + 1] - P3[o + 1]) * N3[o + 1] + (glove[k + 2] - P3[o + 2]) * N3[o + 2]));
+      depth += d; if (share[o / 3] > .5) arms += d;
+    }
+    return [depth, arms];
+  };
+  // The trunk beside the waist's tissue does not give: how deep its skin lies inside the open glove, summed (m).
+  const trunk = () => {
+    const near = [], S = clear.scratch;
+    for (const v of clear.trunk) if (gloveBox.containsPoint(tmp.fromArray(P3, 3 * v))) { near.push(v); S[3 * v] = P3[3 * v]; S[3 * v + 1] = P3[3 * v + 1]; S[3 * v + 2] = P3[3 * v + 2]; }
+    handContact.project(S, near, body.matrixWorld, 0, null, false, true);
+    let depth = 0;
+    for (const v of near) { const d = Math.hypot(S[3 * v] - P3[3 * v], S[3 * v + 1] - P3[3 * v + 1], S[3 * v + 2] - P3[3 * v + 2]); if (d > 5e-4) depth += d; }
+    return depth;
+  };
+  // (on the waist the glove as it is shown, backed off its thin tissue: only so does it clear the hanging arm. On the
+  // buttocks and thighs the glove where its pads put it: a seat that is crowded before it backs off is one that
+  // ends up hovering over the leg, though the backed-off glove clears everything)
+  // lazy: two measures; score the backing off itself if a third region is ever seated.
+  const place = open ? () => placeGlove(soft) : () => handView.update(soft.squeeze, false, soft);
+  place(); // seats the wrist, at the open hand as poseGrip does
+  const lying = open ? sunk()[1] : 0, inside = open ? trunk() : 0;
+  soft.squeezeTo(0, 0, 0, 1); place();
+  const [depth, arms] = sunk();
   soft.squeezeTo(0, 0, 0, 0);
-  gloveBox.expandByScalar(REACH);
-  const near = [];
-  for (const v of clear[side]) if (gloveBox.containsPoint(tmp.fromArray(P3, 3 * v))) near.push(3 * v);
-  let depth = 0;
-  for (let k = 0; k < glove.length && near.length; k += 3) {
-    let best = REACH * REACH, o = -1;
-    for (const q of near) { const d2 = (glove[k] - P3[q]) ** 2 + (glove[k + 1] - P3[q + 1]) ** 2 + (glove[k + 2] - P3[q + 2]) ** 2; if (d2 < best) { best = d2; o = q; } }
-    if (o >= 0) depth += Math.max(0, MARGIN - ((glove[k] - P3[o]) * N3[o] + (glove[k + 1] - P3[o + 1]) * N3[o + 1] + (glove[k + 2] - P3[o + 2]) * N3[o + 2]));
-  }
-  return depth;
+  return [depth + lying + inside, arms + lying];
 }
 export function cancelDrag() {
   const { bra } = figure, soft = drag?.soft ?? figure.soft;
@@ -253,8 +283,14 @@ function poseGrip(dx, dy, dz, amount, moving = false) {
   if (!moving && last.x === dx && last.y === dy && last.z === dz && last.w === amount && drag.inspection === showStrain) return;
   last.set(dx,dy,dz,amount); drag.inspection = showStrain;
   soft.squeezeTo(dx, dy, dz, amount);
-  const grip = soft.squeeze, { bra } = figure;
-  handView.update(grip, showStrain, soft, soft === figure.soft && bra.state !== 'off' ? bra.pos : null);
+  const { bra } = figure;
+  placeGlove(soft, showStrain, soft === figure.soft && bra.state !== 'off' ? bra.pos : null);
+  soft.setHandPose(handView.solvedPads, handContact);
+}
+// The glove of the grip as it is shown (also what crowding() scores on the waist).
+function placeGlove(soft, showStrain = false, cloth = null) {
+  const grip = soft.squeeze;
+  handView.update(grip, showStrain, soft, cloth);
   const mesh = handView.activeMesh;
   handContact.update(mesh, grip);
   const retreat = handContact.prepareTissue(soft, body.matrixWorld);
@@ -266,7 +302,6 @@ function poseGrip(dx, dy, dz, amount, moving = false) {
     handContact.update(mesh, grip);
     handContact.prepareTissue(soft, body.matrixWorld);
   }
-  soft.setHandPose(handView.solvedPads, handContact);
 }
 
 // Strain inspection: colours on the figure; the glove turns translucent, so depth and AO belong to the tissue under it.

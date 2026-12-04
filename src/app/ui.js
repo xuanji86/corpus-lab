@@ -1,7 +1,7 @@
 // Panel, toolbar, tabs and stage buttons: builds the choice chips and swatches and wires every control
 // to the figure / view / input / stage operations. Reflects state back through syncUI and the change notifications.
 import { US_CUPS } from '../cup-size.js';
-import { bodyBands, CUPS, LEG_KEYS, LEG_PRESETS } from '../human.js';
+import { bodyBands, CUPS, LEG_PRESETS } from '../human.js';
 import { LIMBS } from './limbs.js';
 import * as rings from './rings.js';
 import { setSideLight, onChange } from './stage.js';
@@ -90,7 +90,7 @@ export function syncUI(sliders = true) {
     if (sliders) input.value = params.legs[input.dataset.leg];
     input.setAttribute('aria-valuetext', showFill(input));
   }
-  for (const b of document.querySelectorAll('#legPresets .chip')) b.setAttribute('aria-pressed', LEG_KEYS.every(k => LEG_PRESETS[b.dataset.v][k] === params.legs[k]));
+  for (const b of document.querySelectorAll('#legPresets .chip')) b.setAttribute('aria-pressed', Object.entries(LEG_PRESETS[b.dataset.v]).every(([k, v]) => v === params.legs[k]));
   syncLimb();
 }
 

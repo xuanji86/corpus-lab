@@ -4,7 +4,7 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withLegPose, withArms, restOf, styleOf, layArms, armAngles0, LEG_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withLegPose, withArms, restOf, styleOf, layArms, armAngles0, SHAPE_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Reach, armsAside } from '../reach.js';
 import { Legs, LEG_KEYS as LEG_ANGLES, legFrames } from '../legs.js';
 import { ARM_KEYS, HANGING, limitArm } from '../pose.js';
@@ -45,7 +45,7 @@ params.bodyStyle = H.styleId;
 params.braCup = 'D';
 params.braBand=32;
 params.autoBraSize=true;
-params.legs = Object.fromEntries(LEG_KEYS.map(k => [k, 0])); // lower-body sliders, -1..1 (human.js: withLegs)
+params.legs = Object.fromEntries(SHAPE_KEYS.map(k => [k, 0])); // lower-body and waist sliders, -1..1 (human.js: withLegs)
 export const legwear = new Map();
 export const lowerSelection = { briefs:'sport-briefs', hosiery:'sheer-stockings', belt:null };
 export const lowerDyes = new Map([['sport-briefs','#23494d'],['sheer-stockings','#22252a']]);
@@ -286,12 +286,12 @@ function fitUpperBody() {
 // stays where it is).
 function bodyNow() {
   const B = withLegPose(withStance(withLegs(withBand(rawBody,params.band),params.legs),params.stance),params.legPose);
-  const led = B.legPose ? armsAside(B.legBase, B.base0, params.arms) : null;
+  const led = B.legPose || params.legs.flank > 0 ? armsAside(B.legBase ?? B, B.base0, params.arms) : null;
   aside = !!led?.aside;
   return withArms(B, aside ? { L: led.L, R: led.R } : params.arms);
 }
-// `aside`: whether the body drawn (H) has an arm led aside by a posed leg (src/reach.js: armsAside; params.arms stays as
-// asked: with the leg back, so is the arm)
+// `aside`: whether the body drawn (H) has an arm led aside by a posed leg or by a fuller flank (src/reach.js: armsAside;
+// params.arms stays as asked: with the leg or the flank back, so is the arm)
 let aside = false;
 const sameArms = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
 let reposed = false;
@@ -654,7 +654,11 @@ function reactArrays() {
 // lying on it (Legwear.warp) and the picking proxy follow it. Asleep and back at rest it costs nothing.
 // on: drawn this frame; dyn2, dyn3: the refined vertices it can move; faces: theirs; normalVerts, normalFaces,
 // rows: the drawn vertices whose normals it changes, the faces those normals sum, their rows in the buffers.
-const lowState = { on: false, dyn2: null, dyn3: null, faces: null, normalVerts: null, normalFaces: null, rows: null };
+// The belly's tissue lies under skin the breasts' writer draws (H.wide3). wide: that skin as the reaction draws it
+// (legWide), null on a body whose tissue stays off it; rest3: its vertices among the corners of normalFaces that
+// the tissue does not move (the breasts' writer may have); wideRows: the rows of its corners (the reshapable skin
+// is the head of the buffers, the legs come far behind).
+const lowState = { on: false, dyn2: null, dyn3: null, faces: null, normalVerts: null, normalFaces: null, rows: null, wide: null, rest3: null, wideRows: null, across3: null };
 const LOW_SHOWN = 1e-4; // under 0.1 mm the tissue is drawn at rest (redrawing every leg and its fabric for nothing)
 const ZERO_POSE = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
 function placeLow() {
@@ -663,16 +667,24 @@ function placeLow() {
   if (!low) return;
   low.setSupport(0, 0, true); low.place(body.matrixWorld); low.awake = 0; // built at rest: nothing to settle
   const m1 = new Uint8Array(H.n1); for (const i of low.active) m1[i] = 1;
-  const R = H.reaction, d2 = reach(H.S2, m1); // inside the reaction's reach by construction (lowerBody)
-  lowState.dyn2 = d2.list; lowState.dyn3 = reach(H.S3, d2.mask).list.filter(v => R.mask3[v]);
+  const R = H.reaction, d2 = reach(H.S2, m1), all3 = reach(H.S3, d2.mask).list, wide3 = H.wide3.mask; // inside the reaction's reach by construction (lowerBody)
+  const wide = lowState.wide = all3.some(v => wide3[v]) ? legWide() : null, mask = wide ? wide.mask3 : R.mask3;
+  lowState.dyn2 = d2.list; lowState.dyn3 = all3.filter(v => mask[v]);
   lowState.faces = facesOf(lowState.dyn3);
-  const corners = new Set(); for (const f of lowState.faces) for (const v of H.faces3[f]) if (R.normalMask[v]) corners.add(v);
+  const turned = new Uint8Array(H.n3), moved = new Uint8Array(H.n3); if (wide) for (const v of wide.normalVerts) turned[v] = 1;
+  for (const v of lowState.dyn3) moved[v] = 1;
+  const corners = new Set(); for (const f of lowState.faces) for (const v of H.faces3[f]) if (R.normalMask[v] || turned[v]) corners.add(v);
   lowState.normalVerts = Uint32Array.from(corners); lowState.normalFaces = facesOf(lowState.normalVerts);
+  const rest = new Set(); if (wide) for (const f of lowState.normalFaces) for (const v of H.faces3[f]) if (wide3[v] && !moved[v]) rest.add(v);
+  lowState.rest3 = Uint32Array.from(rest);
   // every drawn vertex writeLow moves or turns: what the fabric over it has to follow (Legwear.drawSurface)
   lowState.changed = Uint32Array.from(new Set([...lowState.dyn3, ...corners]));
-  let first = Infinity, last = -1;
-  for (const v of corners) for (let q = H.v3r.start[v]; q < H.v3r.start[v + 1]; q++) { first = Math.min(first, H.v3r.list[q]); last = Math.max(last, H.v3r.list[q]); }
-  lowState.rows = { start: first, count: last - first + 1 };
+  const span = on => { let first = Infinity, last = -1;
+    for (const v of corners) if (Boolean(wide3[v]) === on) for (let q = H.v3r.start[v]; q < H.v3r.start[v + 1]; q++) { first = Math.min(first, H.v3r.list[q]); last = Math.max(last, H.v3r.list[q]); }
+    return last < 0 ? null : { start: first, count: last - first + 1 }; };
+  lowState.rows = span(false); lowState.wideRows = span(true);
+  // the drawn skin over the waist's tissue (one piece across the mirror plane: lowerBody)
+  lowState.across3 = reach(H.S3, reach(H.S2, g.across).mask).mask;
   // the reaction entries under the tissue (followPosture)
   const under = new Set(); for (const i of low.active) for (let k = H.S1.rowStart[i]; k < H.S1.rowStart[i + 1]; k++) if (R.at[H.S1.col[k]] >= 0) under.add(R.at[H.S1.col[k]]);
   lowState.entries = Uint32Array.from(under); lowState.D0 = new Float32Array(3 * H.n0); lowState.posed = false;
@@ -704,10 +716,11 @@ function writeLow(W) {
   for (const i of low.active) { const o = 3 * i; D1[o] = L[o]; D1[o + 1] = L[o + 1]; D1[o + 2] = L[o + 2]; }
   applyRows(H.S2, D1, D2, 3, lowState.dyn2); applyRows(H.S3, D2, D3, 3, lowState.dyn3);
   for (const v of lowState.dyn3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
+  for (const v of lowState.rest3) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
   if (low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
   accumulateNormals(H.faces3, lowState.normalFaces, R3, NR3, lowState.normalVerts);
   for (const v of lowState.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
-  for (const a of [pA, nA]) markSkinRange(a, 3 * lowState.rows.start, 3 * lowState.rows.count);
+  for (const a of [pA, nA]) for (const rows of [lowState.rows, lowState.wideRows]) if (rows) markSkinRange(a, 3 * rows.start, 3 * rows.count);
 }
 // After the fixed steps. Returns whether the drawn lower body must be rewritten.
 function updateLow(stepped) {
@@ -723,7 +736,8 @@ function updateLow(stepped) {
   return changed;
 }
 // For the checks (debug.js): drawn off its rest or not, the drawn vertices it moves, the rest skin under them.
-export const lowerTissue = { get on() { return lowState.on; }, get dyn3() { return lowState.dyn3; }, P3, N3 };
+// across3: the drawn skin over the waist's tissue, which is one piece across the mirror plane (a mask).
+export const lowerTissue = { get on() { return lowState.on; }, get dyn3() { return lowState.dyn3; }, get across3() { return lowState.across3; }, P3, N3 };
 
 // Per frame, after the skin and the cuff pressure were written. lower: P3 under the legs may have changed
 // (cuff pressure); tissue: the simulated tissue moved (the picking proxy copies it); legs: the lower
@@ -731,7 +745,7 @@ export const lowerTissue = { get on() { return lowState.on; }, get dyn3() { retu
 // The leg rig reaches a little into the reshapable skin (the lower belly: a few percent of the thigh's turn), which the
 // reaction leaves to the tissue's writer (writeSkin): its own offsets are under 0.1 mm there. A led leg's are
 // millimetres, so while a leg is led they are drawn there as well, after that writer (finishFrame), and put back
-// when the leg is let go. list: that skin; normalVerts, faces: the normals that change with it; still: the corners of
+// when the leg is let go. The belly's tissue is drawn there the same way while it is off its rest (lowState.wide). list: that skin; normalVerts, faces: the normals that change with it; still: the corners of
 // those faces nothing moves; mask3: the reaction's skin and this (the fabric on it is carried along); rows: its rows.
 const legWides = new WeakMap();
 function legWide() {
@@ -772,14 +786,15 @@ function writeReaction(lower, tissue, legs = false) {
   }
   const last = react.last, now = [pose.left, pose.right, ...pose.turns.left.leg, ...pose.turns.right.leg, pose.turns.left.foot[0]];
   const W = reactArrays(), { D0, D1, D2, D3, R3, NR3 } = W, [, l1, l2, l3] = R.lists;
-  // (a led leg's offsets lie over the skin the tissue's writer just wrote: they are written again)
-  if (!lower && !legs && !react.stale && !(tissue && legDrag) && react.written && now.every((v, i) => v === last[i])) {
+  // (a led leg's offsets and the belly's tissue lie over the skin the tissue's writer just wrote: they are written again)
+  const lowWide = lowState.on ? lowState.wide : null;
+  if (!lower && !legs && !react.stale && !(tissue && (legDrag || lowWide)) && react.written && now.every((v, i) => v === last[i])) {
     if (tissue) { proxyLegs(W, l1); return true; }
     return false;
   }
   if (pose === ZERO_POSE && react.zero && react.written && !lower && !react.stale) {
     writeLow(W); proxyLegs(W, l1);
-    react.version++; react.warp = { D3, R3, NR3, mask: R.mask3, version: react.version, hand: handOnLegs(), changed: lowState.changed };
+    react.version++; react.warp = { D3, R3, NR3, mask: lowWide ? lowWide.mask3 : R.mask3, version: react.version, hand: handOnLegs(), changed: lowState.changed };
     for (const layer of legwear.values()) layer.warp = react.warp;
     return true;
   }
@@ -803,7 +818,7 @@ function writeReaction(lower, tissue, legs = false) {
   applyRows(H.S2, D1, D2, 3, l2); applyRows(H.S3, D2, D3, 3, l3);
   for (const v of l3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
   for (const v of R.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
-  const wide = legDrag ? legWide() : null;
+  const wide = legDrag ? legWide() : lowWide;
   if (wide) {
     applyRows(H.S3, D2, D3, 3, wide.list);
     for (const v of wide.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
@@ -1013,7 +1028,7 @@ export function setParam(k, value) {
 export function setShape(name) { Object.assign(params, SHAPES[name]); params.shape = name; rebuildQueued = true; }
 // Body band (rib cage) and body style rebuild the upper body at once.
 export function setBand(band) { params.band = band; fitUpperBody(); }
-// Lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1): rebuilt at the next frame.
+// Lower-body and waist sliders (human.js: SHAPE_KEYS, -1..1): rebuilt at the next frame.
 export function setLegs(values) { Object.assign(params.legs, values); legsQueued = true; }
 // The stance (one of stanceIds): rebuilt at the next frame like a lower-body change; what is worn stays
 // as it is and is fitted again.

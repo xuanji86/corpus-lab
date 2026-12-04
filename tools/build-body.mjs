@@ -12,6 +12,7 @@ import { neighbours, mushRegion, mushSetup, mushRest, mush, ARM_BONES, ghostRest
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
 const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
 const SCALE = .1; // decimetres -> metres
+const UNDERBUST = [10641, 3980]; // donor vertices: the underbust landmarks, left and right
 
 // ---- base mesh ---------------------------------------------------------------
 const donor = [], VT = [], F = [], FT = []; let group = '';
@@ -27,6 +28,7 @@ for (const l of fs.readFileSync(path.join(MH, 'base.obj'), 'utf8').split('\n')) 
 const targetCache=new Map();
 function readTarget(name) {
   if(!targetCache.has(name)) {
+    if(name.startsWith('buttocks-lift-')){targetCache.set(name,buttockLift(name.endsWith('incr')?1:-1));return targetCache.get(name);}
     const rows=fs.readFileSync(path.join(MH,'targets',name+'.target'),'utf8').split('\n')
       .map(l=>l.trim()).filter(l=>l&&!l.startsWith('#')).map(l=>l.split(/\s+/).map(Number));
     if(rows.some(r=>r.length!==4 || !Number.isInteger(r[0]) || !donor[r[0]] || !r.every(Number.isFinite)))
@@ -66,8 +68,41 @@ const joint=rig.joint;
 // Like the macros they act on the unposed donor, so the stance (and its moved knee and ankle
 // joints) carries them.
 export const LEG_SHAPES={hips:['measure-hips-circ'],buttocks:['buttocks-volume'],thigh:['measure-thigh-circ'],
-  calf:['measure-calf-circ'],length:['measure-upperleg-height','measure-lowerleg-height']};
-export const LEG_RANGE={hips:[.85,.5],buttocks:[1,.8],thigh:[1,.8],calf:[.45,.45],length:[.35,.25]};
+  calf:['measure-calf-circ'],length:['measure-upperleg-height','measure-lowerleg-height'],perk:['buttocks-lift']};
+export const LEG_RANGE={hips:[.85,.5],buttocks:[1,.8],thigh:[1,.8],calf:[.45,.45],length:[.35,.25],perk:[1,1]};
+// perk: how high the buttocks sit. MakeHuman has no target for it: 'buttocks-lift' moves the mound its own volume
+// target shapes (how far that target moves a vertex, over the most it moves any: none of the cleft, the hips' sides or
+// the thighs) up the unposed standard body by LIFT (dm; down by its second value at -1), and tilts it about its middle
+// height by TILT: the upper half further back and the under side in, so the fold under it rises and shortens (the
+// reverse at -1: the weight hangs low over the thigh). The mound's upper edge stays where it is: the lift is whole up
+// to LIFT_FADE[0] over the middle height and none from LIFT_FADE[1] over it (the volume target ends within 4 cm there:
+// lifted whole, the skin over the mound folds into a ledge along its top).
+const LIFT=[.22,.16], TILT=[.09,.05], LIFT_HALF=.55, LIFT_FADE=[.1,1.3]; // dm; LIFT_HALF: the tilt is full this far over and under the middle
+// LIFT_STRIP: the skin between the mounds from the middle height up, within LIFT_STRIP of the mirror plane (the volume
+// target moves it little or not at all: the mounds lifted beside it, a waistband notches at the cleft), takes the lift of
+// the skin around it (the mean of its neighbours' on the mesh, settled).
+const LIFT_STRIP=.5;
+function buttockLift(sign) {
+  const rows=readTarget('buttocks-volume-incr'), far=([,x,y,z])=>Math.hypot(x,y,z), most=Math.max(...rows.map(far));
+  let sum=0, middle=0;
+  for(const r of rows){const w=far(r)/most;sum+=w;middle+=w*V0[r[0]][1];}
+  middle/=sum;
+  const k=sign>0?0:1, lift=new Float64Array(donor.length), back=new Map();
+  for(const r of rows){
+    const w=ramp(.04,.55,far(r)/most), y=V0[r[0]][1], t=2*ramp(middle-LIFT_HALF,middle+LIFT_HALF,y)-1;
+    lift[r[0]]=w*(1-ramp(middle+LIFT_FADE[0],middle+LIFT_FADE[1],y)); back.set(r[0],-sign*TILT[k]*w*t);
+  }
+  const near=donor.map(()=>new Set());
+  for(const f of F)f.forEach((v,c)=>{near[v].add(f[(c+1)%f.length]);near[v].add(f[(c+f.length-1)%f.length]);});
+  const strip=donor.map((_,i)=>i).filter(i=>{const [x,y,z]=V0[i];return near[i].size&&z<0&&Math.abs(x)<LIFT_STRIP&&y>middle&&y<middle+LIFT_FADE[1];});
+  for(let turn=0;turn<400;turn++){
+    const next=strip.map(i=>{let m=0;for(const j of near[i])m+=lift[j];return m/near[i].size;});
+    strip.forEach((i,n)=>{lift[i]=next[n];});
+  }
+  const out=[];
+  for(let i=0;i<donor.length;i++){const y=sign*LIFT[k]*lift[i], z=back.get(i)??0;if(Math.abs(y)>1e-5||z)out.push([i,0,y,z]);}
+  return out;
+}
 export function morph(profile,legs={}) {
   const points=donor.map(p=>p.slice()), blend=profile.blend??0, age=profile.age??0;
   applyTarget(points,'universal-female-young-averagemuscle-averageweight',1-blend);
@@ -76,9 +111,51 @@ export function morph(profile,legs={}) {
     applyTarget(points,ethnicity+'-female-young',(1-age)/3);
     applyTarget(points,ethnicity+'-female-old',age/3);
   }
-  for(const [key,s] of Object.entries(legs))if(s)for(const name of LEG_SHAPES[key])
+  for(const [key,s] of Object.entries(legs))if(s)for(const name of LEG_SHAPES[key]??[])
     applyTarget(points,name+(s>0?'-incr':'-decr'),Math.abs(s)*LEG_RANGE[key][s>0?1:0]);
+  for(const [key,s] of Object.entries(legs))if(s&&WAIST_SHAPES[key])for(const [name,share] of WAIST_SHAPES[key][s>0?1:0]){
+    const keep=waistMasks()[key], w=Math.abs(s)*share;
+    for(const [i,x,y,z] of waistTarget(name)){const m=w*keep[i];if(m){points[i][0]+=x*m;points[i][1]+=y*m;points[i][2]+=z*m;}}
+  }
   return points;
+}
+// The waist: the lower belly and the flanks, each slider -1..1 between two ends like the lower-body measures, and
+// shipped with them (legEnds). An end is a list of [target, share]:
+//   belly   MakeHuman's stomach targets (CC0): a slack abdominal wall at +1, a flat and toned one at -1;
+//   flank   MakeHuman has no target for the flanks: the weight macro's own fat (maximum less average weight) where
+//           it lies beside the trunk, between the hip joint and the waist ('fat').
+// Both fade out below the line the chest keeps (legEnds: nothing from 7 cm under the underbust up moves, so the
+// breasts, their tissue and the upper garment stay as they are): that line is the natural waist, so a belly is
+// fullest under the navel and the flanks over the iliac crest. The ends on the standard body (tools/check-legs.mjs
+// prints all styles): the belly 1.2 cm further back / 2.2 cm further forward, the trunk at the flanks 1.3 cm narrower /
+// 4.2 cm wider.
+export const WAIST_SHAPES={belly:[[['stomach-pregnant-decr',1],['stomach-tone-incr',1]],[['stomach-tone-decr',.75]]],
+  flank:[[['fat',-.5]],[['fat',1.6]]]};
+const WAIST_FADE=1.1, FLANK_FOOT=[1.8,1.1], FLANK_SIDE=[.4,.9]; // dm: see waistMasks
+function waistTarget(name) {
+  if(name!=='fat')return readTarget(name);
+  if(!targetCache.has(name)){
+    const d=new Map();
+    for(const [i,x,y,z] of readTarget('universal-female-young-averagemuscle-maxweight'))d.set(i,[x,y,z]);
+    for(const [i,x,y,z] of readTarget('universal-female-young-averagemuscle-averageweight')){const v=d.get(i)??[0,0,0];d.set(i,[v[0]-x,v[1]-y,v[2]-z]);}
+    targetCache.set(name,[...d].map(([i,v])=>[i,...v]));
+  }
+  return targetCache.get(name);
+}
+// How much of a waist target each donor vertex takes, read on the unposed standard body (V0, dm): none from the
+// chest's line up, all of it WAIST_FADE below; the flanks moreover none below FLANK_FOOT[0] under that line (the hips
+// are the hip slider's) and all from FLANK_FOOT[1], none within FLANK_SIDE[0] of the mirror plane (the belly's) and all
+// from FLANK_SIDE[1], and nothing of the arms.
+let waistMask=null;
+function waistMasks() {
+  if(waistMask)return waistMask;
+  const line=V0[UNDERBUST[0]][1]-.7, belly=new Float32Array(donor.length), flank=new Float32Array(donor.length);
+  for(let i=0;i<donor.length;i++){
+    const [x,y]=V0[i];
+    belly[i]=1-ramp(line-WAIST_FADE,line,y);
+    flank[i]=armW[i]<.05?belly[i]*ramp(line-FLANK_FOOT[0],line-FLANK_FOOT[1],y)*ramp(FLANK_SIDE[0],FLANK_SIDE[1],Math.abs(x)):0;
+  }
+  return waistMask={belly,flank};
 }
 const adjacency=donor.map(()=>[]);
 for(const f of F)f.forEach((a,k)=>{const b=f[(k+1)%f.length];if(!adjacency[a].includes(b)){adjacency[a].push(b);adjacency[b].push(a);}});
@@ -496,7 +573,7 @@ function measurements(pos,posed) {
     }
     landmarks[name]={position:p.map(meters),vertex};
   }
-  for(const [name,source] of [['leftUnderbust',10641],['rightUnderbust',3980]]) {
+  for(const [name,source] of [['leftUnderbust',UNDERBUST[0]],['rightUnderbust',UNDERBUST[1]]]) {
     const vertex=remap.get(source);
     if(vertex===undefined)throw Error('The MakeHuman underbust tape lost its chest-wall landmark '+source);
     landmarks[name]={vertex,position:pos[vertex].map(meters)};
@@ -868,7 +945,7 @@ function legEnds(id,meta) {
   const pulled=new Uint8Array(n);for(const k of at)pulled[idx[k]]=1;
   const chest=meta.landmarks.leftUnderbust.position[1]-.07;
   const ends={}, log=[];
-  for(const key of Object.keys(LEG_SHAPES))ends[key]=[-1,1].map(sign=>{
+  for(const key of [...Object.keys(LEG_SHAPES),...Object.keys(WAIST_SHAPES)])ends[key]=[-1,1].map(sign=>{
     const legs={[key]:sign}, posed=adult(profile,[],legs), pos=bodyPositions(id,[],legs);
     // Nothing of the trunk from 7 cm under the underbust up moves (the targets fade out lower; posing
     // leaves a 10 µm rounding there): the chest, its tissue and the upper garment stay exactly as they are.

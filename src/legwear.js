@@ -316,8 +316,9 @@ export class Legwear {
     this.broken=new Uint8Array(this.edges.length);this.rim=new Uint8Array(n);
     this.relink();
     this.mob=new Float32Array(n);this.falloff=new Float32Array(n);this.active=new Uint32Array(0);
-    const src=[],uv=[],index=[],key=new Map();
+    const src=[],uv=[],index=[],key=new Map(),slot=this.slot=new Uint32Array(F.faces.length); // slot: each face's first index
     for(let fi=0;fi<F.faces.length;fi++){
+      slot[fi]=index.length;
       const c=F.faces[fi].map((v,k)=>{
         const t=F.uvs[fi][k],id=v+'|'+t[0]+'|'+t[1];let r=key.get(id);
         if(r===undefined){r=src.length;key.set(id,r);src.push(v);uv.push(t[0],t[1]);}return r;
@@ -905,6 +906,7 @@ export class Legwear {
     this.drawn=P;this.drawnWarp=warp?warp.version:-1;this.drawnHand=hand;this.drawnPart=part?part.rows.length:0; // rows rewritten, 0: all
     if(part&&!part.bend.length)return;
     if(warp)P=this.bend(P,warp,part?.bend);
+    if(!part)this.tent(P,hand?warp:null);
     const a=this.mesh.geometry.attributes,N=this.fineNormals,src=this.src,pa=a.position.array,na=a.normal.array;
     if(part){
       accumulateNormals(this.fine.faces,part.faces,P,N,part.verts);
@@ -921,6 +923,29 @@ export class Legwear {
     }
     a.position.needsUpdate=a.normal.needsUpdate=true;
     this.mesh.geometry.computeBoundingSphere();
+  }
+  // A quad is drawn as two triangles along its first diagonal. Where a hand holds the tissue (bend: over) the skin
+  // under a quad is gathered and turned until one corner stands over a ridge between the other three: along the
+  // lower diagonal the quad would pass under that ridge (each corner clear of its own skin vertex, the skin showing
+  // in the middle of the face). There it is drawn along the diagonal that stands further out, and again along the
+  // first when the hand lets go. warp: the held tissue's, null without a hand.
+  // lazy: the index is uploaded whole when the set of such quads changes; give it an update range if that shows.
+  // lazy: a ridge of skin sharper than a face is wide (a pinch fold under 4 mm across a 5 mm face) still shows by a
+  // fraction of a millimetre between the face's corners; refine the fabric under the hand if that is seen.
+  tent(P,warp){
+    const F=this.fine.faces,was=this.tented??=[],now=[],over=this.over,seed=this.fineSeed;
+    if(warp&&this.held)for(let f=0;f<F.length;f++){
+      const q=F[f];if(q.length!==4||!(over[q[0]]||over[q[1]]||over[q[2]]||over[q[3]]))continue;
+      const a=3*q[0],b=3*q[1],c=3*q[2],d=3*q[3],N=warp.NR3;let nx=0,ny=0,nz=0;
+      for(const v of q){const j=3*seed[v];nx+=N[j];ny+=N[j+1];nz+=N[j+2];}
+      // (twice how far the first diagonal's middle stands under the second's, along four normals: 0.1 mm)
+      if((P[a]+P[c]-P[b]-P[d])*nx+(P[a+1]+P[c+1]-P[b+1]-P[d+1])*ny+(P[a+2]+P[c+2]-P[b+2]-P[d+2])*nz<-8e-4)now.push(f);
+    }
+    if(now.length===was.length&&now.every((f,k)=>f===was[k]))return;
+    const index=this.mesh.geometry.index,I=index.array;
+    for(const f of was){const o=this.slot[f],b=I[o],c=I[o+1],d=I[o+2],a=I[o+5];I[o]=a;I[o+1]=b;I[o+2]=c;I[o+3]=a;I[o+4]=c;I[o+5]=d;}
+    for(const f of now){const o=this.slot[f],a=I[o],b=I[o+1],c=I[o+2],d=I[o+5];I[o]=b;I[o+1]=c;I[o+2]=d;I[o+3]=b;I[o+4]=d;I[o+5]=a;}
+    this.tented=now;index.needsUpdate=true;
   }
   // What a redraw touches when only the skin vertices `changed` moved under the fabric: the fine vertices lying
   // on them (bend), those and their neighbours (verts: the normals that change), the faces those normals sum
@@ -951,20 +976,38 @@ export class Legwear {
     // fingers' way along the hand's axis, it folds beside them and bares the skin). Only what then still stands in
     // the glove itself (over skin the hand does not press, nearer the glove than HELD) leaves it along that axis, by
     // the nearer side (a fingertip in the other leg has that leg's fabric beyond it), and never under its own skin.
+    // Before it comes down, the fabric in the glove and the same rings around it (by a quarter less a ring) is stood
+    // straight over its skin vertex: carried beside it, at a length the skin under a hand no longer has (gathered to
+    // half its width between the fingers, turned sharply at their edges), fabric vertices pass one another, their
+    // faces fold and the skin shows between them, though each stands clear of its own skin vertex.
     // lazy: a 4-ring falloff over the mesh, not a cloth solve; drape it with the cloth step if the folds look stiff.
+    this.held=false; // (over is this draw's)
     if(hand){
       const probe=this.probe??=new Float32Array(out.length);probe.set(out);
       if(hand.contact.project(probe,null,hand.body,.0007,null,true)){
+        this.held=true;
         // room: how far each vertex may come down; drop: how far it does
         let drop=this.drop??=new Float32Array(seed.length),next=this.dropNext??=new Float32Array(seed.length);
         const room=this.room??=new Float32Array(seed.length),own=[];
+        let over=this.over??=new Float32Array(seed.length),overNext=this.overNext??=new Float32Array(seed.length);
         for(let i=0,o=0;i<seed.length;i++,o+=3){
-          const s=seed[i],j=3*s;
-          room[i]=mask[s]?Math.max(0,(out[o]-R3[j])*NR3[j]+(out[o+1]-R3[j+1])*NR3[j+1]+(out[o+2]-R3[j+2])*NR3[j+2]-HELD):0;
-          drop[i]=0;if(mask[s]&&(probe[o]!==out[o]||probe[o+1]!==out[o+1]||probe[o+2]!==out[o+2])){drop[i]=room[i];own.push(i);}
+          const s=seed[i];
+          over[i]=mask[s]&&(probe[o]!==out[o]||probe[o+1]!==out[o+1]||probe[o+2]!==out[o+2])?1:0;if(over[i])own.push(i);
         }
         if(this.fineEdges?.faces!==this.fine.faces)this.fineEdges={faces:this.fine.faces,pairs:fineEdges(this.fine.faces)};
         const E=this.fineEdges.pairs;
+        for(let ring=0;ring<4;ring++){
+          overNext.set(over);
+          for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];overNext[a]=Math.max(overNext[a],over[b]-.25);overNext[b]=Math.max(overNext[b],over[a]-.25);}
+          [over,overNext]=[overNext,over];
+        }
+        this.over=over;this.overNext=overNext;
+        for(let i=0,o=0;i<seed.length;i++,o+=3){
+          const s=seed[i],j=3*s,nx=NR3[j],ny=NR3[j+1],nz=NR3[j+2];
+          let x=out[o]-R3[j],y=out[o+1]-R3[j+1],z=out[o+2]-R3[j+2];const h=x*nx+y*ny+z*nz,w=mask[s]?over[i]:0;
+          if(w>0){x-=w*(x-h*nx);y-=w*(y-h*ny);z-=w*(z-h*nz);out[o]=R3[j]+x;out[o+1]=R3[j+1]+y;out[o+2]=R3[j+2]+z;}
+          room[i]=mask[s]?Math.max(0,h-HELD):0;drop[i]=over[i]===1?room[i]:0;
+        }
         for(let ring=0;ring<4;ring++){
           next.set(drop);
           for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];next[a]=Math.max(next[a],.6*drop[b]);next[b]=Math.max(next[b],.6*drop[a]);}

@@ -122,10 +122,11 @@ export class Reach {
   // `faces` of points P (the drawn frame). From the start angles each time, whatever was asked before: the answer depends
   // on nothing but where the part is (to FINE°, TIGHT m). The start's own object when the arm is clear as it is.
   // near: the off found last time, for a part that has not moved far since: looked for from there first (the same answer,
-  // in fewer tries).
-  clear(P, faces, near = null) {
-    const body = this.grid, at = off => limitArm({ ...this.start, off }, 'off');
-    let a = this.start;
+  // in fewer tries). keep: the clearance every probe keeps off the part (m), whatever it started with; null: what a drag
+  // keeps (slack).
+  clear(P, faces, near = null, keep = null) {
+    const body = this.grid, at = off => this.swung(off);
+    let a = this.start; this.keep = keep;
     this.grid = this.around(P, faces, a, 0);
     if (withinLimits(a) && this.slack(a, true) < 0) {
       let found = null;
@@ -151,9 +152,11 @@ export class Reach {
       }
       a = found;
     }
-    this.grid = body;
+    this.grid = body; this.keep = null;
     return a;
   }
+  // the start angles, swung out from the shoulder to `off`
+  swung(off) { return limitArm({ ...this.start, off }, 'off'); }
   // the grid of those of `faces` within NEAR + more of where the probes are at angles a
   around(P, faces, a, more) {
     this.pose(a, this.probeList);
@@ -174,7 +177,7 @@ export class Reach {
     for (let k = only < 0 ? 0 : only, n = only < 0 ? probes.length : only + 1; k < n; k++) {
       const o = 3 * probes[k];
       if (!nearestOn(grid, Q[o], Q[o + 1] - drop, Q[o + 2], NEAR, hit, true)) continue;
-      const left = (inside(hit) ? -hit[0] : hit[0]) - (Math.min(GAP, gap0[k]) - 1e-5);
+      const left = (inside(hit) ? -hit[0] : hit[0]) - ((this.keep ?? Math.min(GAP, gap0[k])) - 1e-5);
       if (left < least) { least = left; this.worst = k; if (first && left < 0) break; }
     }
     return least;
@@ -258,25 +261,33 @@ export class Reach {
     return out;
   }
 }
-// ---- an arm in a leg's way ----
+// ---- an arm in a leg's or a flank's way ----
 // A posed leg that comes to where an arm is (a thigh swung out under a hanging hand) leads that arm aside: swung out from
 // the shoulder as little as clears the leg of its own side (Reach.clear), from the arm pose asked for (`arms`, as
-// src/human.js withArms takes it). stood: the body with its legs as the stance has them, the arms hanging; base0: its
-// level 0 with the legs where they are now (a leg drag's, or the leg pose's: withLegPose). Returns each arm's angles
-// ({L, R}) and `aside`: whether any was led aside; null for a body without the rigs.
-// lazy: only the leg of the arm's own side, and only by swinging out; an arm does not hold a leg back (src/legs.js).
-const asides = new WeakMap(); // stood → { key: the arms asked for, L, R: { reach, list, faces: the leg's level-0 vertices and faces, box: the arm's bounds as asked for, off: the off it was last led to } }
+// src/human.js withArms takes it). So does a flank grown to where the forearm hangs (the waist's sliders, src/human.js
+// WAIST_KEYS; in the S-shaped stance the hip swings toward that hand as well): the arm keeps GAP off the trunk's
+// skin between FLANK[0] over the hip joints and the line the chest keeps (FLANK[1] under the underbust), which every
+// body without those sliders does as it hangs; a body that stands symmetric hangs both arms alike, as far out as the one
+// that has to go further (the two arms' probes are not mirror images). stood: the body with its legs as the stance has them, the arms hanging;
+// base0: its level 0 with the legs where they are now (a leg drag's, or the leg pose's: withLegPose). Returns each arm's
+// angles ({L, R}) and `aside`: whether any was led aside; null for a body without the rigs.
+// lazy: only the leg and the flank of the arm's own side, and only by swinging out; an arm does not hold a leg back
+// (src/legs.js).
+const FLANK = [.04, .07];
+const asides = new WeakMap(); // stood → { key: the arms asked for, L, R: { reach, list, faces: the leg's level-0 vertices and faces, flank: the flank's faces, box: the arm's bounds as asked for, off, flankOff: the off each last led it to } }
 export function armsAside(stood, base0, arms) {
   const X = restOf(stood), style = styleOf(X), rig = style.armRig?.(), legs = stood.legRig?.(), key = JSON.stringify(arms);
   if (!rig || !legs) return null;
   let Y = asides.get(stood);
   if (Y?.key !== key) {
     Y = { key };
+    const L = X.landmarks, from = .5 * (L.leftHip.position[1] + L.rightHip.position[1]) + FLANK[0], to = L.leftUnderbust.position[1] - FLANK[1];
     for (const S of ['L', 'R']) {
-      const list = legs[S].list, mask = new Uint8Array(stood.n0); for (const v of list) mask[v] = 1;
+      const list = legs[S].list, mask = new Uint8Array(stood.n0), beside = new Uint8Array(stood.n0), s = S === 'L' ? 1 : -1; for (const v of list) mask[v] = 1;
+      for (let v = 0; v < stood.n0; v++) { const y = X.base0[3 * v + 1]; if (X.arm0[v] < .05 && s * X.base0[3 * v] > 0 && y > from && y < to) beside[v] = 1; }
       const reach = new Reach(rig, style, stood, X.legDrop ?? 0, S, limitArm(armAnglesOf(stood, arms, S)), stood.armPoses.vee.L), box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
       for (const v of reach.probes) for (let c = 0; c < 3; c++) { const x = reach.Q[3 * v + c] - (c === 1 ? reach.drop : 0); box[c] = Math.min(box[c], x - NEAR); box[c + 3] = Math.max(box[c + 3], x + NEAR); }
-      Y[S] = { reach, list, faces: rig.faces.filter(f => f.every(v => mask[v])), box, off: null };
+      Y[S] = { reach, list, faces: rig.faces.filter(f => f.every(v => mask[v])), flank: rig.faces.filter(f => f.every(v => beside[v])), box, off: null, flankOff: null };
     }
     asides.set(stood, Y);
   }
@@ -289,7 +300,13 @@ export function armsAside(stood, base0, arms) {
     const far = [0, 1, 2].some(c => leg[c] > box[c + 3] || leg[c + 3] < box[c]);
     out[S] = far ? reach.start : reach.clear(base0, y.faces, y.off);
     y.off = out[S] === reach.start ? null : out[S].off;
+    const round = reach.clear(base0, y.flank, y.flankOff, GAP);
+    y.flankOff = round === reach.start ? null : round.off;
+    if (round !== reach.start && !(out[S].off >= round.off)) out[S] = round;
     if (out[S] !== reach.start) out.aside = true;
+  }
+  if (base0 === stood.base0 && !stood.stance && (arms == null || arms === 'down') && out.L.off !== out.R.off) {
+    const S = out.L.off < out.R.off ? 'L' : 'R'; out[S] = Y[S].reach.swung(Math.max(out.L.off, out.R.off));
   }
   return out;
 }

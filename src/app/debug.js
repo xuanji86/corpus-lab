@@ -18,7 +18,7 @@ export function installDebug() {
     reflex: figure.reflex, get held() { return figure.held; }, sound,
     // what the pointer holds now (app/input.js: drag.kind), null when nothing
     get dragKind() { return dragKind(); },
-    // lower-body sliders ({ hips, buttocks, thigh, calf, length }, -1..1), rebuilt at once
+    // lower-body and waist sliders (human.js: SHAPE_KEYS, -1..1), rebuilt at once
     setLegs(values) { figure.setLegs(values); figure.rebuildIfQueued(); },
     // the stance, 'natural' or one of the body's stances (figure.stanceIds; human.js: withStance), rebuilt at once
     setStance(stance) { figure.setStance(stance); figure.rebuildIfQueued(); },
