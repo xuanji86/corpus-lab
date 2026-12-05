@@ -142,11 +142,14 @@ const M1 = new Float64Array(9), M2 = new Float64Array(9), M3 = new Float64Array(
 export function legFrames(rig, H) {
   let F = rig.frames.get(H); if (F) return F;
   const N = restOf(H); F = {};
+  // the pelvis' own turn in the stance: that of the skin round the hips that goes with neither thigh
+  if (!rig.girdle) { const n = N.base0, l = N.landmarks, y = (l.leftHip.position[1] + l.rightHip.position[1]) / 2, list = []; for (let v = 0; v < rig.n0; v++) if (!rig.L.aside[v] && !rig.R.aside[v] && Math.abs(n[3 * v]) < .15 && Math.abs(n[3 * v + 1] - y) < .12) list.push(v); rig.girdle = Uint32Array.from(list); }
+  const Rp = N !== H ? fit(N.base0, H.base0, rig.girdle) : ID();
   for (const S of ['L', 'R']) {
     const W = rig[S], s = W.s;
     let R = rig.rests.get(N)?.[S]; if (!R) { const both = rig.rests.get(N) ?? {}; both[S] = R = restLeg(W, N); rig.rests.set(N, both); }
     const L = H.landmarks, [h, k, a] = MARKS[S], posed = N !== H, turnOf = part => posed ? fit(N.base0, H.base0, W.cores[part]) : ID();
-    const f = { W, R, s, across: unit(sub(L.leftHip.position, L.rightHip.position)), hip: L[h].position.slice(), knee: L[k].position.slice(), ankle: L[a].position.slice(), Rt: turnOf('thigh'), Rs: turnOf('shin'), Rf: turnOf('foot'), Ro: turnOf('toes'), a: {} };
+    const f = { W, R, s, across: unit(sub(L.leftHip.position, L.rightHip.position)), seat: apply(Rp, [s * SEAT[0], SEAT[1], SEAT[2]]), hip: L[h].position.slice(), knee: L[k].position.slice(), ankle: L[a].position.slice(), Rt: turnOf('thigh'), Rs: turnOf('shin'), Rf: turnOf('foot'), Ro: turnOf('toes'), a: {} };
     f.toe = add(f.ankle, apply(f.Rf, sub(R.toe, R.ankle)));
     thighAngles(R, s, f.Rt, f.a);
     f.a.knee = twistAbout(mul(tr(f.Rt, M1), f.Rs, M2), R.hinge) / deg;
@@ -175,7 +178,7 @@ export function poseLeg(P, f, a, list = f.W.list) {
   const { W, R, s, hip } = f;
   // the thigh: what its turn lacks
   const D = mul(thighTurn(R, s, a, M4), tr(f.Rt0, M1), new Float64Array(9));
-  const total = axisAngle(mul(D, f.Rt, M1), AX), turned = { ang: total, at: apply(f.Rt, AX) }; let ang = axisAngle(D, AX); swing(P, list, hip, AX, ang, W.thigh, turned, f.whole, W.shin, W.aside, f.across);
+  const total = axisAngle(mul(D, f.Rt, M1), AX), turned = { ang: total, at: apply(f.Rt, AX) }; let ang = axisAngle(D, AX); swing(P, list, hip, AX, ang, W.thigh, turned, f.whole, W.shin, W.aside, f.across, f.seat);
   let knee = turnPoint(f.knee, hip, D), ankle = turnPoint(f.ankle, hip, D), toe = turnPoint(f.toe, hip, D);
   // the knee, about its hinge as the thigh carries it
   const h = unit(apply(mul(D, f.Rt, M1), R.hinge)), dk = (a.knee - f.a.knee) * deg, K = about(h, dk, new Float64Array(9));
@@ -213,10 +216,18 @@ export function turnBetween(from, to) { const axis = [0, 0, 0], ang = axisAngle(
 // below: each vertex's share of the shin's turn. What has one is turned by its share: it lies past the knee, and the
 // rounding of the shares leaves a few vertices of the foot a thousandth short of the whole thigh's.
 // lazy: SPAN: the way round the hip the shares change over (a quarter turn: the buttock's), one figure for every vertex.
-const BONE = .05, SPAN = Math.PI / 2;
-function swing(P, list, pivot, axis, ang, w, turned, whole, below, aside, across) {
+// The seat bone (the ischial tuberosity, `seat`: from the hip, as the stance's pelvis has it) is in the way as well: the
+// buttock's underside, drawn up and forward with a raised thigh, would lie level with the top of the cleft, the cleft a
+// groove in a flat plate. No skin of the thigh or the buttock comes nearer the seat bone than PAD (m: the bone and the
+// flesh left under it), or than it is in the stance: under each seat bone a pad stays, the cleft, the perineum and the
+// vulva lie between the two. The pad's edge is a round one: from ROUND (m) in, the skin is put out by a part that
+// grows from nothing (pushed out only once it is nearer than PAD, the pad's rim was a crease).
+// lazy: SEAT: one place and one size for every build of the body (m from the hip: toward the mid plane, up, forward);
+// measure the pelvis per body style if the pads sit wrong on one.
+const BONE = .05, SPAN = Math.PI / 2, SEAT = [-.039, -.055, -.03], PAD = .04, ROUND = .058;
+function swing(P, list, pivot, axis, ang, w, turned, whole, below, aside, across, seat) {
   if (Math.abs(ang) < 1e-12) return;
-  const [x0, x1, x2] = axis, [p0, p1, p2] = pivot, C = Math.cos(ang), S = Math.sin(ang), B = BONE * BONE, G = 4 * Math.abs(turned.ang) / SPAN, [b0, b1, b2] = turned.at, far = 1 - Math.cos(turned.ang), [l0, l1, l2] = across;
+  const [x0, x1, x2] = axis, [p0, p1, p2] = pivot, C = Math.cos(ang), S = Math.sin(ang), B = BONE * BONE, G = 4 * Math.abs(turned.ang) / SPAN, [b0, b1, b2] = turned.at, far = 1 - Math.cos(turned.ang), [l0, l1, l2] = across, [c0, c1, c2] = seat;
   for (let k = 0; k < list.length; k++) {
     const i = list[k], u = w[i], more = aside[i] - u; if (!u && !more) continue;
     const o = 3 * i, v0 = P[o] - p0, v1 = P[o + 1] - p1, v2 = P[o + 2] - p2; let q0, q1, q2;
@@ -231,6 +242,13 @@ function swing(P, list, pivot, axis, ang, w, turned, whole, below, aside, across
       const rr = y0 * y0 + y1 * y1 + y2 * y2, along = b0 * y0 + b1 * y1 + b2 * y2, line = 1 - 2 * u * (1 - u) * far * (1 - along * along / rr), least = rr > B ? (B + (rr - B) / (1 + G * u * (1 - u))) / rr : 1;
       if (line < least) { const f = Math.sqrt(least / line); q0 *= f; q1 *= f; q2 *= f; }
       if (more) { const t = more * (d0 * l0 + d1 * l1 + d2 * l2); q0 += t * l0; q1 += t * l1; q2 += t * l2; }
+    }
+    if (!below[i]) {
+      const r0 = q0 - c0, r1 = q1 - c1, r2 = q2 - c2, r = Math.sqrt(r0 * r0 + r1 * r1 + r2 * r2);
+      if (r < ROUND && r > 1e-6) {
+        const was = Math.hypot(v0 - c0, v1 - c1, v2 - c2), least = Math.min(PAD + (ROUND - PAD) * Math.pow(r / ROUND, ROUND / (ROUND - PAD)), Math.max(was, r));
+        if (r < least) { const f = least / r; q0 = c0 + r0 * f; q1 = c1 + r1 * f; q2 = c2 + r2 * f; }
+      }
     }
     P[o] = p0 + q0; P[o + 1] = p1 + q1; P[o + 2] = p2 + q2;
   }

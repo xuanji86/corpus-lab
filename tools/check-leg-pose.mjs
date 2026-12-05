@@ -18,8 +18,8 @@
 //     no thinner at its root than further on; the hip alone turned, the skin from the knee down keeps its edges;
 //   - both thighs raised and spread: what the pelvis holds (the skin on the mid plane, the pelvic detail beside it) turns
 //     with no thigh and stays where it was, the buttocks keep their flesh (no skin of theirs nearer the hip than KEPT)
-//     and are drawn apart (the skin beside the mid plane behind the vulva goes at least PARTED sideways, that beside
-//     the vulva at most DRAWN), no edge of the mesh round the hips is folded shut that was not (FOLD), and skin
+//     and a pad under each seat bone (the cleft's floor lies at least RECESS above them), the vulva is drawn open by at
+//     most DRAWN to a side, no edge of the mesh round the hips is folded shut that was not (FOLD), and skin
 //     that hardly goes with a thigh (the trunk) moves by no more than its share of the thigh's way;
 //   - the leg let go is withLegPose's own body, bit for bit (level 0), with the figure's shift and lift.
 //   node tools/check-leg-pose.mjs
@@ -39,10 +39,11 @@ import { inside, armsAside } from '../src/reach.js';
 // every stance); CARRIED: an edge's length from the knee down, the hip alone turned (the rounding of
 // the shares leaves a few vertices of the foot two thousandths short of the whole turn: 2.6 mm at the toes); KEPT: the
 // buttock's skin from the hip with both thighs raised (10 to 11 cm behind the hip as it stands; moved by its share of
-// the thigh's way alone it came within 6.1 cm, the buttocks' undersides above the crotch); PARTED, DRAWN: m to a side
-// (the rig's own shares part the buttocks by 2 to 11 mm and draw the vulva 21 to 35 mm open); FOLD: edges (the rig's
+// the thigh's way alone it came within 6.1 cm, the buttocks' undersides above the crotch); RECESS: the cleft's floor above the
+// lowest skin under the seat bones (without the seat bones in the way: half a centimetre, a groove in a flat plate);
+// DRAWN: m to a side (the rig's own shares draw the vulva 21 to 35 mm open); FOLD: edges (the rig's
 // own shares: 51 to 83 in a stance)
-const READ = .05, JUMP = STEP + .005, INTO = .001, PLANT = .0005, OVER = [.025, .065], FLOOR = 1e-4, HANG = .1, CARRIED = 4e-3, KEPT = .075, PARTED = .006, DRAWN = .015, FOLD = 12;
+const READ = .05, JUMP = STEP + .005, INTO = .001, PLANT = .0005, OVER = [.025, .065], FLOOR = 1e-4, HANG = .1, CARRIED = 4e-3, KEPT = .075, RECESS = .015, DRAWN = .015, FOLD = 12;
 const read = name => JSON.parse(readFileSync(new URL('../public/' + name, import.meta.url)));
 const H0 = prepareHuman(read('body.json')), rig = H0.legRig(), arm = H0.armRig();
 const STANCES = ['natural', 'sway', 'wide', 'tiptoe', 'cross', 'stride'];
@@ -155,13 +156,17 @@ for (const st of STANCES) {
     }
     // sideways from the mid plane (as the natural stance has the skin): beside it behind the vulva, under the hip (the
     // buttocks' inner faces at the anus' height), and the pelvic detail from the vulva forward
-    const hip0 = N.landmarks.leftHip.position, ac = F.L.across; let open = Infinity, most = 0;
+    // (the cleft's floor: what the pelvis holds 2.5 to 6 cm behind the hips, under them; the pads: the legs' skin 2 to 9 cm
+    // off the mid plane that lies 1 to 6 cm behind the hips as posed)
+    const hip0 = N.landmarks.leftHip.position, ac = F.L.across; let floor = Infinity, pad = Infinity, most = 0;
     for (let v = 0; v < rig.n0; v++) {
       const o = 3 * v, x = N.base0[o], y = N.base0[o + 1] - hip0[1], z = N.base0[o + 2] - hip0[2], side = Math.sign(x) * ((P[o] - H.base0[o] - d[0]) * ac[0] + (P[o + 1] - H.base0[o + 1] - d[1]) * ac[1] + (P[o + 2] - H.base0[o + 2] - d[2]) * ac[2]);
-      if (Math.abs(x) > .01 && Math.abs(x) < .025 && y < -.055 && y > -.09 && z < -.035 && z > -.07) open = Math.min(open, side);
+      if (Math.abs(x) < (v >= first ? .004 : 1e-3) && y < 0 && z < -.025 && z > -.06) floor = Math.min(floor, P[o + 1] - d[1] - F.L.hip[1]);
+      if (Math.abs(x) > .02 && Math.abs(x) < .09 && (rig.L.aside[v] || rig.R.aside[v]) && !rig.L.shin[v] && !rig.R.shin[v]) { const back = P[o + 2] - d[2] - F.L.hip[2]; if (back < -.01 && back > -.06) pad = Math.min(pad, P[o + 1] - d[1] - F.L.hip[1]); }
       if (v >= first && z > -.005) most = Math.max(most, side);
     }
-    assert.ok(open >= PARTED, `${st}: with both thighs raised and spread, the buttocks' inner skin goes ${mm(open)} mm apart from the mid plane: the cleft stays shut (tools/build-body.mjs: legRigAsset, PART)`);
+    const open = floor - pad;
+    assert.ok(open >= RECESS, `${st}: with both thighs raised and spread, the cleft's floor lies ${mm(open)} mm above the pads under the seat bones: the buttocks' undersides are drawn up level with it, a flat plate with a groove (src/legs.js: swing, SEAT, PAD)`);
     assert.ok(most <= DRAWN, `${st}: with both thighs raised and spread, the vulva is drawn ${mm(most)} mm open to a side (tools/build-body.mjs: legRigAsset, FRONT, REACH)`);
     parted = Math.min(parted, open); drawn = Math.max(drawn, most);
     // edges of the mesh round the hips (not the legs from the knee down) folded shut: their faces more than 120 degrees
@@ -182,7 +187,7 @@ for (const st of STANCES) {
     }
   }
   assert.ok(moved < 1e-6, `with both thighs raised, skin the pelvis holds moves ${mm(moved)} mm`);
-  rows.push(`both thighs raised: ${held.length} vertices the pelvis holds stay (${moved.toExponential(1)} m); the buttocks' skin no nearer the hip than ${mm(near)} mm (${mm(KEPT)}), parted by at least ${mm(parted)} mm a side (${mm(PARTED)}), the vulva drawn at most ${mm(drawn)} mm (${mm(DRAWN)}), at most ${folded} edges folded shut (${FOLD}); skin with under a twentieth of a thigh's way moves at most ${mm(slight)} mm`);
+  rows.push(`both thighs raised: ${held.length} vertices the pelvis holds stay (${moved.toExponential(1)} m); the buttocks' skin no nearer the hip than ${mm(near)} mm (${mm(KEPT)}), the cleft's floor at least ${mm(parted)} mm above the pads (${mm(RECESS)}), the vulva drawn at most ${mm(drawn)} mm (${mm(DRAWN)}), at most ${folded} edges folded shut (${FOLD}); skin with under a twentieth of a thigh's way moves at most ${mm(slight)} mm`);
 }
 
 // ---- drags ------------------------------------------------------------------------------------------------------------
