@@ -16,6 +16,11 @@
 //     figure hanging at its height (the pose's `lift`, raised: 'both'), and a foot led down again stops on the floor;
 //   - the thigh raised with the knee bent: the buttock does not hang lower than HANG under the hip, and the thigh is
 //     no thinner at its root than further on; the hip alone turned, the skin from the knee down keeps its edges;
+//   - both thighs raised and spread: what the pelvis holds (the skin on the mid plane, the pelvic detail beside it) turns
+//     with no thigh and stays where it was, the buttocks keep their flesh (no skin of theirs nearer the hip than KEPT)
+//     and are drawn apart (the skin beside the mid plane behind the vulva goes at least PARTED sideways, that beside
+//     the vulva at most DRAWN), no edge of the mesh round the hips is folded shut that was not (FOLD), and skin
+//     that hardly goes with a thigh (the trunk) moves by no more than its share of the thigh's way;
 //   - the leg let go is withLegPose's own body, bit for bit (level 0), with the figure's shift and lift.
 //   node tools/check-leg-pose.mjs
 import assert from 'node:assert/strict';
@@ -30,10 +35,14 @@ import { inside, armsAside } from '../src/reach.js';
 // standing leg, and where it starts nearer comes no nearer; PLANT: the standing foot's ball on the stage; OVER: the centre
 // of the body from the middle of the standing sole (src/legs.js: ZONE, and half a centimetre); HANG: the raised leg's
 // lowest skin under the hip (turned about the hip by its share, the buttock, 11 cm behind the hip, comes down 10.2 to
-// 11 cm under it; stretched, 6.4 to 8.6 cm in every stance, but 9.6 under the hip the S-shaped stance lifts, where
-// the pelvis itself hangs that low); CARRIED: an edge's length from the knee down, the hip alone turned (the rounding of
-// the shares leaves a few vertices of the foot two thousandths short of the whole turn: 2.6 mm at the toes)
-const READ = .05, JUMP = STEP + .005, INTO = .001, PLANT = .0005, OVER = [.025, .065], FLOOR = 1e-4, HANG = .1, CARRIED = 4e-3;
+// 11 cm under it; spanning from the pelvis to the thigh and kept off the hip by the flesh under it, at most 9.4 cm in
+// every stance); CARRIED: an edge's length from the knee down, the hip alone turned (the rounding of
+// the shares leaves a few vertices of the foot two thousandths short of the whole turn: 2.6 mm at the toes); KEPT: the
+// buttock's skin from the hip with both thighs raised (10 to 11 cm behind the hip as it stands; moved by its share of
+// the thigh's way alone it came within 6.1 cm, the buttocks' undersides above the crotch); PARTED, DRAWN: m to a side
+// (the rig's own shares part the buttocks by 2 to 11 mm and draw the vulva 21 to 35 mm open); FOLD: edges (the rig's
+// own shares: 51 to 83 in a stance)
+const READ = .05, JUMP = STEP + .005, INTO = .001, PLANT = .0005, OVER = [.025, .065], FLOOR = 1e-4, HANG = .1, CARRIED = 4e-3, KEPT = .075, PARTED = .006, DRAWN = .015, FOLD = 12;
 const read = name => JSON.parse(readFileSync(new URL('../public/' + name, import.meta.url)));
 const H0 = prepareHuman(read('body.json')), rig = H0.legRig(), arm = H0.armRig();
 const STANCES = ['natural', 'sway', 'wide', 'tiptoe', 'cross', 'stride'];
@@ -50,7 +59,7 @@ const rows = [];
   for (const part of ['thigh', 'shin', 'foot', 'toes']) { let l = 0, r = 0; for (let v = 0; v < rig.n0; v++) { l += rig.L[part][v]; r += rig.R[part][v]; } assert.ok(Math.abs(l - r) < 1e-3 * l, `${part}: the right leg's shares are not the left one's (${l} / ${r})`); }
   // the page draws a led leg through the pull reaction's leg entries (src/app/figure.js: writeReaction, addLegDrag)
   const R = H0.reaction, entry = new Uint8Array(rig.n0); for (const k of R.legEntries) entry[R.idx[k]] = 1;
-  for (const S of ['L', 'R']) for (const part of ['thigh', 'shin', 'foot', 'toes']) for (let v = 0; v < rig.n0; v++) assert.ok(!rig[S][part][v] || entry[v], `leg ${S}: vertex ${v} turns with the ${part} but the page does not draw it while the leg is led: leave it out of the rig (tools/build-body.mjs: legRigAsset)`);
+  for (const S of ['L', 'R']) for (const part of ['thigh', 'aside', 'shin', 'foot', 'toes']) for (let v = 0; v < rig.n0; v++) assert.ok(!rig[S][part][v] || entry[v], `leg ${S}: vertex ${v} turns with the ${part} but the page does not draw it while the leg is led: leave it out of the rig (tools/build-body.mjs: legRigAsset)`);
   rows.push(`rig: ${rig.L.list.length} vertices a leg, none an arm's, each drawn while the leg is led`);
 }
 
@@ -117,6 +126,63 @@ for (const st of STANCES) {
   }
   assert.ok(bent < CARRIED, `with the hip alone turned, an edge of the skin from the knee down changes by ${mm(bent)} mm: that skin turns with the thigh wholly and is not to be stretched (src/legs.js: swing)`);
   rows.push(`raised thigh: the buttock at most ${mm(deep)} mm under the hip, the root at least ${mm(thin)} mm below the thigh's underside; from the knee down no edge changes by more than ${mm(bent)} mm`);
+}
+
+// ---- both thighs raised: the crotch stays with the pelvis, the buttocks keep their flesh and part --------------------------
+// The hips bent 95 degrees and spread 40, the knees bent 100, in every stance.
+{
+  const J = read('body.json'), first = J.pelvis.firstVertex, faces = J.faces, N0 = H0.base0, held = [];
+  for (let v = 0; v < rig.n0; v++) if (Math.abs(N0[3 * v]) < (v >= first ? .004 : 1e-3)) held.push(v);
+  for (const v of held) assert.ok(!rig.L.aside[v] && !rig.R.aside[v], `vertex ${v} (${v >= first ? 'the pelvic detail' : 'skin'} on the mid plane) goes with a thigh by ${rig.L.aside[v]} / ${rig.R.aside[v]}: the pelvis holds it (tools/build-body.mjs: legRigAsset)`);
+  for (const S of ['L', 'R']) for (let v = 0; v < rig.n0; v++) assert.ok(rig[S].aside[v] >= rig[S].thigh[v], `leg ${S}: vertex ${v} goes less of the thigh's way across the body than of its way in all`);
+  const normal = (X, f) => { const a = 3 * f[0], b = 3 * f[1], c = 3 * f[2], u0 = X[b] - X[a], u1 = X[b + 1] - X[a + 1], u2 = X[b + 2] - X[a + 2], v0 = X[c] - X[a], v1 = X[c + 1] - X[a + 1], v2 = X[c + 2] - X[a + 2], n = [u1 * v2 - u2 * v1, u2 * v0 - u0 * v2, u0 * v1 - u1 * v0], l = Math.hypot(...n) || 1; return n.map(x => x / l); };
+  const shut = (X, f, g) => { const a = normal(X, f), b = normal(X, g); return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < -.5; };
+  const edges = new Map(); faces.forEach((f, k) => f.forEach((a, i) => { const b = f[(i + 1) % f.length], key = a < b ? a * rig.n0 + b : b * rig.n0 + a; if (!edges.has(key)) edges.set(key, []); edges.get(key).push(k); }));
+  let near = Infinity, moved = 0, slight = 0, parted = Infinity, drawn = 0, folded = 0;
+  for (const st of STANCES) {
+    const H = withStance(H0, st), F = legFrames(rig, H), N = H.natural ?? H, up = { flex: 95, abduct: 40, turn: 10, knee: 100 };
+    const P = withLegPose(H, { L: { ...F.L.a, ...up }, R: { ...F.R.a, ...up }, shift: [0, 0] }).base0;
+    let ref = 0; while (rig.L.aside[ref] || rig.R.aside[ref]) ref++;
+    const d = [0, 1, 2].map(c => P[3 * ref + c] - H.base0[3 * ref + c]);
+    for (const v of held) for (let c = 0; c < 3; c++) moved = Math.max(moved, Math.abs(P[3 * v + c] - H.base0[3 * v + c] - d[c]));
+    // skin that hardly goes with a thigh (the trunk, up to the ribs) goes no further than its share of the thigh's way:
+    // under twice its distance from the hip
+    for (let v = 0; v < rig.n0; v++) {
+      const u = rig.L.aside[v] + rig.R.aside[v]; if (!u || u > .05) continue;
+      const o = 3 * v, at = [H.base0[o], H.base0[o + 1], H.base0[o + 2]], went = dist([P[o] - d[0], P[o + 1] - d[1], P[o + 2] - d[2]], at), most = 2 * u * Math.max(dist(at, F.L.hip), dist(at, F.R.hip)) + 1e-6;
+      assert.ok(went <= most, `${st}: with both thighs raised, vertex ${v} (${(1000 * u).toFixed(0)} thousandths of a thigh's way) moves ${mm(went)} mm, more than its share of the thigh's way (${mm(most)} mm): skin was set by what the stance is not (src/legs.js: swing)`);
+      slight = Math.max(slight, went);
+    }
+    // sideways from the mid plane (as the natural stance has the skin): beside it behind the vulva, under the hip (the
+    // buttocks' inner faces at the anus' height), and the pelvic detail from the vulva forward
+    const hip0 = N.landmarks.leftHip.position, ac = F.L.across; let open = Infinity, most = 0;
+    for (let v = 0; v < rig.n0; v++) {
+      const o = 3 * v, x = N.base0[o], y = N.base0[o + 1] - hip0[1], z = N.base0[o + 2] - hip0[2], side = Math.sign(x) * ((P[o] - H.base0[o] - d[0]) * ac[0] + (P[o + 1] - H.base0[o + 1] - d[1]) * ac[1] + (P[o + 2] - H.base0[o + 2] - d[2]) * ac[2]);
+      if (Math.abs(x) > .01 && Math.abs(x) < .025 && y < -.055 && y > -.09 && z < -.035 && z > -.07) open = Math.min(open, side);
+      if (v >= first && z > -.005) most = Math.max(most, side);
+    }
+    assert.ok(open >= PARTED, `${st}: with both thighs raised and spread, the buttocks' inner skin goes ${mm(open)} mm apart from the mid plane: the cleft stays shut (tools/build-body.mjs: legRigAsset, PART)`);
+    assert.ok(most <= DRAWN, `${st}: with both thighs raised and spread, the vulva is drawn ${mm(most)} mm open to a side (tools/build-body.mjs: legRigAsset, FRONT, REACH)`);
+    parted = Math.min(parted, open); drawn = Math.max(drawn, most);
+    // edges of the mesh round the hips (not the legs from the knee down) folded shut: their faces more than 120 degrees
+    // apart, that were not as the stance has them
+    const round = f => f.some(v => Math.abs(N.base0[3 * v]) < .12 && Math.abs(N.base0[3 * v + 1] - hip0[1]) < .14) && f.every(v => !rig.L.shin[v] && !rig.R.shin[v]); let folds = 0;
+    for (const [, pair] of edges) { if (pair.length !== 2) continue; const f = faces[pair[0]], g = faces[pair[1]]; if (round(f) && round(g) && shut(P, f, g) && !shut(H.base0, f, g)) folds++; }
+    assert.ok(folds <= FOLD, `${st}: with both thighs raised, ${folds} edges round the hips are folded shut: the skin between the pelvis and a thigh lies over itself (tools/build-body.mjs: legRigAsset; src/legs.js: swing)`);
+    folded = Math.max(folded, folds);
+    for (const S of ['L', 'R']) {
+      const W = rig[S], hip0 = N.landmarks[S === 'L' ? 'leftHip' : 'rightHip'].position, hip = F[S].hip.map((x, c) => x + d[c]);
+      for (const v of W.list) {
+        if (W.thigh[v] === 1 || W.shin[v]) continue;
+        const o = 3 * v, r0 = dist([N.base0[o], N.base0[o + 1], N.base0[o + 2]], hip0); if (r0 < .1 || N.base0[o + 2] > hip0[2] - .02) continue;
+        const r = dist([P[o], P[o + 1], P[o + 2]], hip);
+        assert.ok(r > KEPT, `${st}: with both thighs raised, skin of the ${S} buttock (vertex ${v}, ${mm(r0)} mm from the hip as it stands) lies ${mm(r)} mm from the hip: the flesh round the joint was cut through (src/legs.js: swing)`);
+        near = Math.min(near, r);
+      }
+    }
+  }
+  assert.ok(moved < 1e-6, `with both thighs raised, skin the pelvis holds moves ${mm(moved)} mm`);
+  rows.push(`both thighs raised: ${held.length} vertices the pelvis holds stay (${moved.toExponential(1)} m); the buttocks' skin no nearer the hip than ${mm(near)} mm (${mm(KEPT)}), parted by at least ${mm(parted)} mm a side (${mm(PARTED)}), the vulva drawn at most ${mm(drawn)} mm (${mm(DRAWN)}), at most ${folded} edges folded shut (${FOLD}); skin with under a twentieth of a thigh's way moves at most ${mm(slight)} mm`);
 }
 
 // ---- drags ------------------------------------------------------------------------------------------------------------

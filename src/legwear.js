@@ -274,6 +274,39 @@ function fineEdges(faces){
   for(const f of faces)for(let k=0;k<f.length;k++){const a=f[k],b=f[(k+1)%f.length],key=a<b?a*4194304+b:b*4194304+a;if(!seen.has(key)){seen.add(key);out.push(a,b);}}
   return Uint32Array.from(out);
 }
+// Fabric that stood clear of the skin it was fitted over (the gusset between the thighs, over the cleft) hangs, once
+// carried with that skin, where the skin went: under a crotch the thighs have left it sags as a bag, a centimetre and
+// more below the skin. Drawn taut: a vertex of such fabric that stands out beyond the mean of its neighbours comes
+// in to it along its skin's normal, never nearer its skin than `clear`, over and over until none does (to 0.05 mm,
+// TAUT passes at most): the fabric spans from where it lies on the skin to where it lies on it again.
+// slackOf: those vertices as fitted (more than SLACK over their skin) with their neighbours.
+// lazy: by its own skin vertex alone, as carry; no cloth solve, and a torn garment keeps the neighbours it was fitted with.
+const SLACK=.004;
+function slackOf(P,seed,S,N,pairs){
+  const n=seed.length,on=new Uint8Array(n),count=new Uint32Array(n+1);let any=false;
+  for(let i=0,o=0;i<n;i++,o+=3){const j=3*seed[i];if((P[o]-S[j])*N[j]+(P[o+1]-S[j+1])*N[j+1]+(P[o+2]-S[j+2])*N[j+2]>SLACK){on[i]=1;any=true;}}
+  if(!any)return null;
+  for(let e=0;e<pairs.length;e+=2){if(on[pairs[e]])count[pairs[e]+1]++;if(on[pairs[e+1]])count[pairs[e+1]+1]++;}
+  for(let i=0;i<n;i++)count[i+1]+=count[i];
+  const near=new Uint32Array(count[n]),at=count.slice(0,n),list=[];
+  for(let e=0;e<pairs.length;e+=2){const a=pairs[e],b=pairs[e+1];if(on[a])near[at[a]++]=b;if(on[b])near[at[b]++]=a;}
+  for(let i=0;i<n;i++)if(on[i])list.push(i);
+  return {list:Uint32Array.from(list),start:count,near};
+}
+// even: such fabric goes with the fabric round it, not with the skin under it: its way from `from` (as fitted) to P
+// (as carried) is evened out over its neighbours, EVEN passes (the rim, fabric on the skin, goes as carried), and it
+// lies no nearer its own skin vertex (S, N: as drawn) than `clear`.
+const EVEN=24;
+function even(P,from,slack,seed,S,N,clear){
+  const {list,start,near}=slack;
+  for(let pass=0;pass<EVEN;pass++)for(let q=0;q<list.length;q++){
+    const i=list[q],o=3*i,a=start[i],b=start[i+1];if(a===b)continue;
+    let mx=0,my=0,mz=0;for(let k=a;k<b;k++){const m=3*near[k];mx+=P[m]-from[m];my+=P[m+1]-from[m+1];mz+=P[m+2]-from[m+2];}
+    const c=b-a,j=3*seed[i],nx=N[j],ny=N[j+1],nz=N[j+2];let x=from[o]+mx/c,y=from[o+1]+my/c,z=from[o+2]+mz/c;
+    const gap=(x-S[j])*nx+(y-S[j+1])*ny+(z-S[j+2])*nz;if(gap<clear){x+=(clear-gap)*nx;y+=(clear-gap)*ny;z+=(clear-gap)*nz;}
+    P[o]=x;P[o+1]=y;P[o+2]=z;
+  }
+}
 export class Legwear {
   // stood: the body as it stood before its leg pose (figure.js: {shape, skin, normals, H}; fitPattern), or null
   constructor(asset,shape,H,skin,normals,stood=null) {
@@ -400,10 +433,14 @@ export class Legwear {
     // twice: in a deep crease (the groin of a leg turned in under the pelvis) the first push out from one side can
     // leave the vertex nearer the other side, under its skin; the second pass sees that side
     nearestSeeds(this.H,this.skin,fineRest,fineSeed);this.correctSkin(fineRest,fineSeed,this.all);this.correctSkin(fineRest,fineSeed,this.all);this.joinSeams(fineRest,CLOSED);
+    this.slack=slackOf(fineRest,fineSeed,this.skin,this.skinNormals,this.edgesOfFine());const hung=stood&&this.slack?fineRest.slice():null;
     if(stood){
       this.skin=posed;this.skinNormals=posedNormals;
       const E=edgePair(this.H);carry(rest,seed,stood.skin,stood.normals,posed,posedNormals,null,rest,E);
       for(const P of [draft,fineRest])carry(P,fineSeed,stood.skin,stood.normals,posed,posedNormals,null,P,E);
+      // ... and off the skin it has come to lie over (the nearest now, not the one it was fitted over) by what it stood
+      // off its own at least: nearer, the vulva's folds stand through between its vertices
+      if(hung){even(fineRest,hung,this.slack,fineSeed,posed,posedNormals,this.clear());const over=fineSeed.slice();for(let pass=0;pass<3;pass++)this.correctSkin(fineRest,over,this.slack.list,null,SLACK);}
     }
     return {rest,seed,draft,fineRest,fineSeed};
   }
@@ -468,9 +505,15 @@ export class Legwear {
     if(this.hose)this.cuffRevision=(this.cuffRevision??0)+1;
     if(this.runs)this.runs.reindex(this);
   }
-  correctSkin(P,seeds,vertices,followers) {
+  // how far over its skin the fabric lies at least
+  clear() {return this.hose?.0015:this.briefs?.0021:.004;}
+  edgesOfFine() {
+    if(this.fineEdges?.faces!==this.fine.faces)this.fineEdges={faces:this.fine.faces,pairs:fineEdges(this.fine.faces)};
+    return this.fineEdges.pairs;
+  }
+  correctSkin(P,seeds,vertices,followers,clear=this.clear()) {
     const reference=this.cuffPressure&&(P===this.rest||P===this.fineRest);
-    const skin=reference?this.cuffPressure.base:this.skin,N=reference?this.cuffPressure.healthyNormals:this.skinNormals,H=this.H,clear=this.hose?.0015:this.briefs?.0021:.004;
+    const skin=reference?this.cuffPressure.base:this.skin,N=reference?this.cuffPressure.healthyNormals:this.skinNormals,H=this.H;
     for(const i of vertices){
       const o=3*i,x=P[o],y=P[o+1],z=P[o+2],v=seeds[i]=closestSkinVertex(H,skin,x,y,z,seeds[i]),j=3*v;
       const nx=N[j],ny=N[j+1],nz=N[j+2],gap=(x-skin[j])*nx+(y-skin[j+1])*ny+(z-skin[j+2])*nz;
@@ -965,11 +1008,14 @@ export class Legwear {
   }
   redraw() {if(this.drawn)this.drawSurface(this.drawn,true);}
   // Each fine vertex carried with the skin vertex it lies on, to where that skin is drawn (carry).
-  bend(P,{D3,R3,NR3,mask,hand},only=null) {
+  bend(P,{D3,R3,NR3,mask,hand,taut},only=null) {
     if(this.bent?.length!==P.length)this.bent=new Float32Array(P.length);
     const out=this.bent,seed=this.fineSeed;
     // only: the fine vertices to bend again (drawSurface), the others kept from the last draw
     carry(P,seed,this.skin,this.skinNormals,R3,NR3,mask,out,edgePair(this.H),only);
+    // a leg led (figure.js): the fabric that stood clear of the skin is drawn taut over it as it is drawn, as fitPattern
+    // leaves it once the leg is let go
+    if(taut&&this.slack&&P.length===3*seed.length)even(out,P,this.slack,seed,R3,NR3,this.clear());
     // A hand holding the tissue under the fabric (figure.js): the skin leaves 1.4 mm under the glove. The fabric
     // that stands into the glove comes down its own skin's normal to HELD over that skin, and the fabric around
     // follows by 0.6 a ring, as cloth drapes over a fingertip: nearer its skin, never along it (pushed out of the
@@ -994,8 +1040,7 @@ export class Legwear {
           const s=seed[i];
           over[i]=mask[s]&&(probe[o]!==out[o]||probe[o+1]!==out[o+1]||probe[o+2]!==out[o+2])?1:0;if(over[i])own.push(i);
         }
-        if(this.fineEdges?.faces!==this.fine.faces)this.fineEdges={faces:this.fine.faces,pairs:fineEdges(this.fine.faces)};
-        const E=this.fineEdges.pairs;
+        const E=this.edgesOfFine();
         for(let ring=0;ring<4;ring++){
           overNext.set(over);
           for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];overNext[a]=Math.max(overNext[a],over[b]-.25);overNext[b]=Math.max(overNext[b],over[a]-.25);}

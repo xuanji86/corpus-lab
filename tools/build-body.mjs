@@ -1044,21 +1044,61 @@ function armRigAsset() {
 }
 // ---- the legs' rig, for the page (src/legs.js) -----------------------------------------------------------
 // The page poses a leg on the body as it stands (any stance): it needs, per side, the share of every level-0 vertex
-// that turns with the thigh, the shin, the foot and the toes (each with everything below it; `carried`, so the grafted
-// pelvic detail has its share too). The joints are the hip, knee and ankle landmarks, which every stance carries.
-//   {L, R: {thigh, shin, foot, toes: {idx: vertex gaps, w: shares × 1000}}}
+// that turns with the thigh, the shin, the foot and the toes (each with everything below it; `carried`: the rig's own
+// shares). The joints are the hip, knee and ankle landmarks, which every stance carries.
+//   {L, R: {thigh, aside, shin, foot, toes: {idx: vertex gaps, w: shares × 1000}}}
+// The thigh's share is the rig's, faded out toward what the pelvis holds: the skin on the body's mid plane (and the
+// pelvic detail within MID of it) turns with no thigh. (The donor rig gives the mid line a tenth of each thigh and
+// the skin beside the vulva most of one: with both thighs raised the crotch went 2 cm forward, the vulva was drawn
+// open and stood out of the thighs' roots.) The share fades in over REACH (m) from there where the rig gives little of
+// the thigh, over ROOT where it gives all of it: the buttock and the groin span from the pelvis to the thigh, the
+// thigh itself is whole a hand's width from the crotch. (Faded over 13 cm, the inner half of each buttock stayed
+// behind as a lobe of its own between the legs, and the thigh's inner face lay as a flat sheet from the crotch on.)
+// aside: what the skin goes of the thigh's way across the body, beyond that share (src/legs.js: swing). Thighs
+// raised and spread draw the buttocks apart: the cleft opens below the tailbone, the perineum and the anus lie
+// between them. Forward the skin there hardly goes (it is the pelvis'), sideways it goes PART of the thigh's way
+// from WALL (m) off the mid plane on, on its own side, from RISE (m) above the hip down (rising over 5 cm: the cleft
+// stays shut over the sacrum), behind the vulva (FRONT of that beside it and before it: the vulva is drawn open only
+// slightly).
+// Both shares are then evened out over the mesh round the hips (EVEN passes of each vertex toward the mean of its
+// neighbours, between BAND (m) of the hip's height, what the pelvis holds kept): the groin's fold is a round one.
+const REACH=.08, ROOT=.05, MID=.004, PART=.5, WALL=.008, RISE=.03, FRONT=.1, EVEN=5, BAND=[-.14,.12];
 function legRigAsset() {
   const packed=w=>{const idx=[],out=[];let last=0;w.forEach((x,i)=>{const s=Math.round(x*1000);if(s){idx.push(i-last);last=i;out.push(s);}});return {idx,w:out};};
-  const sides={};
+  const rest=fields.standard.rest, n=P.length, hip=baseline.landmarks.leftHip.position, held=[], on=new Uint8Array(n);
+  for(let i=0;i<n;i++)if(i>=pelvis.start?Math.abs(rest[3*i])<MID:i<nSkin&&Math.abs(rest[3*i])<1e-3){held.push(i);on[i]=1;}
+  const from=i=>{let best=Infinity;for(const a of held)best=Math.min(best,(rest[3*i]-rest[3*a])**2+(rest[3*i+1]-rest[3*a+1])**2+(rest[3*i+2]-rest[3*a+2])**2);return Math.sqrt(best);};
+  // (a closed, consistently wound mesh: every neighbour once)
+  const ring=Array.from({length:n},()=>[]);for(const f of faces)f.forEach((a,k)=>ring[a].push(f[(k+1)%f.length]));
+  const even=w=>{
+    for(let pass=0;pass<EVEN;pass++){
+      const next=w.slice();
+      for(let i=0;i<n;i++){
+        const y=rest[3*i+1]-hip[1];if(on[i]||y<=BAND[0]||y>=BAND[1]||!ring[i].length)continue;
+        let mean=0;for(const b of ring[i])mean+=w[b];
+        next[i]=w[i]+Math.min(1,(y-BAND[0])/.03,(BAND[1]-y)/.03)*(mean/ring[i].length-w[i]);
+      }
+      w=next;
+    }
+    return w;
+  };
+  // The page draws a led leg through the pull reaction's support (src/app/figure.js: writeReaction), whose leg entries
+  // are the left leg's and their mirror images: a vertex only this side's bones carry (a few on the right, by a
+  // thousandth or two) is left out of the rig, or the leg would be drawn without it until it is let go.
+  const drawn=i=>[i,reaction.mirror[i]].some(j=>Math.round(legShare[j]*1000)||Math.round(footShare[j]*1000));
+  const kept=w=>Float64Array.from(w,(x,i)=>drawn(i)?x:0);
+  const donor={L:kept(carried('upperleg01.L')),R:kept(carried('upperleg01.R'))}, sides={};
   for(const S of ['L','R']){
-    const t=weightOf([1,2,3,4,5].flatMap(k=>rig.chain(`toe${k}-1.${S}`))), toes=new Float64Array(P.length);
+    const t=weightOf([1,2,3,4,5].flatMap(k=>rig.chain(`toe${k}-1.${S}`))), toes=new Float64Array(n), side=S==='L'?1:-1;
     for(const [source,i] of remap)if(rig.total[source]>0)toes[i]=Math.min(1,t[source]/rig.total[source]);
-    // The page draws a led leg through the pull reaction's support (src/app/figure.js: writeReaction), whose leg entries
-    // are the left leg's and their mirror images: a vertex only this side's bones carry (a few on the right, by a
-    // thousandth or two) is left out of the rig, or the leg would be drawn without it until it is let go.
-    const drawn=i=>[i,reaction.mirror[i]].some(j=>Math.round(legShare[j]*1000)||Math.round(footShare[j]*1000));
-    const kept=w=>w.map((x,i)=>drawn(i)?x:0);
-    sides[S]={thigh:packed(kept(carried('upperleg01.'+S))),shin:packed(kept(carried('lowerleg01.'+S))),foot:packed(kept(carried('foot.'+S))),toes:packed(kept(toes))};
+    const thigh=donor[S].map((x,i)=>x?x*smoothstep(0,REACH+(ROOT-REACH)*x,from(i)):0);
+    const aside=thigh.map((u,i)=>{
+      const x=side*rest[3*i];if(x<=0||on[i]||!(donor.L[i]+donor.R[i]))return u;
+      const low=smoothstep(0,.05,hip[1]+RISE-rest[3*i+1]), back=1-(1-FRONT)*smoothstep(0,.025,rest[3*i+2]-hip[2]+.03);
+      return Math.max(u,PART*low*back*smoothstep(0,WALL,x)*Math.min(1,(donor.L[i]+donor.R[i])/.05));
+    });
+    const turns=kept(even(thigh)), across=kept(even(aside));
+    sides[S]={thigh:packed(turns),aside:packed(across.map((x,i)=>x-turns[i])),shin:packed(kept(carried('lowerleg01.'+S))),foot:packed(kept(carried('foot.'+S))),toes:packed(kept(toes))};
   }
   return sides;
 }

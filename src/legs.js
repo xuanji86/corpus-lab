@@ -95,8 +95,10 @@ export function legRig(asset, n0, faces) {
   const side = S => {
     const out = { S, s: S === 'L' ? 1 : -1 };
     for (const k of PARTS) { const w = out[k] = new Float32Array(n0); let v = 0; asset[S][k].idx.forEach((g, j) => { v += g; w[v] = asset[S][k].w[j] / 1000; }); }
+    // aside: the share of the thigh's way across the body (swing), the thigh's own and what the rig adds to it
+    out.aside = out.thigh.slice(); if (asset[S].aside) { let v = 0; asset[S].aside.idx.forEach((g, j) => { v += g; out.aside[v] += asset[S].aside.w[j] / 1000; }); }
     const pick = f => { const l = []; for (let v = 0; v < n0; v++) if (f(v)) l.push(v); return Uint32Array.from(l); };
-    out.list = pick(v => out.thigh[v] > 0);
+    out.list = pick(v => out.thigh[v] > 0 || out.aside[v] > 0);
     out.cores = { thigh: pick(v => out.thigh[v] === 1 && !out.shin[v]), shin: pick(v => out.shin[v] === 1 && !out.foot[v]), foot: pick(v => out.foot[v] === 1 && !out.toes[v]), toes: pick(v => out.toes[v] === 1) };
     out.ball = pick(v => out.toes[v] > .25 && out.toes[v] < .75);
     out.sole = pick(v => out.foot[v] >= .5);
@@ -144,7 +146,7 @@ export function legFrames(rig, H) {
     const W = rig[S], s = W.s;
     let R = rig.rests.get(N)?.[S]; if (!R) { const both = rig.rests.get(N) ?? {}; both[S] = R = restLeg(W, N); rig.rests.set(N, both); }
     const L = H.landmarks, [h, k, a] = MARKS[S], posed = N !== H, turnOf = part => posed ? fit(N.base0, H.base0, W.cores[part]) : ID();
-    const f = { W, R, s, hip: L[h].position.slice(), knee: L[k].position.slice(), ankle: L[a].position.slice(), Rt: turnOf('thigh'), Rs: turnOf('shin'), Rf: turnOf('foot'), Ro: turnOf('toes'), a: {} };
+    const f = { W, R, s, across: unit(sub(L.leftHip.position, L.rightHip.position)), hip: L[h].position.slice(), knee: L[k].position.slice(), ankle: L[a].position.slice(), Rt: turnOf('thigh'), Rs: turnOf('shin'), Rf: turnOf('foot'), Ro: turnOf('toes'), a: {} };
     f.toe = add(f.ankle, apply(f.Rf, sub(R.toe, R.ankle)));
     thighAngles(R, s, f.Rt, f.a);
     f.a.knee = twistAbout(mul(tr(f.Rt, M1), f.Rs, M2), R.hinge) / deg;
@@ -167,12 +169,13 @@ export function legFrames(rig, H) {
 }
 const turnPoint = (p, c, m) => { const v = apply(m, sub(p, c)); return add(c, v); };
 // One leg (frame f) from the stance to angles a: P (flat level-0 points, the stance's) turned in place over `list` (the
-// leg's vertices; an empty list poses the joints only). Returns { knee, ankle, toe, Rs, Rf } as posed.
+// leg's vertices; an empty list poses the joints only). Returns { knee, ankle, toe, Rs, Rf } as posed and D, the thigh's
+// turn from the stance.
 export function poseLeg(P, f, a, list = f.W.list) {
   const { W, R, s, hip } = f;
   // the thigh: what its turn lacks
   const D = mul(thighTurn(R, s, a, M4), tr(f.Rt0, M1), new Float64Array(9));
-  let ang = axisAngle(D, AX); swing(P, list, hip, AX, ang, W.thigh, cross(AX, unit(sub(f.knee, hip))), f.whole, W.shin);
+  const total = axisAngle(mul(D, f.Rt, M1), AX), turned = { ang: total, at: apply(f.Rt, AX) }; let ang = axisAngle(D, AX); swing(P, list, hip, AX, ang, W.thigh, turned, f.whole, W.shin, W.aside, f.across);
   let knee = turnPoint(f.knee, hip, D), ankle = turnPoint(f.ankle, hip, D), toe = turnPoint(f.toe, hip, D);
   // the knee, about its hinge as the thigh carries it
   const h = unit(apply(mul(D, f.Rt, M1), R.hinge)), dk = (a.knee - f.a.knee) * deg, K = about(h, dk, new Float64Array(9));
@@ -184,32 +187,50 @@ export function poseLeg(P, f, a, list = f.W.list) {
   // the toes, about the foot's left-right line through the ball
   const Rf = mul(Df, mul(K, mul(D, f.Rf, M1), M2), new Float64Array(9)), t = unit(apply(Rf, X));
   turn(P, list, toe, t, -(a.toes - f.a.toes) * deg, W.toes);
-  return { knee, ankle, toe, Rs, Rf };
+  return { knee, ankle, toe, Rs, Rf, D };
 }
-// The thigh's turn about the hip: every point in `list` turned by ang * w[i] about `axis` through `pivot` (src/pose.js:
-// turn), but for the skin on the outside of the bend that turns only in part (the buttock when the thigh comes
-// forward, the groin when it goes back or out). Turned by its share of the angle, that skin swings out about the hip
-// (the buttock of a thigh raised level hangs centimetres under the thigh, a fold between them); it is stretched
-// instead: moved by its share of the way the point that turns wholly goes (whole: that point from the hip, as the
-// stance has it, 3 a vertex). The build's stances bend the hip the same way (the rig's blend of the pelvis' and the
+// The turn from one of a thigh's turns to another (poseLeg's D): { axis, ang (radians) }.
+export function turnBetween(from, to) { const axis = [0, 0, 0], ang = axisAngle(mul(to, tr(from, M1), M2), axis); return { axis, ang }; }
+// The thigh's turn about the hip: every point in `list` that turns with the thigh wholly (w 1) turned by ang about `axis`
+// through `pivot`. Skin that turns only in part spans from the pelvis to the thigh: it is moved by its share of the way
+// the point that turns wholly goes (whole: that point from the hip, as the stance has it, 3 a vertex), a straight
+// line, as taut skin lies. The build's stances bend the hip the same way (the rig's blend of the pelvis' and the
 // thigh's places), so a leg the stance already holds forward ends where one raised from straight does.
-// below: each vertex's share of the shin's turn. What has one is turned, not stretched: it lies past the knee, and the
+// A straight line cuts the corner round the joint: the buttock of a thigh raised level, 11 cm behind the hip, would
+// lie 4 cm nearer it, its underside above the crotch. The flesh round the joint is in the way; stretched over a longer
+// way round, it lies thinner, not gone. The skin comes no nearer the hip than keeps the flesh under it its volume: what
+// lies beyond BONE (m) from the hip keeps its area (the square of the distance) over the way round it is stretched
+// to, 1 + turn * 4w(1 - w) / SPAN times as long (turn: the thigh's whole turn from the natural stance, radians): nothing
+// where the skin does not turn or turns wholly, the most halfway, where the shares change. Where the straight line of
+// that whole turn brings the skin nearer than that, by the part it is too near (of the natural stance's distance: a
+// stance's trunk is bent, and its skin is nearer a hip or further for it) the skin is put out again from the hip.
+// (Turned by its share of the angle instead, the skin keeps its distance: the buttock hangs as a ball under the thigh,
+// and the skin between the thigh and the crotch, which lies a hand's width beside the hip, swings forward as a curtain.)
+// Across the body (`across`: from the right hip to the left, as the stance has them) the skin goes by a share of its
+// own (aside, never less than w): the thighs draw the buttocks apart from the mid line out, where the skin goes
+// hardly any of their way forward (tools/build-body.mjs: legRigAsset).
+// turned: the thigh's whole turn, { ang, at: its axis as the stance's thigh has it }.
+// below: each vertex's share of the shin's turn. What has one is turned by its share: it lies past the knee, and the
 // rounding of the shares leaves a few vertices of the foot a thousandth short of the whole thigh's.
-// lead: the way the thigh's line sets out (axis × line: none for a turn about the line itself, which stays a turn); the
-// outside begins behind the hip and is whole OUTSIDE (m) behind it.
-const OUTSIDE = .04;
-function swing(P, list, pivot, axis, ang, w, lead, whole, below) {
+// lazy: SPAN: the way round the hip the shares change over (a quarter turn: the buttock's), one figure for every vertex.
+const BONE = .05, SPAN = Math.PI / 2;
+function swing(P, list, pivot, axis, ang, w, turned, whole, below, aside, across) {
   if (Math.abs(ang) < 1e-12) return;
-  const [x0, x1, x2] = axis, [p0, p1, p2] = pivot, C = Math.cos(ang), S = Math.sin(ang);
+  const [x0, x1, x2] = axis, [p0, p1, p2] = pivot, C = Math.cos(ang), S = Math.sin(ang), B = BONE * BONE, G = 4 * Math.abs(turned.ang) / SPAN, [b0, b1, b2] = turned.at, far = 1 - Math.cos(turned.ang), [l0, l1, l2] = across;
   for (let k = 0; k < list.length; k++) {
-    const i = list[k], a = ang * w[i]; if (!a) continue;
-    const o = 3 * i, v0 = P[o] - p0, v1 = P[o + 1] - p1, v2 = P[o + 2] - p2, c = Math.cos(a), s = Math.sin(a);
-    const k0 = x1 * v2 - x2 * v1, k1 = x2 * v0 - x0 * v2, k2 = x0 * v1 - x1 * v0, d = x0 * v0 + x1 * v1 + x2 * v2;
-    let q0 = v0 * c + k0 * s + x0 * d * (1 - c), q1 = v1 * c + k1 * s + x1 * d * (1 - c), q2 = v2 * c + k2 * s + x2 * d * (1 - c);
-    const t = w[i] < 1 && !below[i] ? smooth(-(v0 * lead[0] + v1 * lead[1] + v2 * lead[2]) / OUTSIDE) : 0;
-    if (t) {
-      const y0 = whole[o], y1 = whole[o + 1], y2 = whole[o + 2], j0 = x1 * y2 - x2 * y1, j1 = x2 * y0 - x0 * y2, j2 = x0 * y1 - x1 * y0, e = (x0 * y0 + x1 * y1 + x2 * y2) * (1 - C), u = w[i];
-      q0 += t * (v0 + u * (y0 * (C - 1) + j0 * S + x0 * e) - q0); q1 += t * (v1 + u * (y1 * (C - 1) + j1 * S + x1 * e) - q1); q2 += t * (v2 + u * (y2 * (C - 1) + j2 * S + x2 * e) - q2);
+    const i = list[k], u = w[i], more = aside[i] - u; if (!u && !more) continue;
+    const o = 3 * i, v0 = P[o] - p0, v1 = P[o + 1] - p1, v2 = P[o + 2] - p2; let q0, q1, q2;
+    if (u === 1 || below[i]) {
+      const a = ang * u, c = Math.cos(a), s = Math.sin(a), d = (x0 * v0 + x1 * v1 + x2 * v2) * (1 - c);
+      q0 = v0 * c + (x1 * v2 - x2 * v1) * s + x0 * d; q1 = v1 * c + (x2 * v0 - x0 * v2) * s + x1 * d; q2 = v2 * c + (x0 * v1 - x1 * v0) * s + x2 * d;
+    } else {
+      const y0 = whole[o], y1 = whole[o + 1], y2 = whole[o + 2], e = (x0 * y0 + x1 * y1 + x2 * y2) * (1 - C);
+      const d0 = y0 * (C - 1) + (x1 * y2 - x2 * y1) * S + x0 * e, d1 = y1 * (C - 1) + (x2 * y0 - x0 * y2) * S + x1 * e, d2 = y2 * (C - 1) + (x0 * y1 - x1 * y0) * S + x2 * e;
+      q0 = v0 + u * d0; q1 = v1 + u * d1; q2 = v2 + u * d2;
+      // the straight line's distance from the hip, of the natural one (squared): 1 less what the turn takes across its axis
+      const rr = y0 * y0 + y1 * y1 + y2 * y2, along = b0 * y0 + b1 * y1 + b2 * y2, line = 1 - 2 * u * (1 - u) * far * (1 - along * along / rr), least = rr > B ? (B + (rr - B) / (1 + G * u * (1 - u))) / rr : 1;
+      if (line < least) { const f = Math.sqrt(least / line); q0 *= f; q1 *= f; q2 *= f; }
+      if (more) { const t = more * (d0 * l0 + d1 * l1 + d2 * l2); q0 += t * l0; q1 += t * l1; q2 += t * l2; }
     }
     P[o] = p0 + q0; P[o + 1] = p1 + q1; P[o + 2] = p2 + q2;
   }

@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
 import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withLegPose, withArms, restOf, styleOf, layArms, armAngles0, SHAPE_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Reach, armsAside } from '../reach.js';
-import { Legs, LEG_KEYS as LEG_ANGLES, legFrames } from '../legs.js';
+import { Legs, LEG_KEYS as LEG_ANGLES, legFrames, turnBetween } from '../legs.js';
 import { ARM_KEYS, HANGING, limitArm } from '../pose.js';
 import { Legwear } from '../legwear.js';
 import { legOpenings } from '../hosiery-pressure.js';
@@ -767,6 +767,36 @@ function restoreWide() {
   for (const a of [pA, nA]) markSkinRange(a, 3 * w.rows.start, 3 * w.rows.count);
   react.wide = null;
 }
+// The grooves the elastics press into the skin (hosiery-pressure.js) lie along the skin's normals as the body was
+// built. While a leg is led the skin is drawn by its offsets from that body, which carry a groove along without turning
+// it: under a welt on a thigh turned 50 degrees its 2.6 mm would point 2 mm off, and jump there when the leg is let
+// go. Each pressed vertex's groove is turned as its skin turns: by its share of each thigh's turn since the drag began.
+const legShares = new WeakMap();
+function legShares3() {
+  let s = legShares.get(H); if (s) return s;
+  const rig = H.legRig(), up = w0 => { const w1 = new Float32Array(H.n1), w2 = new Float32Array(H.n2), w3 = new Float32Array(H.n3); applyRows(H.S1, w0, w1, 1); applyRows(H.S2, w1, w2, 1); applyRows(H.S3, w2, w3, 1); return w3; };
+  legShares.set(H, s = [up(rig.L.thigh), up(rig.R.thigh)]);
+  return s;
+}
+function turnPressed(R3, mask3) {
+  const d = legDrag; if (!d?.drawn) return;
+  const turns = ['L', 'R'].map(S => turnBetween(d.turn0[S], d.legs.J[S].D)); if (!turns.some(t => Math.abs(t.ang) > 1e-9)) return;
+  const shares = legShares3();
+  for (const layer of legwear.values()) {
+    const pr = layer.cuffPressure; if (!pr?.affected?.length) continue;
+    const N = pr.healthyNormals, own = pr.own;
+    for (const v of pr.affected) {
+      const e = own[v]; if (!e || !mask3[v]) continue;
+      const o = 3 * v, x0 = N[o] * e, y0 = N[o + 1] * e, z0 = N[o + 2] * e; let x = x0, y = y0, z = z0;
+      for (let k = 0; k < 2; k++) {
+        const a = turns[k].ang * shares[k][v]; if (!a) continue;
+        const [n0, n1, n2] = turns[k].axis, c = Math.cos(a), sn = Math.sin(a), dot = (n0 * x + n1 * y + n2 * z) * (1 - c);
+        const rx = x * c + (n1 * z - n2 * y) * sn + n0 * dot, ry = y * c + (n2 * x - n0 * z) * sn + n1 * dot, rz = z * c + (n0 * y - n1 * x) * sn + n2 * dot; x = rx; y = ry; z = rz;
+      }
+      R3[o] += x - x0; R3[o + 1] += y - y0; R3[o + 2] += z - z0;
+    }
+  }
+}
 function writeReaction(lower, tissue, legs = false) {
   const R = H.reaction, pose = react.pose ?? (lowState.on || legDrag ? ZERO_POSE : null), pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
   if (!pose || !R) {
@@ -824,6 +854,7 @@ function writeReaction(lower, tissue, legs = false) {
     for (const v of wide.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
     for (const v of wide.list) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
   } else restoreWide();
+  turnPressed(R3, wide ? wide.mask3 : R.mask3);
   if (lowState.on && low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
   accumulateNormals(H.faces3, R.faces, R3, NR3, R.normalVerts);
   for (const v of R.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
@@ -850,7 +881,7 @@ function writeReaction(lower, tissue, legs = false) {
   proxyLegs(W, l1);
   followLegs(H, D0);
   react.normalVerts = R.normalVerts; react.rows = R.rows; react.armRows = R.armRows; react.written = true; react.version++;
-  react.warp = { D3, R3, NR3, mask: wide ? wide.mask3 : R.mask3, version: react.version, hand: handOnLegs() };
+  react.warp = { D3, R3, NR3, mask: wide ? wide.mask3 : R.mask3, version: react.version, hand: handOnLegs(), taut: Boolean(legDrag) };
   for (const layer of legwear.values()) layer.warp = react.warp;
   return true;
 }
@@ -1175,7 +1206,7 @@ export function beginLegDrag(side, which) {
   // (the weight is taken with the arms as asked for: one led aside by a leg would move it, and so the leg that led it)
   const stood = H.legBase ?? H.armsDown ?? H, asked = aside ? withArms(H.armsDown, params.arms).base0 : H.base0, legs = new Legs(rig, stood, params.legPose ?? null, asked);
   const joint = legs.take(side)[which], lay = asked.slice();
-  legDrag = { side, which, legs, lay, stood, off: new Float32Array(3 * H.n0), lists: [rig.L.list, rig.R.list], from: JSON.stringify(legs.pose()), world: null, last: null, still: false, raised: H.raised ?? null,
+  legDrag = { side, which, legs, lay, stood, turn0: { L: legs.J.L.D.slice(), R: legs.J.R.D.slice() }, off: new Float32Array(3 * H.n0), lists: [rig.L.list, rig.R.list], from: JSON.stringify(legs.pose()), world: null, last: null, still: false, raised: H.raised ?? null,
     shift0: stood.poseShift ?? 0, shiftX: H.poseShift ?? 0, shiftZ: H.poseShiftZ ?? 0, lift: H.poseLift ?? 0 };
   proxyGeo.computeBoundingSphere();
   const sphere = proxyGeo.boundingSphere, f = legs.F[side], hip = new THREE.Vector3(...f.hip);

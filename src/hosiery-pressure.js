@@ -205,7 +205,9 @@ export class BriefPressure {
   constructor(layer,base) {
     this.layer=layer;this.base=base;this.healthyNormals=layer.skinNormals.slice();
     this.coarseOffset=new Float32Array(layer.rest.length);this.coarseRest=layer.rest.slice();this.fineRest=layer.fineRest.slice();
-    const G=layer.asset,n=G.n,P=layer.worn,donor=fitGarment(G,layer.H.standard.base0),{legs}=weights(layer.H);
+    // with a leg pose the elastic and the skin are read on the body as it stood (Legwear.asStood), as a stocking's welt
+    // is: the groove stays on the skin it pressed and as deep, wherever the leg is put
+    const G=layer.asset,n=G.n,N=this.healthyNormals,P=layer.asStood(layer.worn,layer.wornSeed,base,N),at=layer.stood?.skin??base,donor=fitGarment(G,layer.H.standard.base0),{legs}=weights(layer.H);
     this.mask=legs.map(w=>smooth((Math.abs(w)-.08)/.32));
     const joined=new Set(),uses=new Map(),key=(a,b)=>Math.min(a,b)*n+Math.max(a,b),inward=new Map();
     for(const [a,b] of layer.seams.flatMap(s=>s.pairs)){joined.add(a);joined.add(b);}
@@ -264,12 +266,12 @@ export class BriefPressure {
       return near<reach*reach?{t:u/HEM,side}:null;
     };
     this.points=[];
-    for(let i=0;i<this.mask.length;i++){const q=this.mask[i]&&across(base[3*i],base[3*i+1],base[3*i+2]);if(q)this.points.push({i,...q});}
+    for(let i=0;i<this.mask.length;i++){const q=this.mask[i]&&across(at[3*i],at[3*i+1],at[3*i+2]);if(q)this.points.push({i,...q});}
     // a cell of fabric spans more than one skin vertex across the groove's steep walls: near the elastic
     // the fabric sinks only as far as the least pressed skin within two rings of the vertex it lies on
     const {faces3,vf3}=layer.H,ring=v=>{const out=new Set([v]);for(let k=0;k<2;k++)for(const u of [...out])for(let q=vf3.start[u];q<vf3.start[u+1];q++)for(const w of faces3[vf3.list[q]])out.add(w);return Uint32Array.from(out);};
     const cloth=(P,seeds)=>Array.from(seeds,(s,i)=>across(P[3*i],P[3*i+1],P[3*i+2])?ring(s):null);
-    this.coarse=cloth(layer.worn,layer.restSeed);this.fine=cloth(layer.fineWorn,layer.fineWornSeed);
+    this.coarse=cloth(P,layer.restSeed);this.fine=cloth(layer.asStood(layer.fineWorn,layer.fineWornSeed,base,N),layer.fineWornSeed);
     this.affected=new Uint32Array(0);this.own=new Float32Array(base.length/3);
   }
   apply(P,base) {
