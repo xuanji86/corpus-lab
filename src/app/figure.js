@@ -4,7 +4,7 @@
 // the exported operations. Never touches the DOM; panel-visible changes go out through notify().
 import * as THREE from 'three';
 import { US_CUPS, bandInches, cupIndexFromInches } from '../cup-size.js';
-import { loadHuman, loadBodyStyle, withBand, withLegs, withStance, withLegPose, withArms, restOf, styleOf, layArms, armAngles0, SHAPE_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
+import { lipsOpen, hiddenSkin, loadHuman, loadBodyStyle, withBand, withLegs, withStance, withLegPose, withArms, restOf, styleOf, layArms, armAngles0, SHAPE_KEYS, buildBody, lowerBody, accumulateNormals, reactionOffsets, SHAPES, CUPS, FLOOR_Y, reach, smooth } from '../human.js';
 import { Reach, armsAside } from '../reach.js';
 import { Legs, LEG_KEYS as LEG_ANGLES, legFrames, turnBetween } from '../legs.js';
 import { ARM_KEYS, HANGING, limitArm } from '../pose.js';
@@ -19,6 +19,7 @@ import { Bra, RadiusMap, followLegs } from '../bra.js';
 import { makeSkinMaterial, setSkinBody, setSkinTone } from '../skin.js';
 import { BraView } from '../braView.js';
 import { measureStrain } from '../strain.js';
+import { closeLips, lipOpen } from '../lips.js';
 import { softboxShadow } from '../studio-shadow.js';
 import { Reflex } from './reflex.js';
 import { renderer, scene, surfaces, key, body, renderTarget, invalidate, notify, fitStageTo } from './stage.js';
@@ -68,6 +69,7 @@ skinGeo.setIndex(new THREE.BufferAttribute(H.render.index, 1));
 skinGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * NR), 3).setUsage(THREE.DynamicDrawUsage));
 skinGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(3 * NR), 3).setUsage(THREE.DynamicDrawUsage));
 skinGeo.setAttribute('aFlush', new THREE.BufferAttribute(new Float32Array(NR), 1).setUsage(THREE.DynamicDrawUsage));
+skinGeo.setAttribute('aShut', new THREE.BufferAttribute(new Float32Array(NR), 1).setUsage(THREE.DynamicDrawUsage));
 skinGeo.setAttribute('aStrain', new THREE.BufferAttribute(new Float32Array(NR), 1).setUsage(THREE.DynamicDrawUsage));
 skinGeo.setAttribute('uv', new THREE.BufferAttribute(H.render.uv, 2));
 skinGeo.setAttribute('aMask', new THREE.BufferAttribute(new Float32Array(2 * NR), 2));
@@ -92,6 +94,10 @@ let restLengths, strainRestDirty = true;
 let live, relief, fullUpload = false; // live: { verts, faces } that change after a rebuild; relief: nipple/areola offsets
 const supDisplay = [1, 1]; // the support actually drawn, easing toward bra.support
 export let showStrain = false;
+// the labia (drawLips below). pull: how far a hand holds each side open (0..1, [left, right]), easing toward goal;
+// shown: what is drawn
+const lips = { pull: [0, 0], goal: [0, 0], shown: [0, 0], shaded: [-1, -1], shadedOn: null, wasLive: false, flat: 0 };
+const lipsLive = () => lips.pull[0] > 0 || lips.pull[1] > 0 || lips.goal[0] > 0 || lips.goal[1] > 0;
 
 // Called per frame for the skin under a moving cuff: one shared mark array, cleared by the faces it marked.
 let faceMark = new Uint8Array(0);
@@ -111,6 +117,7 @@ export function regenerate(newBody = false, sameUpper=false) {
   notify('rebuild');
   invalidate();
   human = buildBody(H, params); human.freeSupport=human.sup; mapReady = false; renderer.shadowMap.needsUpdate = true;
+  coverLips(first ? 'all' : 'wide');
   const { nat, sup } = human, n3 = H.n3;
   if (!wide.faces) wide.faces = facesOf(wide.verts);
   const oldSup = soft ? soft.sup.slice() : [1, 1];
@@ -185,6 +192,7 @@ export function regenerate(newBody = false, sameUpper=false) {
       layer.refit(H, human.sup, stoodBody()); syncHosePressure(layer); layer.update();
     }
   }
+  lips.shown = lipsStill(); shadeLips(lips.shown);
 }
 
 // Parameter changes are collected and rebuilt once, at the start of the next frame.
@@ -207,9 +215,16 @@ function stoodBody() {
     stoodOffsets.set(H, D = { D0, D3 });
   }
   const less = (P, d) => { const out = new Float32Array(P.length); for (let i = 0; i < P.length; i++) out[i] = P[i] - d[i]; return out; };
-  const skin = less(P3, D.D3), normals = new Float32Array(skin.length);
+  const skin = less(P3, D.D3), normals = new Float32Array(skin.length), shape = { ...human.sup, p0: less(human.sup.p0, D.D0), p3: less(human.sup.p3, D.D3) };
+  // (the labia stood as the standing body has them, closed or under briefs as modelled, not as the pose's offsets leave
+  // them: src/lips.js, coverLips)
+  if (H.lipRest) {
+    const from = lips.flat ? H.legBase.lipOpen3 : null, to = lips.flat ? H.lipOpen3 : null, B0 = H.legBase.base3, B1 = H.base3;
+    H.lipRest.list.forEach((v, i) => { for (let c = 0; c < 3; c++) { const o = 3 * v + c, d = from ? to[3 * i + c] - from[3 * i + c] : B1[o] - B0[o]; skin[o] = P3[o] - d; shape.p3[o] = human.sup.p3[o] - d; } });
+    if (!lips.flat) hiddenSkin.set(skin, H.legBase.lipHidden);
+  }
   accumulateNormals(H.faces3, null, skin, normals, all3);
-  return { shape: { ...human.sup, p0: less(human.sup.p0, D.D0), p3: less(human.sup.p3, D.D3) }, skin, normals, H: H.legBase };
+  return { shape, skin, normals, H: H.legBase };
 }
 function fitLower(id) {
   const asset = H.lowerGarments[id];
@@ -798,7 +813,8 @@ function turnPressed(R3, mask3) {
   }
 }
 function writeReaction(lower, tissue, legs = false) {
-  const R = H.reaction, pose = react.pose ?? (lowState.on || legDrag ? ZERO_POSE : null), pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
+  { const live = lipsLive(); if (live || lips.wasLive) react.stale = true; lips.wasLive = live; } // (a lip pulled, or just let go)
+  const R = H.reaction, pose = react.pose ?? (lowState.on || legDrag || lipsLive() ? ZERO_POSE : null), pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
   if (!pose || !R) {
     if (!react.written) return false;
     restoreWide();
@@ -812,6 +828,7 @@ function writeReaction(lower, tissue, legs = false) {
     followLegs(H, null);
     react.written = false; react.zero = false; react.warp = null; react.version++;
     for (const layer of legwear.values()) layer.warp = null;
+    lips.shown = lipsStill(); shadeLips(lips.shown);
     return true;
   }
   const last = react.last, now = [pose.left, pose.right, ...pose.turns.left.leg, ...pose.turns.right.leg, pose.turns.left.foot[0]];
@@ -854,6 +871,7 @@ function writeReaction(lower, tissue, legs = false) {
     for (const v of wide.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
     for (const v of wide.list) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
   } else restoreWide();
+  drawLips(R3, D3);
   turnPressed(R3, wide ? wide.mask3 : R.mask3);
   if (lowState.on && low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
   accumulateNormals(H.faces3, R.faces, R3, NR3, R.normalVerts);
@@ -885,6 +903,77 @@ function writeReaction(lower, tissue, legs = false) {
   for (const layer of legwear.values()) layer.warp = react.warp;
   return true;
 }
+// ---- the labia (src/lips.js): closed as the body stands, opened by a spread thigh or a pull ---------------------------
+// how far open each side is drawn: as the standing body has it (lipsStill), or as a led leg and a pulling hand leave it
+const lipsStill = () => lips.flat ? [1, 1] : lipsOpen(params.legPose);
+const lipsNow = () => { if (lips.flat) return [1, 1]; const o = legDrag ? [lipOpen(legDrawn('L')), lipOpen(legDrawn('R'))] : lipsOpen(params.legPose); return [Math.max(o[0], lips.pull[0]), Math.max(o[1], lips.pull[1])]; };
+function stepLips(STEP) {
+  for (let s = 0; s < 2; s++) {
+    const g = lips.goal[s], d = g - lips.pull[s]; if (!d) continue;
+    // (let go, a lip closes in a fifth of a second)
+    lips.pull[s] = Math.abs(d) < .004 ? g : lips.pull[s] + d * (1 - Math.exp(-STEP * (d > 0 ? 45 : 16)));
+  }
+}
+// The lips in the posture being drawn: as modelled plus the posture's offsets, closed as far as the thighs and the hand
+// leave them; whatever else has moved the standing skin there (an elastic's groove: P3 less the stood body's lips) goes
+// with them.
+function drawLips(R3, D3) {
+  const rest = H.lipRest; if (!rest) return;
+  const O = H.lipOpen3, B = H.base3, { list } = rest, now = lips.shown = lipsNow(), f = lips.flat;
+  for (let i = 0; i < list.length; i++) { const o = 3 * list[i], k = 3 * i; R3[o] = O[k] + D3[o]; R3[o + 1] = O[k + 1] + D3[o + 1]; R3[o + 2] = O[k + 2] + D3[o + 2]; }
+  closeLips(rest, R3, now);
+  for (let i = 0; i < list.length; i++) for (let c = 0; c < 3; c++) { const o = 3 * list[i] + c; R3[o] += P3[o] - (f ? O[3 * i + c] : B[o]); D3[o] = R3[o] - P3[o]; }
+  shadeLips(now);
+}
+// Under briefs the lips are left as they are modelled: the garments are authored on that shape, and fitted over the
+// closed lips their fabric (its vertices further apart than a lip is wide) lets them through. lips.flat: 1 under briefs.
+// The skin the garments are fitted on (the shapes buildBody made, and the drawn skin) is moved between the two; closed,
+// no fabric looks for its skin on what the lips hide (hiddenSkin). built: 'all' or 'wide' right after buildBody (what
+// writeSkin will then write); else the worn garments have changed.
+function coverLips(built = null) {
+  const rest = H.lipRest; if (!rest) return;
+  const briefs = H.lowerGarments[lowerSelection.briefs], flat = briefs && legwear.get(lowerSelection.briefs)?.state !== 'detached' ? 1 : 0; lips.flat = flat;
+  for (const P of [P3, human.nat.p3]) if (flat) hiddenSkin.delete(P); else hiddenSkin.set(P, H.lipHidden);
+  const O = H.lipOpen3, B = H.base3, { list } = rest;
+  // Which of the two a shape has is read off it, where they differ most (the bra's fit swaps the supported shape for
+  // ones made of it: human.sup), and it is laid off the one onto the other, not moved by their difference: there and back
+  // must leave the skin bit for bit, or fabric as near one side as the other is fitted to another side than before
+  // (tools/check-keep-undressed.mjs).
+  let far = 0, at = 0; list.forEach((v, i) => { const d = Math.hypot(O[3 * i] - B[3 * v], O[3 * i + 1] - B[3 * v + 1], O[3 * i + 2] - B[3 * v + 2]); if (d > far) { far = d; at = i; } });
+  const off = (P, k) => { const o = 3 * list[at], q = 3 * at; return Math.hypot(P[o] - (k ? O[q] : B[o]), P[o + 1] - (k ? O[q + 1] : B[o + 1]), P[o + 2] - (k ? O[q + 2] : B[o + 2])); };
+  const lay = P => { const has = off(P, 1) < off(P, 0) ? 1 : 0; if (has === flat) return false;
+    list.forEach((v, i) => { for (let c = 0; c < 3; c++) { const o = 3 * v + c, k = 3 * i + c; P[o] = (flat ? O[k] : B[o]) + (P[o] - (flat ? B[o] : O[k])); } }); return true; };
+  for (const P of new Set([human.nat.p3, human.sup.p3, human.freeSupport.p3])) lay(P);
+  if (built === 'all' || (off(P3, 1) < off(P3, 0) ? 1 : 0) === flat) return;
+  // the drawn skin there, as writeSkin has it of the two shapes
+  { const [sR, sL] = supDisplay, worn = human.sup.p3, bare = human.nat.p3; for (const v of list) { const k = 1 - (side3[v] > 0 ? sR : sL); for (let c = 0; c < 3; c++) { const o = 3 * v + c; P3[o] = worn[o] + (bare[o] - worn[o]) * k + d3[o]; } } }
+  // (the normals of the skin about them turn with them: every vertex of a face that has one of theirs)
+  const about = Uint32Array.from(new Set([...facesOf(list)].flatMap(f => [...H.faces3[f]])));
+  accumulateNormals(H.faces3, facesOf(about).sort(), P3, N3, about); // (in the order a whole write adds them up: the same to the last bit)
+  const pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list: rows } = H.v3r;
+  for (const v of about) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * rows[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+  for (const a of [pA, nA]) { a.clearUpdateRanges(); a.needsUpdate = true; }
+  lips.shown = lipsStill(); shadeLips(lips.shown);
+  react.stale = true; renderer.shadowMap.needsUpdate = true; invalidate();
+}
+// the closed cleft lies in its own shadow (src/skin.js: aShut)
+function shadeLips(open) {
+  const rest = H.lipRest; if (!rest || open[0] === lips.shaded[0] && open[1] === lips.shaded[1] && lips.shadedOn === rest) return;
+  const A = skinGeo.attributes.aShut, { start, list } = H.v3r; if (lips.shadedOn !== rest) A.array.fill(0);
+  for (let i = 0; i < rest.list.length; i++) { const v = rest.list[i], s = rest.side[i], x = rest.shade[i] * (1 - (s ? open[s > 0 ? 0 : 1] : (open[0] + open[1]) / 2)); for (let q = start[v]; q < start[v + 1]; q++) A.array[list[q]] = x; }
+  A.clearUpdateRanges(); A.needsUpdate = true; lips.shaded = open.slice(); lips.shadedOn = rest;
+}
+// The side of the labia a point of the body's frame lies on (0 left, 1 right), within 5 mm of them as drawn; else -1.
+export function lipAt(x, y, z) {
+  const rest = H.lipRest; if (!rest) return -1;
+  const P = react.written ? reactWork.R3 : P3; let best = 25e-6, side = -1;
+  for (let i = 0; i < rest.list.length; i++) { const o = 3 * rest.list[i], d = (P[o] - x) ** 2 + (P[o + 1] - y) ** 2 + (P[o + 2] - z) ** 2; if (rest.side[i] && d < best) { best = d; side = rest.side[i] > 0 ? 0 : 1; } }
+  return side;
+}
+// A hand draws one side open by `amount` (0..1); the other follows a third of the way. releaseLips lets go.
+export function pullLips(side, amount) { lips.goal[side] = Math.min(1, Math.max(0, amount)); lips.goal[1 - side] = lips.goal[side] / 3; invalidate(); }
+export function releaseLips() { lips.goal[0] = lips.goal[1] = 0; invalidate(); }
+export const lipsDrawn = () => lips.shown.slice();
 // Picking sees the moved legs and forearms: the simulated level-1 surface plus the refined offsets.
 function proxyLegs(W, l1) {
   const { proxy, D1 } = W, { forearm } = H.reaction, L = H.landmarks, pose = react.pose;
@@ -975,6 +1064,7 @@ export function stepBody(STEP) {
   const moving = updateBody(STEP);
   if (moving) { soft.wake(1); low?.wake(1); }
   if (armDrag?.goal) followGoal(1);
+  stepLips(STEP);
   if (low) followPosture();
   const target = bra.support, rate = 11 - 5 * Math.min(1.2, params.size);
   for (let s = 0; s < 2; s++) supDisplay[s] += (target[s] - supDisplay[s]) * (1-Math.exp(-STEP*rate));
@@ -988,7 +1078,7 @@ export function stepCloth(STEP, moving, onLayerState) {
     const state=layer.state;
     if(layer.step(STEP)) changes.lower=true;
     if(state!==layer.state) {
-      if(layer.state==='detached') (layer.asset.alphaMode ? scene : surfaces).attach(layer.mesh);
+      if(layer.state==='detached') { (layer.asset.alphaMode ? scene : surfaces).attach(layer.mesh); coverLips(); }
       onLayerState(layer);
     }
   }
@@ -1009,7 +1099,7 @@ export function finishFrame(elapsed) {
   const fitLayers = changes.skin && changes.cloth && soft.squeeze && bra.state !== 'off';
   if (changes.skin) { writeSkin('live', fitLayers); proxyGeo.attributes.position.needsUpdate = true; }
   const legs = updateLow(changes.legs);
-  if (!react.pose && !react.written && !lowState.on && !legDrag) { if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();} }
+  if (!react.pose && !react.written && !lowState.on && !legDrag && !lipsLive()) { if(changes.lower) for(const layer of legwear.values()){syncHosePressure(layer);layer.update();} }
   else {
     // the cuffs press the rest skin first; the posture and the lower tissue then move skin and fabric together
     if (changes.lower) for (const layer of legwear.values()) syncHosePressure(layer);
@@ -1329,6 +1419,7 @@ export function chooseLower(kind, id) {
     old.mesh.visible=false; syncHosePressure(old);
   }
   lowerSelection[kind]=id==='none' ? null : id;
+  coverLips();
   if (lowerSelection[kind]) fitLower(id);
   notify('lower'); invalidate();
 }

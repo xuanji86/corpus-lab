@@ -220,8 +220,8 @@ export function makeSkinMaterial() {
   m.onBeforeCompile = s => {
     Object.assign(s.uniforms, U);
     s.vertexShader = s.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec2 aMask; attribute float aFlush; attribute vec3 aRest; attribute vec4 aZone; attribute vec2 aSole;\nvarying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone; varying vec2 vSole;')
-      .replace('#include <uv_vertex>', '#include <uv_vertex>\nvMask = aMask; vFlush = aFlush; vRest = aRest; vZone = aZone; vSole = aSole;');
+      .replace('#include <common>', '#include <common>\nattribute vec2 aMask; attribute float aFlush; attribute float aShut; attribute vec3 aRest; attribute vec4 aZone; attribute vec2 aSole;\nvarying vec2 vMask; varying float vFlush; varying float vShut; varying vec3 vRest; varying vec4 vZone; varying vec2 vSole;')
+      .replace('#include <uv_vertex>', '#include <uv_vertex>\nvMask = aMask; vFlush = aFlush; vShut = aShut; vRest = aRest; vZone = aZone; vSole = aSole;');
     const lights = patch(THREE.ShaderChunk.lights_physical_pars_fragment, [
       ['reflectedLight.directDiffuse += irradiance * BRDF_Lambert( material.diffuseColor );',
         `vec3 nl = mix( vec3( dot( skinSmoothNormal, directLight.direction ) ), vec3( dot( geometryNormal, directLight.direction ) ), vec3( 0.40, 0.70, 0.85 ) );
@@ -267,7 +267,7 @@ export function makeSkinMaterial() {
       ['#include <common>', `#include <common>
 uniform vec3 uTint; uniform vec3 uAreola; uniform float uAreolaDepth; uniform sampler2D uSkinTone;
 uniform sampler3D uNoise3, uSpots; uniform vec3 uSpotOrigin, uNavel; uniform vec2 uNavelUv; uniform float uSpotCell, uPale, uDetail; uniform mat3 normalMatrix;
-varying vec2 vMask; varying float vFlush; varying vec3 vRest; varying vec4 vZone; varying vec2 vSole;
+varying vec2 vMask; varying float vFlush; varying float vShut; varying vec3 vRest; varying vec4 vZone; varying vec2 vSole;
 uniform vec4 uFoot[ 2 ], uNailA[ 10 ], uNailB[ 10 ], uToeCleft[ 4 ]; uniform float uFootLen, uFeetY; uniform vec3 uSoleGain, uSoleTone, uNailTone;
 vec3 skinSmoothNormal, footGrad;
 float skinCavity, skinPx, skinNavel, skinNavelGloss, footMask, nailMask;
@@ -423,7 +423,11 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
 	vec3 areola = uAreola * uAreolaDepth; // deepens with the skin tone
 	diffuseColor.rgb = mix( diffuseColor.rgb, areola * (0.85 + 0.30 * grain), vMask.x * 0.82 );
 	diffuseColor.rgb = mix( diffuseColor.rgb, areola * vec3( 0.86, 0.74, 0.74 ), vMask.y * 0.55 );
-	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.24, 0.60, 0.58 ), vFlush * 0.9 );`],
+	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.24, 0.60, 0.58 ), vFlush * 0.9 );
+	// the closed labia: the cleft between them lies in its own shadow (src/lips.js)
+	// (the texture paints wet highlights on the inner faces, which lie along the closed cleft: they go dark with it)
+	float shutLum = dot( diffuseColor.rgb, vec3( 0.3, 0.59, 0.11 ) );
+	diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.1, 0.9, 0.86 ) * min( 0.6, 0.09 / max( shutLum, 0.001 ) ), 0.92 * smoothstep( 0.5, 1.0, vShut ) );`],
       ['#include <lights_physical_pars_fragment>', lights],
       ['#include <lights_fragment_begin>', shadowed],
       ['#include <normal_fragment_maps>', nmap],
@@ -435,7 +439,8 @@ vec3 skinPenumbra( float s ) { return pow( vec3( s ), vec3( 0.6, 0.95, 1.1 ) ); 
   // dry, matte soles; glossy nails
   roughnessFactor = mix( roughnessFactor + 0.12 * footMask, 0.24, nailMask );`],
       ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
-  material.specularColor *= mix( 0.35, 1.0, skinCavity ) * skinNavelGloss;`],
+  material.specularColor *= mix( 0.35, 1.0, skinCavity ) * skinNavelGloss * ( 1.0 - 0.9 * smoothstep( 0.0, 0.5, vShut ) );
+  material.specularF90 *= 1.0 - 0.9 * smoothstep( 0.0, 0.5, vShut ); // (the cleft's walls are seen at a grazing angle)`],
     ]);
     applyStrainShader(s, m.userData.uShowStrain);
   };

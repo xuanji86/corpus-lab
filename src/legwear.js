@@ -1,7 +1,7 @@
 import {StockingRuns} from './stocking-runs.js';
 import * as THREE from 'three';
 import {catmullClark,applyRows} from './subdiv.js';
-import {accumulateNormals,closestSkinVertex,fitWornGarment,reach,restOf} from './human.js';
+import {accumulateNormals,closestSkinVertex,fitWornGarment,hiddenSkin,reach,restOf} from './human.js';
 import {applyStrainShader,measureStrain,patchShader} from './strain.js';
 import {getLegCollider} from './bra.js';
 import {FINISH,textile} from './braView.js';
@@ -39,9 +39,9 @@ function nearestSeeds(H,skin,P,seeds) {
   const cell=.01,grid=new Map(),key=(x,y,z)=>(Math.floor(x/cell)*4096+Math.floor(y/cell))*4096+Math.floor(z/cell);
   const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
   for(let i=0;i<P.length;i++){const k=i%3;lo[k]=Math.min(lo[k],P[i]);hi[k]=Math.max(hi[k],P[i]);}
-  const {start}=H.vf3;
+  const {start}=H.vf3,hid=hiddenSkin.get(skin);
   for(let v=0;v<skin.length/3;v++){
-    if(start[v]===start[v+1])continue; // a retired garment anchor inside the pelvis, not surface
+    if(start[v]===start[v+1]||hid&&hid[v])continue; // a retired garment anchor inside the pelvis, not surface; skin hidden between the closed labia
     const x=skin[3*v],y=skin[3*v+1],z=skin[3*v+2];
     if(x<lo[0]-cell||x>hi[0]+cell||y<lo[1]-cell||y>hi[1]+cell||z<lo[2]-cell||z>hi[2]+cell)continue;
     const k=key(x,y,z);let list=grid.get(k);if(!list)grid.set(k,list=[]);list.push(v);

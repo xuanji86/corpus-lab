@@ -46,7 +46,7 @@ export function installDebug() {
     get rings() { return rings.selected(); },
     ringJoints(limb) { const L = LIMBS[limb]; return L.rings(L.drawn()).map(r => ({ name: r.joint.name, centre: r.centre, axes: r.axes })); },
     // the groove under brief leg openings, on or off (before/after views)
-    setLegOpeningMarks: figure.setLegOpeningMarks,
+    setLegOpeningMarks: figure.setLegOpeningMarks, pullLips: figure.pullLips, releaseLips: figure.releaseLips, get lips() { return figure.lipsDrawn(); },
     // the drawn pull reaction: pose (null at rest), drawn, offsets { D0, D1, D2, D3, R3, NR3 } while drawn
     reaction: figure.reaction,
     // the soft tissue of the buttocks and thighs (null without lower-body sliders); lowerTissue: { on, dyn3, P3, N3 }:

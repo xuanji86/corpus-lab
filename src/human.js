@@ -1,5 +1,6 @@
 // The body: MakeHuman base mesh (CC0), cropped and packed by tools/build-body.mjs.
 // Level 0 carries the morph targets; level 1 is simulated; level 3 is drawn.
+import { lipRest, closeLips, lipOpen } from './lips.js';
 import { catmullClark, applyRows } from './subdiv.js';
 import { CUPS,bandCenterCm,bandInches,cupReference,solveCup,applyCupScale,cupMeasurements,targetBustCm,section } from './cup-size.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
@@ -165,6 +166,9 @@ export function prepareHuman(j) {
 
   // Subdivision preserves the original cage indices at the start of each level.
   H.cupVertices0=H.wide1.list.filter(v=>v<n0);
+  // the pelvic detail's first vertex, and the mirror image of one of its inner lip's (the frame of src/lips.js)
+  H.pelvisStart = j.pelvis?.firstVertex ?? -1; H.lipMirror = -1;
+  if (H.pelvisStart >= 0) { const P = H.base0, v = H.pelvisStart + 5; for (let i = H.pelvisStart; i < n0; i++) if (Math.abs(P[3 * i] + P[3 * v]) < 1e-5 && Math.abs(P[3 * i + 1] - P[3 * v + 1]) < 1e-5 && Math.abs(P[3 * i + 2] - P[3 * v + 2]) < 1e-5) H.lipMirror = i; }
   refineBase(H);
   H.skinSeeds = new Map(j.pelvis?.skinSeeds);
   H.styleId = 'standard';
@@ -355,7 +359,22 @@ function refineBase(H) {
   H.base1 = applyRows(H.S1,H.base0,new Float32Array(3*H.n1));
   H.base2 = applyRows(H.S2,H.base1,new Float32Array(3*H.n2));
   H.base3 = applyRows(H.S3,H.base2,new Float32Array(3*H.n3));
+  // the outer labia lie closed over the modelled vulva, but for a thigh a leg pose spreads (src/lips.js); lipOpen3 keeps
+  // their vertices as modelled, for whoever poses them further (src/app/figure.js: writeReaction)
+  const N = restOf(H); if (N === H) H.lipRest = lipRest(H);
+  const rest = H.lipRest = N.lipRest; H.lipOpen3 = null; if (!rest) return;
+  const open = H.lipOpen3 = new Float32Array(3 * rest.list.length), P = H.base3;
+  rest.list.forEach((v, i) => { open[3 * i] = P[3 * v]; open[3 * i + 1] = P[3 * v + 1]; open[3 * i + 2] = P[3 * v + 2]; });
+  const o = lipsOpen(H.legPose); closeLips(rest, P, o);
+  // what the lips hide while a side is more closed than open: no fabric lies on that skin (hiddenSkin)
+  const hid = H.lipHidden = new Uint8Array(H.n3); rest.list.forEach((v, i) => { const s = rest.side[i]; if (rest.inner[i] && (s ? o[s > 0 ? 0 : 1] : (o[0] + o[1]) / 2) < .5) hid[v] = 1; });
 }
+// Skin positions (level 3) → the vertices of them that lie hidden between the closed labia (Uint8Array), for whoever
+// looks for the skin nearest a piece of fabric (closestSkinVertex; src/legwear.js: nearestSeeds). Set by who owns the
+// positions (src/app/figure.js).
+export const hiddenSkin = new WeakMap();
+// How far a leg pose opens the labia, [left, right] (0 closed .. 1 as modelled): by each thigh's own abduction.
+export const lipsOpen = pose => ['L', 'R'].map(S => pose ? lipOpen(pose.stand?.side === S ? pose.stand.a : pose[S]) : 0);
 
 function setBodyMeasurements(H, asset, dy) {
   const move = ([x,y,z]) => [x,y+dy,z];
@@ -1432,13 +1451,13 @@ function innerChart(H,shape) {
 export function closestSkinVertex(H, P, x, y, z, seed) {
   const {faces3,vf3}=H;
   let v=H.skinSeeds.get(seed)??seed,o=3*v,best=(x-P[o])**2+(y-P[o+1])**2+(z-P[o+2])**2;
-  const flat=packedFaces(faces3);
+  const flat=packedFaces(faces3),hid=hiddenSkin.get(P);
   if(flat)for(;;){
     const previous=v;
     for(let j=vf3.start[previous];j<vf3.start[previous+1];j++){
       const f=4*vf3.list[j];
       for(let c=0;c<4;c++){
-        const k=flat[f+c];if(k<0)break;
+        const k=flat[f+c];if(k<0)break;if(hid&&hid[k])continue;
         o=3*k;const d=(x-P[o])**2+(y-P[o+1])**2+(z-P[o+2])**2;
         if(d<best){best=d;v=k;}
       }

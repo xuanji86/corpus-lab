@@ -89,6 +89,9 @@ function legOf(hit) {
   for (const side of ['L', 'R']) if (on(w[side].thigh) >= 2.7) return { side, which: on(w[side].shin) > 1.5 ? 'ankle' : 'knee' };
   return null;
 }
+// The side of the labia a skin hit lies on (figure.lipAt), or -1.
+function lipOf(hit) { const q = bodyPoint(hit.point, tmp); return figure.lipAt(q.x, q.y, q.z); }
+const LIP_PULL = .012; // metres the hand draws a lip sideways to open it fully
 const toBody = new THREE.Matrix4();
 // a world point into the body's frame
 const bodyPoint = (p, out) => out.copy(p).applyMatrix4(toBody.copy(body.matrixWorld).invert());
@@ -264,6 +267,7 @@ export function cancelDrag() {
   if (drag?.kind === 'bra') bra.ungrab();
   if (drag?.kind === 'arm') figure.endArmDrag();
   if (drag?.kind === 'leg') figure.endLegDrag();
+  if (drag?.kind === 'lip') figure.releaseLips();
   drag = null; canvas.className = ''; hideContact(); updateToolHint();
 }
 // The figure is about to replace what a drag may be holding.
@@ -321,6 +325,11 @@ export function updateDrag(dt, moving) {
   if (!drag?.ray) return;
   const { bra } = figure, soft = drag.soft ?? figure.soft;
   const hit = drag.ray.intersectPlane(plane, tmp); if (!hit) return;
+  if (drag.kind === 'lip') {
+    // by how far the hand has gone to that side of the body (its left is +x), away from the mid plane
+    const p = bodyPoint(hit, armAt);
+    figure.pullLips(drag.side, (drag.side ? -1 : 1) * (p.x - drag.grip.x) / LIP_PULL); return;
+  }
   if (drag.kind === 'arm') {
     // the held joint keeps its offset from the grip
     const p = bodyPoint(hit, armAt).sub(drag.grip).add(drag.joint);
@@ -388,6 +397,14 @@ canvas.addEventListener('pointerdown', e => {
     return;
   }
   const { bra } = figure, soft = p?.kind === 'skin' ? tissueOf(p.hit) : null, arm = p?.kind === 'skin' ? armOf(p.hit) : null;
+  // the pull, on bare skin at the labia: it draws that side open (figure.pullLips), and lets go on release
+  const lip = tool === 'pinch' && p?.kind === 'skin' && !soft && !arm ? lipOf(p.hit) : -1;
+  if (lip >= 0) {
+    drag = { kind:'lip', side:lip, origin:p.hit.point.clone(), start, grip:bodyPoint(p.hit.point, new THREE.Vector3()) };
+    plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(tmp), drag.origin);
+    drag.ray = ray.ray.clone(); drag.surface = p.hit; markContact(e); canvas.className = 'grabbing';
+    return;
+  }
   const joint = arm && figure.beginArmDrag(arm.side, arm.which);
   // a leg, where the hand finds no tissue to hold: by its shin or foot (the ankle follows) or its knee, whatever the tool
   // (the pull takes the legwear over it first)
@@ -475,7 +492,7 @@ let hoverQueued = false, lastHover = null;
 export function hover() {
   if (!hoverQueued || drag) return; hoverQueued = false;
   view.setRay(lastHover); const p = pick(tool !== 'pinch');
-  const interactive = p && (p.kind==='legwear' ? tool==='pinch' : p.kind === 'bra' ? !handHints[tool] : Boolean(tissueOf(p.hit) || armOf(p.hit)));
+  const interactive = p && (p.kind==='legwear' ? tool==='pinch' : p.kind === 'bra' ? !handHints[tool] : Boolean(tissueOf(p.hit) || armOf(p.hit) || tool === 'pinch' && lipOf(p.hit) >= 0));
   canvas.className = interactive ? 'grab' : '';
 }
 

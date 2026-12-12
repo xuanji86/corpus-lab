@@ -283,7 +283,25 @@ for (const a of Object.keys(HANDS)) ARM_SHOTS.push(
   ...['natural', 'cross'].flatMap(s => [[`${a}-${s}-front`, desktop, `${stanceOf(s)}; ` + later(whole(0, 2), 1000), 1500], [`${a}-${s}-three-quarter`, desktop, whole(35, 4)]]));
 ARM_SHOTS.push(['ui-phone-arms', phone, `document.body.classList.contains("panel-closed") && panelToggle.click(); click("[data-tab=build]"); document.getElementById("arms").scrollIntoView({block:"center"})`, 1500]);
 // [mode] [prefix...]: only the shots whose name starts with one of the prefixes (each keeps its own setup)
-const picked = process.argv.slice(5), all = { pose: POSE, stance: STANCE, stances: STANCES, arms: ARM_SHOTS, legs: LEGS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
+// The labia (src/lips.js):   node tools/shoot.mjs <url>?stance=natural <outDir> lips
+// Bare, standing: the full figure, then the pelvis from the front, from below and from behind; the thighs spread 25 and
+// 40 degrees; one side pulled open; the other body styles; under briefs and under pantyhose. The camera aims at the
+// middle of the cleft as the body stands on the stage (on a build without src/lips.js, for a before and after: by the
+// pelvic detail's vertices on the standard topology; the pulled views then show nothing).
+const cleft = `(()=>{const H=__lab.humanData,A=H.lipRest?.A??{fore:9432,aft:9408},P=H.base3;return new __lab.THREE.Vector3(...[0,1,2].map(c=>(P[3*A.fore+c]+P[3*A.aft+c])/2)).applyMatrix4(__lab.body.matrixWorld).toArray();})()`;
+const spread = a => `__lab.setLegPose(${a ? JSON.stringify({ L: { flex: 0, abduct: a, turn: 0, knee: 0, pitch: 0, out: 0, tilt: 0, toes: 0 }, R: { flex: 0, abduct: a, turn: 0, knee: 0, pitch: 0, out: 0, tilt: 0, toes: 0 }, shift: [0, 0] }) : null})`;
+const after = view => `setTimeout(()=>${view}, 900)`, under = aim(cleft, 0, -40, .24);
+const LIPS = [['standing-full-front', square, `${pick('briefChoices', 'none')}; ${pick('hoseChoices', 'none')}; closePanel.click(); click("[data-frame=full]"); click("[data-view=front]")`, 2500],
+  ['standing-pelvis-front', square, aim(cleft, 0, 0, .5)], ['standing-under-front', square, under], ['standing-under', square, aim(cleft, 0, -80, .26)],
+  ['standing-three-quarter', square, aim(cleft, 35, -25, .3)], ['standing-under-back', square, aim(cleft, 180, -55, .3)],
+  ['spread-25-under-front', square, `${spread(25)}; ${after(under)}`, 1800], ['spread-25-front', square, aim(cleft, 0, -10, .45)],
+  ['spread-40-under-front', square, `${spread(40)}; ${after(under)}`, 1800], ['spread-40-front', square, aim(cleft, 0, -10, .45)],
+  ['pulled-left-under-front', square, `${spread(0)}; setTimeout(()=>{__lab.pullLips?.(0,1); ${under}}, 900)`, 2200],
+  ['pulled-half-under-front', square, `__lab.pullLips?.(0,.5); ${under}`, 900], ['let-go-under-front', square, `__lab.releaseLips?.(); ${under}`, 1200]];
+for (const style of ['full', 'mature']) LIPS.push([style + '-pelvis-front', square, `${pick('bodyStyles', style)}; ${after(aim(cleft, 0, 0, .5))}`, 3000], [style + '-under-front', square, under]);
+LIPS.push(['briefs-pelvis-front', square, `${pick('bodyStyles', 'standard')}; ${pick('briefChoices', 'sport-briefs')}; ${after(aim(cleft, 0, 0, .5))}`, 3000], ['briefs-under-front', square, under],
+  ['pantyhose-under-front', square, `${pick('briefChoices', 'none')}; ${pick('hoseChoices', 'pantyhose-01')}; ${after(under)}`, 2500], ['pantyhose-pelvis-front', square, aim(cleft, 0, 0, .5)]);
+const picked = process.argv.slice(5), all = { pose: POSE, stance: STANCE, stances: STANCES, arms: ARM_SHOTS, legs: LEGS, lips: LIPS, skin: SKIN, fabric: FABRIC, navel: NAVEL, look: LOOK, sole: SOLE, 'no-reinforce': NO_REINFORCE }[process.argv[4]] ?? VIEWS;
 const shots = picked.length && process.argv[4] !== 'reaction' ? all.filter(([name]) => picked.some(p => name.startsWith(p))) : all;
 
 // The pull reaction:   node tools/shoot.mjs <url> <outDir> reaction [case...]
