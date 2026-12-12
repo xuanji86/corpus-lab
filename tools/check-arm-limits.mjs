@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { prepareHuman, applyBodyStyle, layArms, withStance, withLegs, withBand, armAngles0 } from '../src/human.js';
 import { applyRows } from '../src/subdiv.js';
-import { HANGING, JOINT_LIMITS, armRange, limitArm, withinLimits, axial, armBody, poseArm, armEntries, ARM_KEYS, HUNG_IN } from '../src/pose.js';
+import { HANGING, JOINT_LIMITS, armRange, limitArm, withinLimits, axial, armBody, poseArm, armEntries, ARM_KEYS, HUNG_IN, hangingTurn } from '../src/pose.js';
 import { intrusion, forearmEdges, stretch, SKIN } from './pose-metrics.mjs';
 
 const read = name => JSON.parse(readFileSync(new URL('../public/' + name, import.meta.url)));
@@ -27,7 +27,7 @@ const H0 = prepareHuman(read('body.json')), rig = H0.armRig();
 const styles = { standard: H0, full: applyBodyStyle(H0, 'full', read('bodies/full.json')), mature: applyBodyStyle(H0, 'mature', read('bodies/mature.json')) };
 // lazy: the elbow may fold onto itself by .5 mm (MakeHuman's linear skinning thins the inside of the elbow as it folds)
 const SELF = 5e-4;
-// lazy: the rotation is read off one body's hanging arm (src/pose.js: HUNG_IN): the others hang theirs a few degrees apart
+// A moving shoulder is checked against the elbow crease measured on the same style.
 const AXIAL = 6;
 const { share1 } = H0.reaction.forearm, arm1 = H0.arm1, X1 = H0.base1;
 const left = v => X1[3 * v] > 0;
@@ -65,6 +65,10 @@ function clinical({ u, f }) {
 const turnIn = {}; let axialWorst = 0, axialAt = '';
 for (const [id, S] of Object.entries(styles)) {
   turnIn[id] = r1(-clinical(crease(S, {})));
+  assert.equal(r1(hangingTurn(S)),turnIn[id],id+' rotation must use the style’s elbow crease');
+  const [lo,hi] = armRange(HANGING, 'roll', S);
+  assert.ok(lo-hangingTurn(S)>=-90-1e-6 && hi-hangingTurn(S)<=80+1e-6,
+    id+' resting roll exceeds the calibrated limits');
   for (const off of [11, 45, 90, 125, 150]) for (const fwd of [-30, 0, 45, 90, 135]) for (const g of [-60, 0, 60]) {
     const a = turned(off, fwd, g); if (!withinLimits(limitArm(a))) continue;
     let d = clinical(crease(S, a)) - g - (HUNG_IN - turnIn[id]); d -= 360 * Math.round(d / 360);

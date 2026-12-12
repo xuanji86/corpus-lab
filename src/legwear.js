@@ -1,7 +1,7 @@
 import {StockingRuns} from './stocking-runs.js';
 import * as THREE from 'three';
 import {catmullClark,applyRows} from './subdiv.js';
-import {accumulateNormals,closestSkinVertex,fitWornGarment,hiddenSkin,reach,restOf} from './human.js';
+import {packedFaces,accumulateNormals,closestSkinVertex,fitWornGarment,hiddenSkin,reach,restOf} from './human.js';
 import {applyStrainShader,measureStrain,patchShader} from './strain.js';
 import {getLegCollider} from './bra.js';
 import {FINISH,textile} from './braView.js';
@@ -37,15 +37,17 @@ function strongestParents(S,parent) {
 // micrometres) it must keep its side. A leg posed, the two sides lie centimetres apart there, and fabric that
 // changed sides would jump that far when a led leg is let go (tools/check-leg-drag-page.mjs).
 const TIE=5e-5,seedWork={};
-function nearestSeeds(H,skin,P,seeds,work={}) {
-  const cell=.01,lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
-  for(let i=0;i<P.length;i++){const k=i%3;lo[k]=Math.min(lo[k],P[i]);hi[k]=Math.max(hi[k],P[i]);}
-  // Dense only inside this garment's box. Inserting in reverse preserves ascending
-  // vertex order in each cell, including the mirror plane's near-ties.
-  const min=lo.map(x=>Math.floor(x/cell)-1), [nx,ny,nz]=hi.map((x,k)=>Math.floor(x/cell)-min[k]+2);
-  const key=(x,y,z)=>((x-min[0])*ny+y-min[1])*nz+z-min[2];
-  // Pack a cell's candidates contiguously. Reuse scratch across layers and
-  // the two fitting resolutions, rebuilding occupancy for the live skin.
+function nearestSeeds(H,skin,P,seeds) {
+  // Pack each cell in ascending vertex order, reusing the temporary buffers.
+  const cell=.01,work=seedWork;
+  let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
+  for(let i=0;i<P.length;i+=3){
+    x0=Math.min(x0,P[i]);y0=Math.min(y0,P[i+1]);z0=Math.min(z0,P[i+2]);
+    x1=Math.max(x1,P[i]);y1=Math.max(y1,P[i+1]);z1=Math.max(z1,P[i+2]);
+  }
+  const mx=Math.floor(x0/cell)-1,my=Math.floor(y0/cell)-1,mz=Math.floor(z0/cell)-1;
+  const nx=Math.floor(x1/cell)+2-mx,ny=Math.floor(y1/cell)+2-my,nz=Math.floor(z1/cell)+2-mz;
+  x0-=cell;y0-=cell;z0-=cell;x1+=cell;y1+=cell;z1+=cell;
   const n=skin.length/3,bins=nx*ny*nz,{start}=H.vf3,hid=hiddenSkin.get(skin);
   if(!work.slots||work.slots.length<n||work.xyz.constructor!==skin.constructor){
     work.slots=new Uint32Array(n);work.ids=new Uint32Array(n);
@@ -55,10 +57,10 @@ function nearestSeeds(H,skin,P,seeds,work={}) {
   const {slots,ids,xyz,offsets}=work;
   slots.fill(0,0,n);offsets.fill(0,0,bins+1);
   for(let v=0;v<n;v++){
-    if(start[v]===start[v+1]||hid&&hid[v])continue; // retired anchor, not skin; skin hidden between the closed labia (human.js: hiddenSkin)
-    const x=skin[3*v],y=skin[3*v+1],z=skin[3*v+2];
-    if(x<lo[0]-cell||x>hi[0]+cell||y<lo[1]-cell||y>hi[1]+cell||z<lo[2]-cell||z>hi[2]+cell)continue;
-    const k=key(Math.floor(x/cell),Math.floor(y/cell),Math.floor(z/cell));
+    const y=skin[3*v+1];if(y<y0||y>y1)continue;
+    const x=skin[3*v],z=skin[3*v+2];
+    if(x<x0||x>x1||z<z0||z>z1||start[v]===start[v+1]||hid&&hid[v])continue;
+    const k=((Math.floor(x/cell)-mx)*ny+Math.floor(y/cell)-my)*nz+Math.floor(z/cell)-mz;
     slots[v]=k+1;offsets[k]++;
   }
   for(let k=1;k<=bins;k++)offsets[k]+=offsets[k-1];
@@ -66,12 +68,27 @@ function nearestSeeds(H,skin,P,seeds,work={}) {
     const q=--offsets[slots[v]-1];ids[q]=v;
     xyz[3*q]=skin[3*v];xyz[3*q+1]=skin[3*v+1];xyz[3*q+2]=skin[3*v+2];
   }
-  for(let i=0;i<seeds.length;i++){
+  let retry=false;
+  queries:for(let i=0;i<seeds.length;){
     const x=P[3*i],y=P[3*i+1],z=P[3*i+2],cx=Math.floor(x/cell),cy=Math.floor(y/cell),cz=Math.floor(z/cell);
-    const k=key(cx,cy,cz),rx=x-cx*cell,ry=y-cy*cell,rz=z-cz*cell;
+    const k=((cx-mx)*ny+cy-my)*nz+cz-mz,rx=x-cx*cell,ry=y-cy*cell,rz=z-cz*cell;
     let best=Infinity,nearest=-1,limit=Infinity;
-    // Skip a cell only when its nearest point lies beyond even a near-tie.
-    // Keep the visit order and allow for rounding at the cell walls (m²).
+    // A subdivided point inherits a nearby parent. If that point lies in
+    // our search cube, its distance bounds every row, even an empty cell.
+    // Keep canonical visit order for mirror-plane ties.
+    if(!retry){
+      const j=3*seeds[i],dx=x-skin[j],dy=y-skin[j+1],dz=z-skin[j+2],bound=dx*dx+dy*dy+dz*dz;
+      if(slots[seeds[i]] && bound<cell*cell)limit=bound;
+      if(limit>cell*cell*.25){
+        for(let q=offsets[k],end=offsets[k+1];q<end;q++){
+          const dx=x-xyz[3*q],dy=y-xyz[3*q+1],dz=z-xyz[3*q+2];
+          limit=Math.min(limit,dx*dx+dy*dy+dz*dz);
+        }
+      }
+      limit=(Math.sqrt(limit)+2*TIE)**2;
+    }
+    // Consecutive z cells share one candidate span. Visit in the same order,
+    // preserving the 50 µm distance tie even at a cell wall.
     for(let a=-1;a<=1;a++){
       const ax=a<0?rx:a>0?cell-rx:0,xx=ax*ax;
       if(xx>limit+1e-13)continue;
@@ -79,19 +96,20 @@ function nearestSeeds(H,skin,P,seeds,work={}) {
         const by=b<0?ry:b>0?cell-ry:0,xy=xx+by*by;
         if(xy>limit+1e-13)continue;
         const row=k+(a*ny+b)*nz;
-        for(let c=-1;c<=1;c++){
-          const zc=c<0?rz:c>0?cell-rz:0;
-          if(xy+zc*zc>limit+1e-13)continue;
-          for(let q=offsets[row+c],end=offsets[row+c+1];q<end;q++){
-            const dx=x-xyz[3*q],dy=y-xyz[3*q+1],dz=z-xyz[3*q+2],d2=dx*dx+dy*dy+dz*dz;
-            if(d2>limit)continue;
-            const v=ids[q],d=Math.sqrt(d2);
-            if(d<best-TIE||d<=best+TIE&&v<nearest){best=Math.min(best,d);nearest=v;limit=(best+TIE)**2;}
-          }
+        const first=xy+rz*rz>limit+1e-13?row:row-1,last=xy+(cell-rz)**2>limit+1e-13?row+1:row+2;
+        for(let q=offsets[first],end=offsets[last];q<end;q++){
+          const dx=x-xyz[3*q],dy=y-xyz[3*q+1],dz=z-xyz[3*q+2],d2=dx*dx+dy*dy+dz*dz;
+          if(d2>limit)continue;
+          const v=ids[q],d=Math.sqrt(d2);
+          // The first hit must supersede even a skipped candidate just
+          // beyond the radius. On a boundary tie repeat without pruning.
+          if(nearest<0&&(d+TIE)**2>=limit){retry=true;continue queries;}
+          if(d<best-TIE||d<=best+TIE&&v<nearest){best=Math.min(best,d);nearest=v;limit=(best+TIE)**2;}
         }
       }
     }
     if(nearest>=0)seeds[i]=nearest;
+    retry=false;i++;
   }
 }
 
@@ -107,7 +125,7 @@ function naturalX(H,P,seeds,c=0) {
 // Cross sections of the actual leg/hips. A sliding cuff follows these measured
 // circumferences; a free pull never changes the wearer's fitted coordinates.
 class BodySections {
-  constructor(layer,side,top) {
+  constructor(layer,side,top,measureBand=false) {
     this.side=side;this.top=top;this.leg=Boolean(side);
     const mark=layer.H.landmarks, limb=side>0?'left':'right';
     this.hip=mark[limb+'Hip'].position;this.knee=mark[limb+'Knee'].position;this.ankle=mark[limb+'Ankle'].position;
@@ -121,8 +139,25 @@ class BodySections {
     }
     this.low=top-(this.leg?.13+2*this.maxDrop:.065+1.9*this.maxDrop);
     this.rows=Math.ceil((top+.015-this.low)/.004)+1;this.step=(top+.015-this.low)/(this.rows-1);
-    this.bins=96;this.radius=new Float32Array(this.bins*this.rows).fill(Infinity);
+    this.bins=96;this.radius=new Float32Array(this.bins*this.rows);
     this.slip=new Float32Array(this.bins);
+    // The welt uses only a few cross sections. Keep the immutable standing
+    // surface for a later slide, which can reach the ankle.
+    this.surface=layer;
+    this.firstRow=this.rows;
+    if(!measureBand)this.measure(0);
+  }
+  measureBand(levels) {
+    if(this.firstRow!==this.rows)return;
+    let low=this.top;
+    for(const row of levels)for(const y of row)low=Math.min(low,y);
+    this.measure(Math.max(0,Math.floor((low-this.low)/this.step)-2));
+  }
+  measure(firstRow) {
+    this.radius.fill(Infinity);
+    const {surface:layer,side,top}=this;
+    this.firstRow=firstRow;
+    if(!firstRow)this.surface=null;
     const P=layer.skin,X=restOf(layer.H).base3,center=new THREE.Vector2(),tau=2*Math.PI;
     const cos=Array.from({length:this.bins},(_,i)=>Math.cos(tau*i/this.bins)),sin=cos.map((_,i)=>Math.sin(tau*i/this.bins));
     const add=(row,ax,az,bx,bz)=>{
@@ -137,15 +172,16 @@ class BodySections {
         if(t>.014 && u>=-1e-7 && u<=1+1e-7)this.radius[row*this.bins+k]=Math.min(this.radius[row*this.bins+k],t);
       }
     };
-    const ceiling=top+.015;
-    for(const face of layer.H.faces3){
-      const a=3*face[0];
-      const by=P[3*face[1]+1],cy=P[3*face[2]+1],dy=P[3*face[face.length-1]+1];
-      if(Math.min(P[a+1],by,cy,dy)>ceiling||Math.max(P[a+1],by,cy,dy)<this.low)continue;
-      for(let k=1;k<face.length-1;k++){
-        const b=3*face[k],c=3*face[k+1];
+    const ceiling=top+.015,floor=this.low+this.step*firstRow-1e-10;
+    const faces=packedFaces(layer.H.faces3);
+    for(let q=0;q<faces.length;q+=4){
+      const a=3*faces[q],tri=faces[q+3]<0;
+      const by=P[3*faces[q+1]+1],cy=P[3*faces[q+2]+1],dy=tri?cy:P[3*faces[q+3]+1];
+      if(Math.min(P[a+1],by,cy,dy)>ceiling||Math.max(P[a+1],by,cy,dy)<floor)continue;
+      for(let k=1;k<=(tri?1:2);k++){
+        const b=3*faces[q+k],c=3*faces[q+k+1];
         if(side && side*(X[a]+X[b]+X[c])<0)continue;
-        const lo=Math.max(0,Math.ceil((Math.min(P[a+1],P[b+1],P[c+1])-this.low)/this.step));
+        const lo=Math.max(firstRow,Math.ceil((Math.min(P[a+1],P[b+1],P[c+1])-this.low)/this.step));
         const hi=Math.min(this.rows-1,Math.floor((Math.max(P[a+1],P[b+1],P[c+1])-this.low)/this.step));
         for(let row=lo;row<=hi;row++){
           const y=this.low+this.step*row;this.center(y,center);let xx,zz;
@@ -160,9 +196,10 @@ class BodySections {
     }
     // Exact slices through coincident vertices can omit a ray at the seam.
     const copy=this.radius.slice();
-    for(let k=0;k<this.radius.length;k++)if(!Number.isFinite(copy[k])){
+    for(let k=firstRow*this.bins;k<this.radius.length;k++)if(!Number.isFinite(copy[k])){
       const row=Math.floor(k/this.bins),col=k%this.bins;
       for(let d=1;d<=this.bins;d++){
+        if(firstRow&&row-d<firstRow)break;
         const near=[copy[row*this.bins+(col+d)%this.bins],copy[row*this.bins+(col-d+this.bins)%this.bins],
           copy[Math.min(this.rows-1,row+d)*this.bins+col],copy[Math.max(0,row-d)*this.bins+col]].find(Number.isFinite);
         if(near!==undefined){this.radius[k]=near;break;}
@@ -172,6 +209,7 @@ class BodySections {
   // A refit needs the cross sections to press the skin. Only an actual
   // slide needs coordinates for every cloth vertex in their reach.
   prepareSlide(layer) {
+    if(this.firstRow)this.measure(0);
     this.coarse??=this.coordinates(layer.worn,layer.wornX,layer.below,layer.bandDepth?.coarse);
     this.fine??=this.coordinates(layer.fineWorn,layer.fineWornX,layer.fineBelow,layer.bandDepth?.fine);
   }
@@ -182,6 +220,8 @@ class BodySections {
   }
   sample(y,k,frac) {
     const row=THREE.MathUtils.clamp((y-this.low)/this.step,0,this.rows-1.0001),i=Math.floor(row)*this.bins+k,n=(k+1)%this.bins-k,t=row-Math.floor(row);
+    // A missing seam ray may need a row below the measured band.
+    if(this.firstRow && (row<this.firstRow || !Number.isFinite(this.radius[i]+this.radius[i+n]+this.radius[i+this.bins]+this.radius[i+this.bins+n])))this.measure(0);
     return (1-t)*(this.radius[i]*(1-frac)+this.radius[i+n]*frac)+t*(this.radius[i+this.bins]*(1-frac)+this.radius[i+this.bins+n]*frac);
   }
   coordinates(P,X,B,depth) {
@@ -235,6 +275,7 @@ class BodySections {
 // distinct surface patches. A depth buffer or a single pelvic radius loses this distinction.
 function layOver(outer,inner,innerPos) {
   const H=outer.H,skin=outer.skin,N=outer.skinNormals,out=outer.overPos??=outer.finePos.slice();
+  const loft=outer.loft+inner.loft;
   out.set(outer.finePos);
   const support=outer.layerDepth??=new Float32Array(H.n3);support.fill(0);
   const queue=[],bottom=Math.min(...outer.tops)-.49;
@@ -244,7 +285,7 @@ function layOver(outer,inner,innerPos) {
     const v=inner.fineSeed[i],j=3*v,x=innerPos[k]-skin[j],y=innerPos[k+1]-skin[j+1],z=innerPos[k+2]-skin[j+2];
     const d=x*N[j]+y*N[j+1]+z*N[j+2];
     if(d<-.001 || d>.032 || x*x+y*y+z*z>.037**2)continue;
-    const height=d+.0021;
+    const height=d+.0021+loft;
     if(height>support[v]){if(support[v]===0)queue.push(v);support[v]=height;}
   }
   const {start,list}=H.vf3;
@@ -269,7 +310,7 @@ function layOver(outer,inner,innerPos) {
     // the two sides of a fold. Spread only the inner garment's displacement
     // across its two bank rings before enforcing the final clearance.
     even(out,outer.finePos,outer.slack,RINGS);
-    tent(out,outer.slack,null,innerPos,inner.fineNormals,null,LAYER_GAP,true);
+    tent(out,outer.slack,null,innerPos,inner.fineNormals,null,LAYER_GAP+loft,true);
   }
   outer.drawSurface(out);return out;
 }
@@ -379,8 +420,11 @@ function slackOf(P,seed,S,N,pairs,faces,previous){
 function mark(slack,seed,N,N0,clean){
   const {fixed,pairs,how,was,list,start,near}=slack,n=fixed.length;how.set(fixed);
   for(let e=0;e<pairs.length;e+=2){
-    const a=pairs[e],b=pairs[e+1],i=3*seed[a],j=3*seed[b],groove=N0===clean?0:N0[i]*N0[j]+N0[i+1]*N0[j+1]+N0[i+2]*N0[j+2]-clean[i]*clean[j]-clean[i+1]*clean[j+1]-clean[i+2]*clean[j+2];
-    const t=Math.min(1,Math.max(0,(BANK[0]+groove-(N[i]*N[j]+N[i+1]*N[j+1]+N[i+2]*N[j+2]))/(BANK[0]-BANK[1])));if(!t)continue;
+    const a=pairs[e],b=pairs[e+1],i=3*seed[a],j=3*seed[b];
+    const groove=N0===clean||!WHOLE.grooves[seed[a]]&&!WHOLE.grooves[seed[b]]?0:N0[i]*N0[j]+N0[i+1]*N0[j+1]+N0[i+2]*N0[j+2]-clean[i]*clean[j]-clean[i+1]*clean[j+1]-clean[i+2]*clean[j+2];
+    const fold=BANK[0]+groove-(N[i]*N[j]+N[i+1]*N[j+1]+N[i+2]*N[j+2]);
+    if(fold<=0)continue;
+    const t=Math.min(1,fold/(BANK[0]-BANK[1]));
     const w=t*t*(3-2*t);if(w>how[a])how[a]=w;if(w>how[b])how[b]=w;
   }
   // Propagate from the few vertices on a fold, not across every pair.
@@ -442,15 +486,25 @@ function tent(P,slack,seed,skin,normals,used,clear,sheet){
     if(a<0||c<0||a>=nx||c>=nz||used&&used[v]===used[v+1])continue;
     const k=(a*ny+b)*nz+c;next[v]=head[k];head[k]=v;
   }
+  // Both passes query the same 27 cells. Retain only points close enough
+  // to lift the fabric, in the original order, while summing the normals.
+  const candidates=[], reach2=REACH*REACH+Math.max(RISE,clear)**2;
   for(let pass=0;pass<TENT;pass++)for(let q=0;q<count;q++){
     if(!left[q])continue;
+    let n=0;
     const o=3*list[q],x=P[o],y=P[o+1],z=P[o+2],ca=Math.floor((x-x0)/CELL),cb=Math.floor((y-y0)/CELL),cc=Math.floor((z-z0)/CELL);let ax=0,ay=0,az=0,high=-clear;
     // out: the way the skin round the vertex faces, all of it within CELL (a fold's two banks: out of the fold)
     for(let a=ca-1;a<=ca+1;a++)for(let b=cb-1;b<=cb+1;b++)for(let c=cc-1;c<=cc+1;c++){
       if(a<0||b<0||c<0||a>=nx||b>=ny||c>=nz)continue;
       const k=(a*ny+b)*nz+c;
-      for(let r=head[k];r>=0;r=next[r]){const j=3*r,dx=skin[j]-x,dy=skin[j+1]-y,dz=skin[j+2]-z;const w=1-(dx*dx+dy*dy+dz*dz)/(CELL*CELL);if(w>0){ax+=w*normals[j];ay+=w*normals[j+1];az+=w*normals[j+2];}}
+      for(let r=head[k];r>=0;r=next[r]){
+        const j=3*r,dx=skin[j]-x,dy=skin[j+1]-y,dz=skin[j+2]-z,d2=dx*dx+dy*dy+dz*dz;
+        if(d2<=reach2)candidates[n++]=j;
+        const w=1-d2/(CELL*CELL);
+        if(w>0){ax+=w*normals[j];ay+=w*normals[j+1];az+=w*normals[j+2];}
+      }
     }
+    if(!n)continue;
     // ... or the way the fabric's own faces face there, where that is much the same way: over a fold's bank the
     // skin round the vertex faces along the fabric, and what stands through it is not lifted clear
     let fx=0,fy=0,fz=0;
@@ -461,13 +515,11 @@ function tent(P,slack,seed,skin,normals,used,clear,sheet){
     }
     const l=Math.sqrt(ax*ax+ay*ay+az*az),fl=Math.sqrt(fx*fx+fy*fy+fz*fz);
     if(fl>1e-12&&(l<1e-6||fx*ax+fy*ay+fz*az>ALIKE*fl*l)){ax=fx/fl;ay=fy/fl;az=fz/fl;}else if(l<1e-6)continue;else{ax/=l;ay/=l;az/=l;}
-    for(let a=ca-1;a<=ca+1;a++)for(let b=cb-1;b<=cb+1;b++)for(let c=cc-1;c<=cc+1;c++){
-      if(a<0||b<0||c<0||a>=nx||b>=ny||c>=nz)continue;
-      const k=(a*ny+b)*nz+c;
-      for(let r=head[k];r>=0;r=next[r]){const j=3*r,dx=skin[j]-x,dy=skin[j+1]-y,dz=skin[j+2]-z,h=dx*ax+dy*ay+dz*az;if(h<=high||h>=RISE)continue;
+    for(let r=0;r<n;r++){
+        const j=candidates[r],dx=skin[j]-x,dy=skin[j+1]-y,dz=skin[j+2]-z,h=dx*ax+dy*ay+dz*az;if(h<=high||h>=RISE)continue;
         // (in part toward the rim of its reach and toward RISE: what is drawn must not turn on a skin vertex just in or out)
         const side=Math.min(1,(1-(dx*dx+dy*dy+dz*dz-h*h)/(REACH*REACH))/EDGE),up=Math.min(1,(RISE-h)/(EDGE*RISE));if(side<=0)continue;
-        const seen=(h+clear)*side*side*(3-2*side)*up*up*(3-2*up)-clear;if(seen>high)high=seen;}
+        const seen=(h+clear)*side*side*(3-2*side)*up*up*(3-2*up)-clear;if(seen>high)high=seen;
     }
     if(high>-clear){const lift=(high+clear)*left[q];P[o]+=lift*ax;P[o+1]+=lift*ay;P[o+2]+=lift*az;}
   }
@@ -483,7 +535,10 @@ function span(P,from,slack,seed,S,N,clear,used,sheet,mask=null,S0=null,N0=null,d
       if(WHOLE.skin?.length!==S0.length){WHOLE.skin=new Float32Array(S0.length);WHOLE.normals=new Float32Array(S0.length);}
       const all=WHOLE.skin,normals=WHOLE.normals;all.set(S0);normals.set(N0);
       for(let v=0,o=0;v<mask.length;v++,o+=3)if(mask[v]){all[o]=S[o];all[o+1]=S[o+1];all[o+2]=S[o+2];normals[o]=N[o];normals[o+1]=N[o+1];normals[o+2]=N[o+2];}
-      if(WHOLE.clean?.length!==N0.length)WHOLE.clean=new Float32Array(N0.length);unpressedNormals(S0,N0,WHOLE.clean);
+      if(WHOLE.clean?.length!==N0.length){
+        WHOLE.clean=new Float32Array(N0.length);WHOLE.grooves=new Uint8Array(N0.length/3);
+      }
+      unpressedNormals(S0,N0,WHOLE.clean,WHOLE.grooves);
       WHOLE.of=S;WHOLE.over=S0;WHOLE.draw=draw;
     }
     S=WHOLE.skin;N=WHOLE.normals;
@@ -615,9 +670,13 @@ export class Legwear {
       this.folds=[];
       for(let i=0;i<F.n;i++){
         const x=P[3*i],y=P[3*i+1],z=P[3*i+2];
-        const distance=Math.min(Math.abs(y-L.leftKnee.position[1]),1.5*Math.abs(y-L.leftAnkle.position[1]-.02));
+        const knee=y-L.leftKnee.position[1], ankle=y-L.leftAnkle.position[1]-.02;
+        const distance=Math.min(Math.abs(knee),1.5*Math.abs(ankle));
         if(distance>=.070)continue;
-        const phase=2*Math.PI*(y-L.leftKnee.position[1])/.029+1.45*Math.sin(36*x+13*y)+.48*Math.sin(54*z);
+        // Shorter folds stack around an ankle. Bind phase to the cut so a
+        // wrinkle cannot swim through the yarn as the joint moves.
+        const winding=distance===Math.abs(knee)?knee/.029:ankle/.021;
+        const phase=2*Math.PI*winding+1.45*Math.sin(36*x+13*y)+.48*Math.sin(54*z);
         const peak=.0025*(1-THREE.MathUtils.smoothstep(distance,.016,.070));
         this.folds.push({i,peak,phase});
       }
@@ -637,22 +696,23 @@ export class Legwear {
   fitStanding(fitted) {
     const G=this.asset,n=G.n,b=G.bind,src=this.source.src,rest=new Float32Array(3*n);
     for(let i=0;i<n;i++){const v=3*(src?src[i]:i);rest[3*i]=fitted[v];rest[3*i+1]=fitted[v+1];rest[3*i+2]=fitted[v+2];}
-    const seed=Uint32Array.from({length:n},(_,i)=>{
+    const parent=this.bindingSeed??=Uint32Array.from({length:n},(_,i)=>{
       const j=9*i;let best=0;
       for(let k=1;k<3;k++)if(b[j+3+k]>b[j+3+best])best=k;
       return b[j+best];
     });
-    nearestSeeds(this.H,this.skin,rest,seed,seedWork);
-    this.correctSkin(rest,seed,Uint32Array.from({length:n},(_,i)=>i));
+    const seed=parent.slice(),control=this.all.subarray(0,n);
+    nearestSeeds(this.H,this.skin,rest,seed);
+    this.correctSkin(rest,seed,control);
     // Subdivision weights never change. Resolve each fine sample's parent
     // in the control cage once, then reuse it across shapes and poses.
-    this.parents??=strongestParents(this.fine,strongestParents(this.mid,Uint32Array.from({length:n},(_,i)=>i)));
+    this.parents??=strongestParents(this.fine,strongestParents(this.mid,control));
     const fineSeed=new Uint32Array(this.parents.length);
     for(let i=0;i<fineSeed.length;i++)fineSeed[i]=seed[this.parents[i]];
     const draft=applyRows(this.fine,applyRows(this.mid,rest,new Float32Array(3*this.mid.n)),new Float32Array(3*this.fine.n)),fineRest=draft.slice();
     // twice: in a deep crease (the groin of a leg turned in under the pelvis) the first push out from one side can
     // leave the vertex nearer the other side, under its skin; the second pass sees that side
-    nearestSeeds(this.H,this.skin,fineRest,fineSeed,seedWork);
+    nearestSeeds(this.H,this.skin,fineRest,fineSeed);
     const pushed=[];
     this.correctSkin(fineRest,fineSeed,this.all,null,this.clear(),0,pushed);
     this.correctSkin(fineRest,fineSeed,pushed);this.joinSeams(fineRest,CLOSED);
@@ -808,9 +868,19 @@ export class Legwear {
   // The yarn's thickness, in denier: how dense the knit reads, how far a pull must go to break it (tearReach) and how
   // far a break opens and runs (StockingRuns.open).
   setDenier(value) {
+    const prior=this.denier;
     this.denier=THREE.MathUtils.clamp(value,3,150);
     this.density.value=this.denier/DENIER;
     this.stiffness=1+.32*(this.denier-20)/130+(this.asset.cut==='shape'?.18:0);
+    // Dimensionless knit drag, referenced to the original 20 D stocking.
+    const yarn=this.hose ? Math.sqrt(this.denier/20)-1 : 0;
+    this.dragRatio=1+.14*yarn;
+    // Additional spacing between garments, relative to the 20 D fit.
+    this.loft=.00020*yarn;
+    if(prior!==this.denier && this.hose && this.drawn){
+      if(this.pantyhose)this.surfaceRevision++;
+      if(this.stood||this.warp?.taut||this.active.length)this.drawSurface(this.drawn);
+    }
   }
   // how much further than a 20 D knit a pull goes before this one breaks
   tearReach() {return .8+.01*Math.min(80,this.denier)+.005*Math.max(0,this.denier-80);}
@@ -822,8 +892,7 @@ export class Legwear {
     if(!this.cuffPressure) {
       // Charts measure the standing skin. Reuse them only with that exact
       // contact fit, and never transfer an earlier slide from its mutable bins.
-      const charts=this.standing.charts??=this.stood?this.stoodSections(healthy):this.tops.map((top,part)=>
-        new BodySections(this,this.legCuffs?(part?-1:1):0,top));
+      const charts=this.standing.charts??=this.stoodSections(healthy);
       if(!this.stood)charts.forEach((s,part)=>{
         if(!this.sections.has(part)){s.slip.fill(0);this.sections.set(part,s);}
       });
@@ -842,10 +911,17 @@ export class Legwear {
     const s=this.stood;return s?carry(P,seeds,skin,normals,s.skin,s.normals,null,new Float32Array(P.length),edgePair(this.H)):P;
   }
   stoodSections(healthy) {
-    const s=this.stood,worn=this.asStood(this.worn,this.wornSeed,healthy,this.skinNormals),tops=this.tops.map(()=>-Infinity);
-    for(let i=0;i<worn.length/3;i++){const p=this.legCuffs&&this.wornX[i]<0?1:0;tops[p]=Math.max(tops[p],worn[3*i+1]);}
-    const as=Object.create(this,{H:{value:s.H},skin:{value:s.skin}});
-    return tops.map((top,part)=>new BodySections(as,this.legCuffs?(part?-1:1):0,top));
+    let tops=this.tops;
+    if(this.stood){
+      const worn=this.asStood(this.worn,this.wornSeed,healthy,this.skinNormals);
+      tops=tops.map(()=>-Infinity);
+      for(let i=0;i<worn.length/3;i++){const p=this.legCuffs&&this.wornX[i]<0?1:0;tops[p]=Math.max(tops[p],worn[3*i+1]);}
+    }
+    // A posed fit already has an immutable standing surface. Otherwise
+    // snapshot it once for both legs before their pressure moves the skin.
+    const skin=this.stood?.skin??(this.legCuffs?this.skin.slice():this.skin);
+    const source={H:this.stood?.H??this.H,skin,asset:this.asset,pantyhose:this.pantyhose};
+    return tops.map((top,part)=>new BodySections(source,this.legCuffs?(part?-1:1):0,top,this.legCuffs));
   }
   fitOver(briefs,belt) {
     const under=briefs?.mesh.visible && briefs.state!=='detached' ? briefs:null;
@@ -950,7 +1026,7 @@ export class Legwear {
   slideCuff(dt) {
     this.holdAge+=dt;
     const c=this.cuff,down=-this.rawDrag.y;
-    const friction=this.legCuffs && this.welt==='grip' ? 1.65 : this.asset.cut==='shape' ? 1.35 : 1;
+    const friction=this.dragRatio*(this.legCuffs && this.welt==='grip' ? 1.65 : this.asset.cut==='shape' ? 1.35 : 1);
     if(!c || this.holdAge<.18 || down<(this.legCuffs?.052:.041)*friction || down<1.30*Math.abs(this.rawDrag.x))return;
     if(!c.section) {
       const chart=this.sections.get(c.part)??new BodySections(this,c.side,c.top);
@@ -1172,11 +1248,11 @@ export class Legwear {
   advance(dt) {
     if(this.gripped && this.state!=='detached'){this.slideCuff(dt);this.checkTension();}
     if(this.state==='detached'){this.advanceFree(dt);return;}
-    const p=this.pos,q=this.prev,r=this.cuffPressure?.applied?this.cuffPressure.coarseRest:this.rest, damping=Math.exp(-(this.gripped?9:13)*dt);
+    const p=this.pos,q=this.prev,r=this.cuffPressure?.applied?this.cuffPressure.coarseRest:this.rest, damping=Math.exp(-(this.gripped?9:13)*this.dragRatio*dt);
     if(!this.gripped && this.elapsed>.28) {
       // With the hand gone and the elastic rebound spent, neighbouring panels
       // settle onto their fitted coordinates instead of balancing seam forces.
-      const decay=Math.exp(-21*dt);let error=0;
+      const decay=Math.exp(-21*dt/this.dragRatio);let error=0;
       for(const i of this.active)for(let c=0;c<3;c++){const k=3*i+c;q[k]=p[k];p[k]=r[k]+(p[k]-r[k])*decay;}
       this.correctSkin(p,this.seed,this.active);
       for(const i of this.active){const o=3*i;error=Math.max(error,(p[o]-r[o])**2+(p[o+1]-r[o+1])**2+(p[o+2]-r[o+2])**2);}
@@ -1207,7 +1283,7 @@ export class Legwear {
         const o=3*i,w=.45*f;
         p[o]+=(this.grabStart[o]+this.hand.x-p[o])*w;p[o+1]+=(this.grabStart[o+1]+this.hand.y-p[o+1])*w;p[o+2]+=(this.grabStart[o+2]+this.hand.z-p[o+2])*w;
       }
-      this.correctSkin(p,this.seed,this.active,null,this.clear(),this.hose&&k===3?.34*this.stiffness:0);
+      this.correctSkin(p,this.seed,this.active,null,this.clear(),this.hose&&k===3?.34*this.dragRatio:0);
     }
     // The narrow folded edges of the source waistband should travel together.
     // Broad panels can extend much further than the sewn edge is wide.
@@ -1295,8 +1371,13 @@ export class Legwear {
       }
       if(length<1e-12||now>=length*.90)continue;
       const compression=THREE.MathUtils.smoothstep(1-Math.sqrt(now/length),.05,.31);
-      const wave=.5+.5*Math.cos(phase+.56*compression*Math.sin(.47*phase));
-      const lift=peak*compression*wave*wave;
+      // Compress adjacent courses into a main ridge and a smaller return
+      // fold. Heavier yarn produces a wider crest rather than a sharper tip.
+      const angle=phase+.56*compression*Math.sin(.47*phase);
+      const wave=.5+.5*Math.cos(angle);
+      const ridge=wave*wave+(this.dragRatio-1)*wave*(1-wave);
+      const returnFold=.5-.5*Math.cos(2*angle+.76);
+      const lift=peak*compression*(ridge+.32*compression*(1-ridge)*returnFold*returnFold);
       const s=this.fineSeed[i],j=3*s,N=warp?.mask[s]?warp.NR3:this.skinNormals;
       out[o]+=N[j]*lift;out[o+1]+=N[j+1]*lift;out[o+2]+=N[j+2]*lift;
     }
@@ -1357,12 +1438,19 @@ export class Legwear {
   // fraction of a millimetre between the face's corners; refine the fabric under the hand if that is seen.
   tent(P,warp){
     const F=this.fine.faces,was=this.tented??=[],now=[],over=this.over,seed=this.fineSeed,slot=this.drawSlot??this.slot;
-    if(warp&&this.held)for(let f=0;f<F.length;f++){
-      const q=F[f];if(q.length!==4||slot[f]<0||!(over[q[0]]||over[q[1]]||over[q[2]]||over[q[3]]))continue;
+    const {faceStart,round}=this.slack;
+    if(warp&&this.held)for(const i of this.contactPatch)for(let k=faceStart[i];k<faceStart[i+1];k++){
+      const f=round[k],q=F[f];
+      if(q.length!==4||slot[f]<0||q.find(v=>over[v])!==i)continue;
       const a=3*q[0],b=3*q[1],c=3*q[2],d=3*q[3],N=warp.NR3;let nx=0,ny=0,nz=0;
       for(const v of q){const j=3*seed[v];nx+=N[j];ny+=N[j+1];nz+=N[j+2];}
-      // (twice how far the first diagonal's middle stands under the second's, along four normals: 0.1 mm)
-      if((P[a]+P[c]-P[b]-P[d])*nx+(P[a+1]+P[c+1]-P[b+1]-P[d+1])*ny+(P[a+2]+P[c+2]-P[b+2]-P[d+2])*nz<-8e-4)now.push(f);
+      // On a skewed patch the diagonals cross away from their midpoints.
+      // Measure their separation on their common perpendicular, oriented
+      // outwards by the four skin normals. Switch for a ridge over 0.1 mm.
+      const ux=P[c]-P[a],uy=P[c+1]-P[a+1],uz=P[c+2]-P[a+2],vx=P[d]-P[b],vy=P[d+1]-P[b+1],vz=P[d+2]-P[b+2];
+      const x=uy*vz-uz*vy,y=uz*vx-ux*vz,z=ux*vy-uy*vx;
+      const h=(P[b]-P[a])*x+(P[b+1]-P[a+1])*y+(P[b+2]-P[a+2])*z;
+      if(h*Math.sign(x*nx+y*ny+z*nz)>.0001*Math.sqrt(x*x+y*y+z*z))now.push(f);
     }
     if(now.length===was.length&&now.every((f,k)=>f===was[k]))return;
     const index=this.mesh.geometry.index,I=index.array;
@@ -1411,7 +1499,7 @@ export class Legwear {
     if(taut&&P.length===3*seed.length){
       span(out,P,this.slack,seed,R3,NR3,this.clear(),this.H.vf3.start,this.hose,mask,this.skin,this.skinNormals,version);
       const under=this.layering?.under;
-      if(under?.drawnWarp===version)tent(out,this.slack,null,under.bent,under.fineNormals,null,LAYER_GAP,true);
+      if(under?.drawnWarp===version)tent(out,this.slack,null,under.bent,under.fineNormals,null,LAYER_GAP+this.loft+under.loft,true);
       this.joinSeams(out);
     }
     // A hand holding the tissue under the fabric (figure.js): the skin leaves 1.4 mm under the glove. The fabric
@@ -1433,18 +1521,24 @@ export class Legwear {
         // room: how far each vertex may come down; drop: how far it does
         let drop=this.drop??=new Float32Array(seed.length),next=this.dropNext??=new Float32Array(seed.length);
         const room=this.room??=new Float32Array(seed.length),own=[];
-        let over=this.over??=new Float32Array(seed.length),overNext=this.overNext??=new Float32Array(seed.length);
+        const over=this.over??=new Float32Array(seed.length);
         for(let i=0,o=0;i<seed.length;i++,o+=3){
           const s=seed[i];
           over[i]=mask[s]&&(probe[o]!==out[o]||probe[o+1]!==out[o+1]||probe[o+2]!==out[o+2])?1:0;if(over[i])own.push(i);
         }
-        const E=this.slack.pairs;
-        for(let ring=0;ring<4;ring++){
-          overNext.set(over);
-          for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];overNext[a]=Math.max(overNext[a],over[b]-.25);overNext[b]=Math.max(overNext[b],over[a]-.25);}
-          [over,overNext]=[overNext,over];
+        // Traverse the contacted rings only. The fourth ring can receive
+        // normal displacement but has no sideways correction of its own.
+        const {start,near}=this.slack,patch=this.contactPatch=own.slice();
+        for(let ring=1,at=0;ring<4;ring++){
+          const end=patch.length;
+          for(;at<end;at++){
+            const v=patch[at];
+            for(let k=start[v];k<start[v+1];k++){
+              const i=near[k];if(over[i])continue;
+              over[i]=1-ring*.25;patch.push(i);
+            }
+          }
         }
-        this.over=over;this.overNext=overNext;
         for(let i=0,o=0;i<seed.length;i++,o+=3){
           const s=seed[i],j=3*s,nx=NR3[j],ny=NR3[j+1],nz=NR3[j+2];
           let x=out[o]-R3[j],y=out[o+1]-R3[j+1],z=out[o+2]-R3[j+2];const h=x*nx+y*ny+z*nz,w=mask[s]?over[i]:0;
@@ -1453,7 +1547,10 @@ export class Legwear {
         }
         for(let ring=0;ring<4;ring++){
           next.set(drop);
-          for(let e=0;e<E.length;e+=2){const a=E[e],b=E[e+1];next[a]=Math.max(next[a],.6*drop[b]);next[b]=Math.max(next[b],.6*drop[a]);}
+          for(const i of patch)if(drop[i]){
+            const spread=.6*drop[i];
+            for(let k=start[i];k<start[i+1];k++){const j=near[k];if(next[j]<spread)next[j]=spread;}
+          }
           [drop,next]=[next,drop];
         }
         this.drop=drop;this.dropNext=next;
@@ -1466,7 +1563,10 @@ export class Legwear {
           const o=3*i,j=3*seed[i];if(probe[o]===out[o]&&probe[o+1]===out[o+1]&&probe[o+2]===out[o+2])continue;
           out[o]=probe[o];out[o+1]=probe[o+1];out[o+2]=probe[o+2];
           const d=(out[o]-R3[j])*NR3[j]+(out[o+1]-R3[j+1])*NR3[j+1]+(out[o+2]-R3[j+2])*NR3[j+2];
-          if(d<.0001){out[o]+=(.0001-d)*NR3[j];out[o+1]+=(.0001-d)*NR3[j+1];out[o+2]+=(.0001-d)*NR3[j+2];}
+          // A glancing projection can slide a corner past the skin ridge it
+          // covered. When clearance runs out, pin to the contact normal
+          // instead of retaining the tangential offset across the crease.
+          if(d<.0001)for(let k=0;k<3;k++)out[o+k]=R3[j+k]+.0001*NR3[j+k];
         }
       }
     }

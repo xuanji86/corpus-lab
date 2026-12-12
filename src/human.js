@@ -351,6 +351,7 @@ export function reactionOffsets(H, pose, out, entries = null) {
   const hl = L.leftHip.position, al = L.leftAnkle.position, hr = L.rightHip.position, ar = L.rightAnkle.position;
   const sl = L.leftElbow.position, sr = L.rightElbow.position;
   const tl = turns.left, tr = turns.right, d = [0, 0, 0];
+  const spine=pose.spine, hipY=(hl[1]+hr[1])*.5;
   const turn = (w, t, c, x, y, z) => {
     if (!w) return;
     const rx = x - c[0], ry = y - c[1], rz = z - c[2];
@@ -364,6 +365,14 @@ export function reactionOffsets(H, pose, out, entries = null) {
     turn(R.leg[k], tl.leg, hl, x, y, z); turn(R.foot[k], tl.foot, al, x, y, z);
     turn(R.leg[mk], tr.leg, hr, x, y, z); turn(R.foot[mk], tr.foot, ar, x, y, z);
     turn(R.arm[k], tl.arm, sl, x, y, z); turn(R.arm[mk], tr.arm, sr, x, y, z);
+    // Distribute the lower back's counter-rotation across the waist.
+    // Both ends of the arc meet the rigid transforms with zero slope.
+    if(spine && y>hipY && y<hipY+.10 && !R.arm[k] && !R.arm[mk]){
+      const q=(y-hipY)*10, w=.2*16*q*q*(1-q)*(1-q);
+      d[0]+=w*(spine[2]*(y-hipY)-spine[1]*z);
+      d[1]+=w*(spine[0]*z-spine[2]*x);
+      d[2]+=w*(spine[1]*x-spine[0]*(y-hipY));
+    }
     out[o] = d[0]; out[o + 1] = d[1]; out[o + 2] = d[2];
   }
   return out;
@@ -557,23 +566,42 @@ function matchHands(src, base0, marks) {
     const sign = s ? -1 : 1, hand = [], near = side.near.map(n => n[0]);
     for (let j = 0; j < side.arm.length; j++) if (side.share[j] > .95 && src.base0[3 * side.arm[j] + 1] < src.landmarks[side.wrist].position[1] + .01) hand.push(side.arm[j]);
     if (!hand.length || !near.length) continue;
-    const gap = ({ P1, N1 }, Q, a, stop=-Infinity) => { // nearest hand point off the skin, along the skin's normal, with the hand turned by a (rad, outward)
+    // During bisection a hand point moves by at most its remaining arc
+    // length. Drop pairs that cannot enter the contact disc or reach the
+    // requested clearance anywhere in the remaining interval.
+    let candidates;
+    const gap = ({ P1, N1 }, Q, a, stop=-Infinity, half=0) => {
       const c = side.elbow, cs = Math.cos(sign * a), sn = Math.sin(sign * a); let best = Infinity;
-      for (const h of hand) {
+      const next=half ? [] : null;
+      for (let i=0;i<hand.length;i++) {
+        const h=hand[i], list=candidates ? candidates[i] : near;
         const x = Q[3 * h] - c[0], y = Q[3 * h + 1] - c[1], hx = c[0] + x * cs - y * sn, hy = c[1] + x * sn + y * cs, hz = Q[3 * h + 2];
-        for (const v of near) {
+        const r=half && Math.hypot(x,y)*half+1e-12;
+        if (next) next.push([]);
+        for (const v of list) {
           const o = 3 * v, dx = hx - P1[o], dy = hy - P1[o + 1], dz = hz - P1[o + 2], d = dx * N1[o] + dy * N1[o + 1] + dz * N1[o + 2];
+          if (next) {
+            // Float32 unit normals can be slightly longer than one.
+            if (d > stop + r*1.000001) continue;
+            const tangent2=dx*dx+dy*dy+dz*dz-d*d;
+            if (tangent2 > (.025+r)**2 + 1e-6*(d*d+r*r)) continue;
+            next[i].push(v);
+          }
           if (d < best && dx * dx + dy * dy + dz * dz - d * d < .025 ** 2) {
-            if (d < stop) return d;
+            if (!next && d < stop) return d;
             best = d;
           }
         }
       }
+      if (next) candidates=next;
       return best;
     };
-    const want = gap(was, src.base0, 0);
+    const want = side.clearance ??= gap(was, src.base0, 0);
     let lo = -.25, hi = .25;
-    for (let it = 0; it < 24; it++) { const m = (lo + hi) / 2; if (gap(now, base0, m, want) < want) lo = m; else hi = m; }
+    for (let it = 0; it < 24; it++) {
+      const m = (lo + hi) / 2;
+      if (gap(now, base0, m, want, it===4 ? (hi-lo)/2 : 0) < want) lo = m; else hi = m;
+    }
     const a = sign * (lo + hi) / 2, c = side.elbow, cs = Math.cos(a), sn = Math.sin(a);
     const turn = (P, o, w) => { const x = P[o] - c[0], y = P[o + 1] - c[1], ca = Math.cos(w * a), sa = Math.sin(w * a); P[o] = c[0] + x * ca - y * sa; P[o + 1] = c[1] + x * sa + y * ca; };
     for (let j = 0; j < side.arm.length; j++) turn(base0, 3 * side.arm[j], side.share[j]);
@@ -1371,8 +1399,8 @@ function simTopology(H, P1, mob) {
 // softer and swings more. The belly runs across the mirror plane, and over skin the breasts' writer draws
 // (H.wide3: figure.js draws the tissue there as it draws a led leg's offsets); it stops WAIST_RIM rings of
 // vertices short of the edge of the pull reaction's reach and where the breasts' tissue begins.
-// lazy: per-style depth and laxity are a hand-set table; derive them from the macro targets' fat
-// thickness at build time (tools/build-body.mjs) if more styles come.
+// Base depth and laxity are per-style estimates. The local thigh radius
+// below is measured from the shaped, unposed leg.
 export const LOWER_STYLE = { standard: { depth: 1, lax: .3 }, full: { depth: 1.3, lax: .45 }, mature: { depth: 1.1, lax: .6 } };
 const WAIST_RIM = 4, WAIST_LAYER = [.010, .008, .005]; // m: the layer on a flat belly, more where the full end adds most; the least there is
 const lowerFrames = new WeakMap(), lowerFields = new WeakMap();
@@ -1453,7 +1481,13 @@ export function lowerRest(H,fields,near0) {
     const m = smooth(.1, .45, f) * smooth(.006, .035, Math.abs(x)) * smooth(knee + .05, knee + .15, y) * (1 - smooth(hip + .03, hip + .11, y)) * (1 - smooth(0, .25, near[i]));
     if (m < .02) continue;
     mob[i] = m;
-    depth[i] = m * style.depth * (.010 + full('buttocks', .022 * b[i]) + full('thigh', .016 * t[i]) + full('hips', .010 * h[i]));
+    // Measure girth in the rest frame so rotating a leg cannot change its
+    // spring rates. Limit the correction near the two joints.
+    const a=x>0?Ln.leftHip.position:Ln.rightHip.position, k=x>0?Ln.leftKnee.position:Ln.rightKnee.position;
+    const u=clamp((y-a[1])/(k[1]-a[1]),0,1);
+    const dx=x-a[0]-u*(k[0]-a[0]), dz=X1[o+2]-a[2]-u*(k[2]-a[2]);
+    const thickness=.016 + .1*clamp(Math.sqrt(dx*dx+dz*dz)-.078,-.03,.03)*4*u*(1-u);
+    depth[i] = m * style.depth * (.010 + full('buttocks', .022 * b[i]) + full('thigh', thickness * t[i]) + full('hips', .010 * h[i]));
   }
   // across: the tissue of the waist, one piece from side to side (a hand on the belly lies over the mirror plane)
   const across = new Uint8Array(n1);
@@ -1634,10 +1668,19 @@ export function fitWornGarment(H, G, shape, out = new Float32Array(3 * G.n), {st
   // A strap weight is a finite height ramp times this mobility factor. Where the
   // factor is zero, a finite height alone settles that the sample is no strap.
   const unstrapped=strapsOnly && !band && Number.isFinite(topRight) && Number.isFinite(topLeft) ? unstrappedRows(cage,H.mob1) : null;
+  // A settled stencil stays settled until one of its control points
+  // moves. Include writes from earlier in this pass as well as the last.
+  // A bridge starts on pass two and must still see every sample.
+  const moved=bridge ? null : new Uint8Array(G.n);
   for(let pass=0;pass<3;pass++) {
     let largest=0;
     for(let i=0;i<S.n;i++) {
       const start=S.rowStart[i], end=S.rowStart[i+1];
+      if(pass && moved && !H.skinSeeds.has(hint[i])){
+        let j=start;
+        while(j<end && moved[S.col[j]]<pass)j++;
+        if(j===end)continue;
+      }
       let x=0,y=0,z=0;
       if(unstrapped && unstrapped[i]) {
         for(let j=start;j<end;j++)y+=S.w[j]*out[3*S.col[j]+1];
@@ -1677,6 +1720,7 @@ export function fitWornGarment(H, G, shape, out = new Float32Array(3 * G.n), {st
       largest=Math.max(largest,Math.abs(lift));
       for(let j=start;j<end;j++) {
         const o=3*S.col[j], delta=.9*lift*S.w[j]*invNorm[i];
+        if(moved)moved[S.col[j]]=pass+1;
         out[o]+=normal.x*delta; out[o+1]+=normal.y*delta; out[o+2]+=normal.z*delta;
       }
     }

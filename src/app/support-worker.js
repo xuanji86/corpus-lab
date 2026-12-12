@@ -20,13 +20,18 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
     // and the offsets that take garments back to the standing cut.
     const {base0,D0}=data;
     const refine=(s,p)=>applyRows(s,p,new Float32Array(3*s.n));
-    const base1=refine(levels[0],base0), base2=refine(levels[1],base1), base3=refine(levels[2],base2);
-    const D3=levels.reduce((p,s)=>refine(s,p),D0);
+    const base1=data.base1??refine(levels[0],base0);
+    const transfer=[base1], result={};
+    if (!data.shape) {
+      const base2=refine(levels[1],base1), base3=refine(levels[2],base2);
+      const D3=levels.reduce((p,s)=>refine(s,p),D0);
+      Object.assign(result,{base0,base1,base2,base3,D0,D3});
+      transfer.push(base0,base2,base3,D0,D3);
+    }
     if (data.stance) stance=data.stance;
-    const transfer=[base0,base1,base2,base3,D0,D3];
-    let tissue;
-    if (data.tissue && stance) {
-      tissue=lowerRest({...stance,faces1,S1:levels[0],base0,base1},stance.fields,stance.near.slice());
+    const inputs=data.shape??(data.tissue && stance);
+    if (inputs) {
+      const tissue=result.tissue=lowerRest({...inputs,faces1,S1:levels[0],base0,base1},inputs.fields,inputs.near.slice());
       tissue.edges=Float64Array.from(tissue.edges);
       for (const s of [1,-1]) {
         tissue.tris[s]=Uint32Array.from(tissue.tris[s]);
@@ -34,6 +39,6 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
       }
       transfer.push(tissue.base,tissue.baseN,tissue.mob,tissue.side,tissue.muscle,tissue.across,tissue.edges);
     }
-    self.postMessage({base0,base1,base2,base3,D0,D3,tissue},transfer.map(a=>a.buffer));
+    self.postMessage(result,transfer.map(a=>a.buffer));
   };
 }

@@ -250,6 +250,43 @@ try {
   assert.ok(wear.bends>0 && !wear.remote && !wear.tears && wear.drawn>100 && wear.clean && wear.kept===wear.levels[2]
     && wear.levels[0]>0 && wear.levels[2]>wear.levels[0], 'Wear must accumulate under local tensile load, survive dye and reset only when redressed.');
 
+  const recovery=await evaluate(`(()=>{
+    const P=hoseProbe,l=__lab,g=P.layer();
+    P.pick('hoseWelt','grip');
+    const {affected,own}=g.cuffPressure, {start,list}=l.humanData.v3r;
+    const a=l.body.children[0].geometry.attributes.aFlush.array;
+    const peak=()=>affected.reduce((m,v)=>Math.max(m,a[list[start[v]]]||0),0);
+    const detail=l.body.children[0].geometry.attributes.aStudio;
+    const depth=()=>affected.reduce((m,v)=>Math.max(m,4*detail.getZ(list[start[v]])||0),0);
+    const compressed=affected.filter(v=>own[v]<-.0001).length;
+    P.pick('hoseChoices','none');
+    l.tick(1);const first=peak(),initialMm=depth();
+    l.tick(36);const later=peak(),laterMm=depth();
+    l.tick(180);const rest=peak(),restMm=depth();
+    P.pick('hoseChoices','sheer-stockings');P.pick('hoseWelt','wide');
+    return {compressed,first,later,rest,initialMm,laterMm,restMm};
+  })()`);
+  console.log('welt recovery',recovery);
+  assert.ok(recovery.initialMm>recovery.laterMm && recovery.laterMm>0 && recovery.restMm===0
+    && recovery.laterMm/recovery.initialMm<recovery.later/recovery.first,
+    'The drawn cuff groove must recover before the reddish tint, then clear.');
+  assert.ok(recovery.compressed>0 && recovery.first>.01 && recovery.first>recovery.later &&
+    recovery.later>0 && recovery.rest===0, 'The released welt must fade only at the pressed skin and clear fully.');
+
+  // The first cuff slide completes the section table. Its standing cross
+  // sections must match the ones used before the welt indented the skin.
+  const charts=await evaluate(`(() => {
+    const g=hoseProbe.layer();
+    return g.cuffPressure.sides.map(({chart})=>{
+      const before=chart.radius.slice(), first=chart.firstRow;
+      chart.prepareSlide(g);
+      return {first, now:chart.firstRow, points:chart.fine.length,
+        changed:before.some((r,i)=>Number.isFinite(r)&&r!==chart.radius[i])};
+    });
+  })()`);
+  assert.ok(charts.length===2 && charts.some(c=>c.first>0) && charts.every(c=>!c.now&&c.points&&!c.changed),
+    'Measure just the welt at fit time, then complete both sliding charts from the same unpressed surface. '+JSON.stringify(charts));
+
   // Pieces the openings cut off (StockingRuns.detach), and the yarn's thickness. Eight openings round a patch on the
   // front of a thigh free it with the last one, and it is gone; that opening taken back brings it back, to the texel.
   // Openings all the way round the leg leave both parts on: each still goes round the leg. A heavier knit opens
@@ -347,6 +384,14 @@ try {
       const oblique=flex===95?pantyhoseProbe.mask('pantyhose-01','sport-briefs',.5,.1):null;
       rows.push({flex,knee,fold,finite:skin.every(Number.isFinite),largest:Math.max(...gaps.map(g=>g.largest)),overlap:Math.min(...gaps.map(g=>g.overlap)),oblique});
     }
+    const sheet=hoseProbe.layer(), start=sheet.denier;
+    const depth=d=>{
+      sheet.setDenier(d);__lab.tick(2);
+      return sheet.layerDepth.reduce((peak,h)=>Math.max(peak,h),0);
+    };
+    const thin=depth(3),thick=depth(120);
+    if(!(Number.isFinite(thin)&&thick>thin))throw Error('Layer spacing did not respond to a denier change on the posed mesh. Check fitOver invalidation.');
+    sheet.setDenier(start);__lab.tick(2);
     __lab.setLegPose(null);__lab.setArms('down');hoseProbe.pick('hoseChoices','sheer-stockings');hoseProbe.grab();
     return rows;
   })()`);

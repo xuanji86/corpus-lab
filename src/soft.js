@@ -1,6 +1,7 @@
 // Surface soft body on the coarse grid: Verlet + shape memory + PBD edges + volume.
 // Simulated in world space so body motion produces inertia; rest shape lives in body space.
 import { surfaceGrid, firstContact } from './surface.js';
+import { seatHeight } from './legs.js';
 
 const VERTICAL = new Float64Array(3);
 
@@ -33,6 +34,10 @@ export class Soft {
     // Between the elastic skin and its muscle anchors, a shear layer follows
     // the surface with a short lag. It is distinct from the much slower set.
     this.deep = new Float32Array(3*n); this.shear = new Float32Array(n);
+    // Keep the same solver fields when switching support or body regions.
+    // Allocate seat heights only on first contact with a stool.
+    this.transfer = g.muscle ? new Float32Array(n) : null;
+    this.seat = null;
     this.load = [0,0];
     this.damping = new Float64Array(n);
     this.hang = new Float64Array(n);
@@ -382,6 +387,9 @@ export class Soft {
         const hold=kS[s]+(muscle ? .6*muscle[i]*load[s] : 0);
         damping[i]=Math.exp(-dt*this.rate[i]*Math.sqrt(hold));
         hangs[i]=Math.max(0,1-this.sup[s])/(k[i]*kS[s]);
+        // A thick layer takes longer to follow the surface. Active muscle
+        // under load shortens this delay, even when held at a fixed angle.
+        if (muscle) this.transfer[i]=1-Math.exp(-dt*Math.sqrt(hold)/(.035+Math.min(.05,this.depth[i])));
       }
       this.dampingStep=dt; this.lastLeft=load[0]; this.lastRight=load[1];
     }
@@ -400,6 +408,19 @@ export class Soft {
       T[o + 1] = R0[o + 1] + (m[1] * x + m[5] * y + m[9] * z) / hold;
       T[o + 2] = R0[o + 2] + (m[2] * x + m[6] * y + m[10] * z) / hold;
       T[o] += hang*gx; T[o+1] += hang*gy; T[o+2] += hang*gz;
+    }
+    if (this.body?.support==='sit') {
+      const H=this.body, seat=this.seat??=new Float64Array(this.g.n);
+      // Carry the load through the depth of the layer. A flat support stops
+      // the surface, while the adjacent flesh settles and redistributes
+      // volume. A thigh lifted clear of the cushion carries no seat load.
+      for (let q=0;q<act.length;q++) {
+        const i=act[q], o=3*i;
+        const h=seat[i]=seatHeight(H,this.restL[o],this.restL[o+2]);
+        if (!muscle || h===H.floorY) continue;
+        const depth=this.depth[i], gap=Math.max(0,R0[o+1]-h);
+        if (gap<depth) T[o+1]-=.22*depth*(1-gap/depth)**2;
+      }
     }
     const P = this.pos, Q = this.prev, W = T;
     for (let q = 0; q < sta.length; q++) { const o = 3 * sta[q]; P[o] = Q[o] = W[o]; P[o + 1] = Q[o + 1] = W[o + 1]; P[o + 2] = Q[o + 2] = W[o + 2]; }
@@ -570,10 +591,10 @@ export class Soft {
     // (under a lean the set settles at a steady value, not at zero: there it keeps running while the set still moves)
     let moved = 0;
     for (let q = 0; q < act.length; q++) {
-      const i=act[q], o=3*i, hang=this.hang[i];
+      const i=act[q], o=3*i, hang=this.hang[i], follow=this.transfer ? this.transfer[i] : transfer;
       for (let c = 0; c < 3; c++) {
         const j = o + c;
-        deep[j] += (D[j] - deep[j]) * transfer;
+        deep[j] += (D[j] - deep[j]) * follow;
         const step = (D[j] - G[c]*hang - C[j]) * set;
         C[j] += step; const a = Math.abs(C[j]); if (a > cmax) cmax = a; if (Math.abs(step) > moved) moved = Math.abs(step);
       }
@@ -631,6 +652,48 @@ export class Soft {
       A[r+3] = wx*mx + wy*my + wz*mz + (rest > 0 ? .15*rest : rest);
     }
   }
+  // Project the swept segments into columns. An empty gap between thigh and
+  // trunk should not bring an entire torso into the moving collision grid.
+  sweptFaces(P, faces, R, path, n, b, reuse) {
+    const cell=.024, [x0,y0,z0,x1,y1,z1]=b;
+    const nx=Math.ceil((x1-x0)/cell), ny=Math.ceil((y1-y0)/cell);
+    if (!this.columns || this.columns.length<2*nx*ny) this.columns=new Float64Array(2*nx*ny);
+    const bounds=this.columns, count=nx*ny;
+    if (!reuse) { bounds.fill(Infinity,0,count); bounds.fill(-Infinity,count,2*count); }
+    for(let k=0;k<n;k+=4) {
+      const o=path[k],x=R[o],y=R[o+1],z=R[o+2],u=path[k+1],v=path[k+2],w=path[k+3];
+      const i0=Math.floor((Math.min(x,u)-x0-1e-7)/cell), i1=Math.floor((Math.max(x,u)-x0+1e-7)/cell);
+      const j0=Math.floor((Math.min(y,v)-y0-1e-7)/cell), j1=Math.floor((Math.max(y,v)-y0+1e-7)/cell);
+      for(let i=i0;i<=i1;i++)for(let j=j0;j<=j1;j++){
+        const q=i*ny+j;
+        if (reuse) {
+          if (Math.min(z,w)<bounds[q] || Math.max(z,w)>bounds[q+count]) return this.sweptFaces(P,faces,R,path,n,b,false);
+        } else {
+          bounds[q]=Math.min(bounds[q],Math.min(z,w)-.004);
+          bounds[q+count]=Math.max(bounds[q+count],Math.max(z,w)+.004);
+        }
+      }
+    }
+    if (reuse) return null;
+    const kept=this.candidateFaces??=[];kept.length=0;
+    outer: for(let q=0;q<faces.length;q++){
+      const f=faces[q];
+      if (f.length>4) { kept.push(f); continue; }
+      const a=3*f[0],b=3*f[1],c=3*f[2],d=3*f[f.length-1];
+      const ly=Math.min(P[a+1],P[b+1],P[c+1],P[d+1]),hy=Math.max(P[a+1],P[b+1],P[c+1],P[d+1]);
+      if(ly>y1||hy<y0)continue;
+      const lx=Math.min(P[a],P[b],P[c],P[d]),hx=Math.max(P[a],P[b],P[c],P[d]);
+      if(lx>x1||hx<x0)continue;
+      const lz=Math.min(P[a+2],P[b+2],P[c+2],P[d+2]),hz=Math.max(P[a+2],P[b+2],P[c+2],P[d+2]);
+      if(lz>z1||hz<z0)continue;
+      const i0=Math.max(0,Math.floor((lx-x0)/cell)), i1=Math.min(nx-1,Math.floor((hx-x0)/cell));
+      const j0=Math.max(0,Math.floor((ly-y0)/cell)), j1=Math.min(ny-1,Math.floor((hy-y0)/cell));
+      for(let i=i0;i<=i1;i++)for(let j=j0;j<=j1;j++){
+        const t=i*ny+j;if (lz<=bounds[t+count]+1e-7 && hz>=bounds[t]-1e-7){kept.push(f);continue outer}
+      }
+    }
+    return kept;
+  }
   // Once per substep find contacts against the rest of the posed body. Exclude
   // this patch and require a crossing from its own outside: a point can be
   // behind the far bank of a fold even in the original skin.
@@ -660,12 +723,14 @@ export class Soft {
       // A held target often needs several fixed solver steps per draw.
       // Retain a one-cell margin as the predicted paths change between them.
       const b=this.liveBounds;
-      if (live!==this.cage || this.liveRevision==null || this.revision!==this.liveRevision ||
-          x0<b[0] || y0<b[1] || z0<b[2] || x1>b[3] || y1>b[4] || z1>b[5]) {
+      const reuse = live===this.cage && this.liveRevision!=null && this.revision===this.liveRevision &&
+          x0>b[0]+1e-7 && y0>b[1]+1e-7 && z0>b[2]+1e-7 && x1<b[3]-1e-7 && y1<b[4]-1e-7 && z1<b[5]-1e-7;
+      if (!reuse) {
         this.cage=live; this.revision=this.liveRevision;
         this.liveBounds=[x0-.024,y0-.024,z0-.024,x1+.024,y1+.024,z1+.024];
-        this.liveGrid=surfaceGrid(live,faces,null,.024,this.liveBounds);
       }
+      const near=this.sweptFaces(live,faces,R,path,n,this.liveBounds,reuse);
+      if (near) this.liveGrid=surfaceGrid(live,near,null,.024,this.liveBounds);
       grid=this.liveGrid;
     } else grid=this.obstacle ??= surfaceGrid(H.base0,faces,null,.024);
     for (let j=0;j<n;j+=4) {
@@ -728,7 +793,7 @@ export class Soft {
       }
       const m = side[i] * ((P[o] - ox) * xX + (P[o + 1] - oy) * xY + (P[o + 2] - oz) * xZ) - .003;
       if (m < 0 && side[i] * this.restL[o] > .008) { const f = -m * side[i]; P[o] += f * xX; P[o + 1] += f * xY; P[o + 2] += f * xZ; }
-      const plane=seat && this.restL[o+2]<H.seatZ ? H.seatY : floor;
+      const plane=seat ? this.seat[i] : floor;
       if (P[o+1] < plane) { P[o+1] = plane; free[i] = 0; }
     }
     const walls = this.contactsBody;

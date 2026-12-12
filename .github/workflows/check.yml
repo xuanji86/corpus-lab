@@ -4,6 +4,21 @@ on:
     branches: [main]
   pull_request:
 jobs:
+  studio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Check clothed preview, studio playback and backup in Chrome
+        run: |
+          node serve.mjs 5178 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --retry 5 --retry-connrefused --fail --silent --show-error http://127.0.0.1:5178/ -o /dev/null
+          node tools/check-pace.mjs 'http://127.0.0.1:5178/?ratio=0.6&msaa=0' --studio
   check:
     runs-on: ubuntu-latest
     steps:

@@ -9,7 +9,7 @@ import { soundFrame } from './sound.js';
 
 // Smoothed milliseconds: the physics steps, the drawn buffers' update, the draw calls (the GPU's own time is not in
 // it), and the time from one drawn frame to the next. ?perf shows them on the page.
-export const perf = { sim: 0, fine: 0, draw: 0, frame: 0, rebuild: 0 };
+export const perf = { sim: 0, fine: 0, draw: 0, frame: 0, rebuild: 0, preview: 0, previewPeak: 0 };
 const STEP = 1 / 120;
 let last = 0, accumulator = 0, drawn = false, shown = 0;
 // A phone or a tablet that cannot keep up draws the moving picture at a lower quality (stage.js: QUALITY) and the
@@ -26,7 +26,12 @@ if (readout) readout.style.cssText = 'position:fixed;left:12px;bottom:52px;z-ind
 export function frame(now) {
   notify('frame');
   const began = performance.now();
+  const slider=figure.preview?.dirty && figure.preview;
   if (figure.rebuildIfQueued()) perf.rebuild = performance.now() - began;
+  else if (slider) {
+    perf.preview=performance.now()-began;
+    perf.previewPeak=slider.peak=Math.max(slider.peak??0,perf.preview);
+  }
   const paced = pace.on && !pace.hold;
   const since = now - last, changed = !figure.preview && update(last ? since / 1000 : STEP, paced);
   last = now;
@@ -54,7 +59,7 @@ export function frame(now) {
     notify('rendered');
     if (readout && now - shown > 250) {
       shown = now; const size = renderer.getDrawingBufferSize(readout.size);
-      readout.textContent = `帧 ${perf.frame.toFixed(1)} ms · 上次重建 ${perf.rebuild.toFixed(1)} · 物理 ${perf.sim.toFixed(1)} · 网格 ${perf.fine.toFixed(1)} · 绘制 ${perf.draw.toFixed(1)} · ${size.x}×${size.y}${pace.moving ? ' · 降 ' + pace.moving : ''}`;
+      readout.textContent = `帧 ${perf.frame.toFixed(1)} ms · 预览 ${perf.preview.toFixed(1)} (峰值 ${perf.previewPeak.toFixed(1)}) · 上次重建 ${perf.rebuild.toFixed(1)} · 物理 ${perf.sim.toFixed(1)} · 网格 ${perf.fine.toFixed(1)} · 绘制 ${perf.draw.toFixed(1)} · ${size.x}×${size.y}${pace.moving ? ' · 降 ' + pace.moving : ''}`;
     }
   } else {
     drawn = false; streak = 0; settled = true;

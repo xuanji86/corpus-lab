@@ -199,6 +199,29 @@ if (process.argv[1] === url.fileURLToPath(import.meta.url)) {
   }
   console.table(rows);
   const fail = []; const ok = (c, m) => { if (!c) fail.push(m); };
+  // The moving cage can stay at one revision while the soft layer sweeps
+  // into different cells. Compare actual hits with the unclipped grid.
+  {
+    const s=new Soft(lowerBody(H),.5), M=mat(0,0), cage=H.base0.slice();
+    s.body=H;s.setSupport(0,0,true);s.place(M);s.liveRevision=1;
+    let count=0;
+    for(const [dx,dy,dz] of [[-.2,.12,.03],[.2,.04,.04],[.18,.06,0],[0,.11,.01],[0,.11,-.01],[0,-.2,0]]){
+      for(const i of s.active){
+        const o=3*i;
+        s.pos[o]=s.restW[o]+dx;
+        s.pos[o+1]=s.restW[o+1]+dy;
+        s.pos[o+2]=s.restW[o+2]+dz;
+      }
+      s.liveCage=null;s.bodyContacts(M.elements);
+      const expected=s.contactsBody.slice();
+      s.liveCage=cage;s.bodyContacts(M.elements);
+      count+=expected.length/5;
+      ok(expected.length===s.contactsBody.length && expected.every((v,i)=>s.contactsBody[i]===v),
+        'Swept contact mismatch. Refresh the live grid when paths leave the cached columns.');
+    }
+    ok(count>0,'Collision sweeps must cross the rigid mesh');
+    console.log('Moving grid and full surface agree at',count,'contacts');
+  }
   // A local dent with a fixed central contact should recover volume in the
   // nearby tissue without displacing the pinned surface or the far side.
   {

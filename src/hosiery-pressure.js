@@ -18,10 +18,12 @@ function weights(H) {
 }
 
 // Pressure belongs to the top hems. The foot cut can add separate toe and heel openings.
+const cuffs=new WeakMap();
 function cuffCourses(asset,X,waistband) {
   const halves=[];
   const steps=waistband?1:asset.courses??4;
-  for(const {rows,topFaces} of topCourses(asset,steps)){
+  if(!cuffs.has(asset))cuffs.set(asset,topCourses(asset,steps));
+  for(const {rows,topFaces} of cuffs.get(asset)){
     const part=waistband?0:rows[0].reduce((s,i)=>s+X[i],0)>0?0:1;
     if(halves[part])throw Error('Unexpected extra hosiery opening. Check the donor hem topology.');
     halves[part]={rows:steps<3?rows:[rows[0],rows[2],rows[steps]],topFaces};
@@ -88,11 +90,12 @@ function pressSkin(self,P,base,i,d) {
 }
 // The normals N of the skin P as they were before anything pressed it, into out: each pressed vertex's from the
 // garment that pressed it first (the others kept theirs with that one's groove in them).
-export function unpressedNormals(P,N,out) {
+export function unpressedNormals(P,N,out,grooves) {
   out.set(N);
+  grooves.fill(0);
   for(const p of [...pressing.get(P)??[]].reverse()){
     const H=p.healthyNormals;
-    for(const v of p.affected){const o=3*v;out[o]=H[o];out[o+1]=H[o+1];out[o+2]=H[o+2];}
+    for(const v of p.affected){const o=3*v;grooves[v]=1;out[o]=H[o];out[o+1]=H[o+1];out[o+2]=H[o+2];}
   }
   return out;
 }
@@ -117,16 +120,11 @@ export class HosieryPressure {
     const donor=fitGarment(layer.asset,layer.H.standard.base0),sides=this.sides=cuffCourses(layer.asset,layer.wornX,layer.pantyhose);
     this.coarseOffset=new Float32Array(layer.rest.length);this.coarseRest=layer.rest.slice();this.fineRest=layer.fineRest.slice();
     this.own=new Float32Array(base.length/3);this.sideSignature=[];this.affected=[];this.center=new Vector2();
-    const {legs,legMask,waistMask}=weights(layer.H),c=this.center,at=layer.stood?.skin??base;
+    const {legMask,waistMask}=weights(layer.H);
     this.mask=layer.pantyhose?waistMask:legMask;
     for(let part=0;part<sides.length;part++){
-      const s=sides[part],chart=charts[part],sign=part?-1:1;
-      s.chart=chart;s.relaxed=s.rows.map(r=>perimeter(donor,r));s.points=[];s.affected=[];
-      for(let i=0;i<legs.length;i++){
-        const o=3*i,y=at[o+1];if(!this.mask[i] || !layer.pantyhose && legs[i]*sign<=0 || y>chart.top+.10||y<chart.top-chart.maxDrop-.22)continue;
-        const u=bin(chart,at[o],y,at[o+2],c),k=Math.floor(u);
-        s.points.push({i,k,f:u-k,y});
-      }
+      const s=sides[part];
+      s.chart=charts[part];s.relaxed=s.rows.map(r=>perimeter(donor,r));s.affected=[];
     }
   }
   clearGarment(restoreCage=false) {
@@ -155,6 +153,7 @@ export class HosieryPressure {
       for(const i of side.affected){pressSkin(this,P,base,i,0);changed.add(i);}
       const live=[];
       if(intact){
+        side.chart.measureBand(levels);
         side.top=levels[0];side.bottom=levels.at(-1);side.girth=levels.map(row=>legPerimeter(row,side.chart));
         // The radius mismatch is shared by the elastic fabric and soft tissue. An
         // unloaded or slack course exerts no inward displacement.
@@ -166,10 +165,22 @@ export class HosieryPressure {
         const width=({grip:.032,plain:.016,narrow:.025,shape:.078,seamless:.012})[fit];
         if(width)side.bottom=side.top.map(y=>y-width);
         side.depths=side.girth.map((g,k)=>.0024*Math.tanh(.34*Math.max(0,g-side.relaxed[k]*(1-ease))/(TAU*.0024)));
-        for(const q of side.points){
-          const d=distanceFromRest(side,q.y,q.k,q.f)*this.mask[q.i];if(Math.abs(d)<.000006)continue;
-          pressSkin(this,P,base,q.i,d);
-          changed.add(q.i);live.push(q.i);
+        // Outside the band and its two rolls the pressure is exactly zero.
+        // Linear interpolation cannot exceed either adjacent sample's bounds.
+        const chart=side.chart,at=l.stood?.skin??base,{legs}=weights(l.H),sign=part?-1:1;
+        side.lo=Infinity;side.hi=-Infinity;
+        for(let j=0;j<side.top.length;j++){
+          const y=side.top[j],w=Math.max(.013,y-side.bottom[j]);
+          side.lo=Math.min(side.lo,y-1.9*w);side.hi=Math.max(side.hi,y+.9*w);
+        }
+        side.lo=Math.max(side.lo,chart.top-chart.maxDrop-.22);side.hi=Math.min(side.hi,chart.top+.10);
+        for(let i=0;i<legs.length;i++){
+          const o=3*i,y=at[o+1];
+          if(y<side.lo||y>side.hi||!this.mask[i]||!l.pantyhose&&legs[i]*sign<=0)continue;
+          const u=bin(chart,at[o],y,at[o+2],this.center),k=Math.floor(u);
+          const d=distanceFromRest(side,y,k,u-k)*this.mask[i];if(Math.abs(d)<.000006)continue;
+          pressSkin(this,P,base,i,d);
+          changed.add(i);live.push(i);
         }
       }else{side.depths=side.rows.map(()=>0);}
       side.engaged=side.depths.some(v=>v>0);
@@ -191,10 +202,11 @@ export class HosieryPressure {
     for(let i=0;i<seeds.length;i++){
       const o=3*i,s=this.sides[this.layer.legCuffs&&X[3*seeds[i]]<0?1:0],y=at[o+1],j=3*seeds[i];
       let d=0;
-      if(!l.runs.gone[i]&&s.engaged&&y<s.chart.top+.10&&y>s.chart.top-s.chart.maxDrop-.22){
+      if(!l.runs.gone[i]&&s.engaged&&y<=s.hi&&y>=s.lo){
         const u=bin(s.chart,at[o],y,at[o+2],c),k=Math.floor(u);
         d=distanceFromRest(s,y,k,u-k)*this.mask[seeds[i]];
       }
+      if(!d&&(!coarse||!(deltas[o]||deltas[o+1]||deltas[o+2])))continue;
       for(let a=0;a<3;a++){
         const k=o+a,next=d*N[j+a];out[k]+=next;
         if(coarse){

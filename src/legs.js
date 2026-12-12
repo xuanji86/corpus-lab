@@ -22,18 +22,26 @@ export const FLAT_TOES = Object.fromEntries(TOE_KEYS.map(key=>[key,0]));
 export const LEG_KEYS = ['flex', 'abduct', 'turn', 'knee', 'pitch', 'out', 'tilt', 'toes', ...TOE_KEYS];
 // How far each angle may go. Anatomy's, the nearer of it and where the skin still holds (tools/check-leg-pose.mjs measures
 // the skin at each end): the thigh comes further forward the more the knee is bent (flexLimit), and no further back.
-// lazy: each angle alone but for flex; the thigh's turn does not narrow as it rises, nor its spread as it turns.
 export const LEG_LIMITS = { flex: [-20, 110], abduct: [-25, 45], turn: [-35, 40], knee: [0, 130], pitch: [-20, 50], out: [-20, 30], tilt: [-20, 20], toes: [-20, 50],
   ...Object.fromEntries(TOE_KEYS.map(key=>[key,[-8,7]])) };
 // the thigh's reach forward with the knee bent by `knee`: 80 with a straight leg, all of it from a right angle on
 export const flexLimit = knee => 80 + (LEG_LIMITS.flex[1] - 80) * smooth(knee / 90);
+// At full flexion and abduction the outer hip is already stretched before
+// the thigh twists. Ease out the two simultaneous extremes, leaving either
+// axis alone untouched. This is a mesh correction, not a clinical limit.
+export function legRange(a, key) {
+  const limits = LEG_LIMITS[key];
+  if (key === 'flex') return [limits[0], flexLimit(a.knee)];
+  if (key !== 'turn' || a.flex <= 0 || a.abduct <= 0) return limits;
+  const reserve = 1 - (Math.sin(Math.min(90, a.flex)*deg) * Math.sin(a.abduct*deg))**2;
+  return [limits[0]*reserve, limits[1]*reserve];
+}
 // Angles a inside the limits; `from`: a pose that may stay where it is (a stance stands as built: an angle beyond a
 // limit there may come back, not go further).
 export function clampLeg(a, from = null) {
   const out = {};
   for (const k of LEG_KEYS) {
-    let [lo, hi] = LEG_LIMITS[k];
-    if (k === 'flex') hi = flexLimit(a.knee);
+    let [lo, hi] = legRange(k === 'turn' ? out : a, k);
     if (from) { lo = Math.min(lo, from[k] ?? 0); hi = Math.max(hi, from[k] ?? 0); }
     out[k] = clamp(a[k] ?? FLAT_TOES[k], lo, hi);
   }
@@ -126,7 +134,8 @@ function restLeg(W, N) {
   // Build the corrective shapes once in the unposed hip-to-knee frame.
   const outer = new Float32Array(W.thigh.length), cap = new Float32Array(W.thigh.length);
   const flatten = new Float32Array(W.thigh.length), spread = new Float32Array(W.thigh.length);
-  const calf = [], arch = new Float32Array(W.sole.length);
+  const vastus=new Float32Array(W.thigh.length), calf=new Float32Array(W.thigh.length);
+  const arch = new Float32Array(W.sole.length), instep = new Float32Array(W.sole.length);
   // The thigh morph changes the crown more than the ends. Recede with it
   // on slim legs so that smoothing a convex contour cannot scoop it out.
   const fullness = 1 + .45 * clamp(N.legs?.thigh ?? 0, -1, 1);
@@ -135,6 +144,9 @@ function restLeg(W, N) {
     const x = W.s * (P[3*i]-hip[0]-t*(knee[0]-hip[0])), z = P[3*i+2]-hip[2]-t*(knee[2]-hip[2]);
     if (!W.shin[i] && W.thigh[i] < 1) outer[i] = W.thigh[i] * smooth((x-.045)/.035) * smooth(1-Math.abs(t-.19)/.22);
     if (W.shin[i] > 0 && W.shin[i] < 1) cap[i] = smooth((z-.012)/.027) * smooth(1-Math.abs(t-.97)/.17);
+    // Contract on the lateral face of the distal thigh, clear of the
+    // flexion correction at its crest and the hinge at the kneecap.
+    if (!W.shin[i]) vastus[i]=.0018*smooth(1-Math.abs(t-.66)/.23)*smooth(x/.054)*smooth((z+.032)/.05);
     // Flexion draws the blended hip skin in while the adjacent thigh turns
     // rigidly. Soften this ridge, returning fullness to the flanks of the thigh.
     if (!W.shin[i] && t>.24 && t<.78) {
@@ -146,20 +158,22 @@ function restLeg(W, N) {
   // The sole and posterior calf respond to the extra weight as the other
   // leg lifts. Measure the pressure pads before the foot turns.
   for (let q=0; q<W.sole.length; q++) {
-    const o=3*W.sole[q], z=P[o+2]-ankle[2], t=clamp(z/(toe[2]-ankle[2]),0,1);
+    const i=W.sole[q], o=3*i, z=P[o+2]-ankle[2], t=clamp(z/(toe[2]-ankle[2]),0,1);
     const lateral=P[o]-ankle[0]-t*(toe[0]-ankle[0]);
     const heel=smooth(1-Math.abs(z)/.075), ball=smooth(1-Math.abs(z+ankle[2]-toe[2])/.079);
-    arch[q]=lateral*(.025*heel+.038*ball);
+    arch[q]=lateral*(.025*heel+.038*ball+.013*W.toes[i]);
+    instep[q]=.0025*smooth(1-Math.abs(t-.48)/.48)*smooth((.025-W.s*lateral)/.045);
   }
   for (const i of W.cores.shin) {
     const o=3*i, t=(P[o+1]-knee[1])/(ankle[1]-knee[1]);
     const z=P[o+2]-knee[2]-t*(ankle[2]-knee[2]);
     const w=smooth(1-Math.abs(t-.32)/.28)*smooth(-z/.04);
-    if (w) calf.push(i,.0018*w);
+    calf[i]=.0018*w;
   }
   // Fit the actual bone rotation from points outside the corrective shape.
-  const rigid=W.cores.thigh.filter(i=>!flatten[i] && !spread[i]);
-  return { hip, knee, ankle, toe, u, hinge, outer, cap, flatten, spread, rigid, arch, calf:Float64Array.from(calf), rho: Math.hypot(u[0], u[1]), beta: Math.atan2(u[0], -u[1]) };
+  const rigid=W.cores.thigh.filter(i=>!flatten[i] && !spread[i] && !vastus[i]);
+  const tibia=W.cores.shin.filter(i=>!calf[i]);
+  return { hip, knee, ankle, toe, u, hinge, outer, cap, flatten, spread, rigid, tibia, vastus, arch, instep, calf, rho: Math.hypot(u[0], u[1]), beta: Math.atan2(u[0], -u[1]) };
 }
 // The thigh's turn at angles a (from the natural stance): out, forward, then about its own line.
 function thighTurn(R, s, a, out) {
@@ -203,7 +217,14 @@ export function legFrames(rig, H) {
     // Authored stances use the entire thigh core. Read a subsequent rotation
     // relative to that stance, without fitting through the softened front.
     const Rt = H.legBase ? mul(fit(H.legBase.base0, H.base0, R.rigid), legFrames(rig,H.legBase)[S].Rt) : turnOf('thigh');
-    const f = { W, R, s, sin:Math.sin(H.roll ?? 0), cos:Math.cos(H.roll ?? 0), ring: rig.ring, across: unit(sub(L.leftHip.position, L.rightHip.position)), seat: apply(Rp, [s * SEAT[0] * half, SEAT[1] * half, SEAT[2] * half]), core: apply(Rp, [s * CORE[0] * half, CORE[1] * half, CORE[2] * half]), up: apply(Rp, [0, 1, 0]), hip: L[h].position.slice(), knee: L[k].position.slice(), ankle: L[a].position.slice(), Rt, Rs: turnOf('shin'), Rf: turnOf('foot'), Ro: turnOf('toes'), a: {} };
+    const Rs = H.legBase ? mul(fit(H.legBase.base0,H.base0,R.tibia), legFrames(rig,H.legBase)[S].Rs) : turnOf('shin');
+    const f = { W, R, s, sin:Math.sin(H.roll ?? 0), cos:Math.cos(H.roll ?? 0), ring: rig.ring, across: unit(sub(L.leftHip.position, L.rightHip.position)), seat: apply(Rp, [s * SEAT[0] * half, SEAT[1] * half, SEAT[2] * half]), core: apply(Rp, [s * CORE[0] * half, CORE[1] * half, CORE[2] * half]), up: apply(Rp, [0, 1, 0]), hip: L[h].position.slice(), knee: L[k].position.slice(), ankle: L[a].position.slice(), Rt, Rs, Rf: turnOf('foot'), Ro: turnOf('toes'), a: {} };
+    // A wider pelvis moves the seat, but its pad still has the same radius.
+    // Keep the projection origin inside it, at most the standard offset away.
+    // Otherwise a tangent ray can miss the inner sphere (sqrt of a negative).
+    const marks = N.standard.landmarks;
+    const reference = dist(marks.leftHip.position, marks.rightHip.position) / 2;
+    if (half > reference) f.core = add(f.seat, scale(sub(f.core, f.seat), reference / half));
     f.toe = add(f.ankle, apply(f.Rf, sub(R.toe, R.ankle)));
     thighAngles(R, s, f.Rt, f.a);
     f.a.knee = twistAbout(mul(tr(f.Rt, M1), f.Rs, M2), R.hinge) / deg;
@@ -248,6 +269,7 @@ export function poseLeg(P, f, a, list = f.W.list, load = 0) {
   // the knee, about its hinge as the thigh carries it
   const h = unit(apply(mul(D, f.Rt, M1), R.hinge)), dk = (a.knee - f.a.knee) * deg, K = about(h, dk, new Float64Array(9));
   turn(P, list, knee, h, dk, W.shin); ankle = turnPoint(ankle, knee, K); toe = turnPoint(toe, knee, K);
+  const Rs = mul(K, mul(D, f.Rs, M1), new Float64Array(9));
   // The quadriceps tendon carries the kneecap around the bend. A leg raised out to the side
   // firms its outer hip. Both are differences from the existing stance, even when already bent.
   if (list.length && list !== W.sole) {
@@ -255,15 +277,17 @@ export function poseLeg(P, f, a, list = f.W.list, load = 0) {
     const hipLift = s * (s>0?.0038:.0041) * (raise(a)-raise(f.a));
     const kneeLift = .0035 * (smooth(a.knee/115)-smooth(f.a.knee/115));
     const bend = smooth((a.flex-25)/65)-smooth((f.a.flex-25)/65);
+    const raised = p=>smooth(p.flex/85)*(1-smooth(p.knee/90));
+    const extend = s*(load*.6+raised(a)-raised(f.a));
+    const point = load+.7*(smooth(a.pitch/50)-smooth(f.a.pitch/50));
     const outer = apply(mul(D,f.Rt,M1),X), quad=apply(M1,Z), front = apply(about(h,.5*(a.knee+f.a.knee)*deg,M2),quad);
     for (let q=0;q<list.length;q++) {
-      const i=list[q], x=hipLift*R.outer[i]+s*bend*R.spread[i], z=kneeLift*R.cap[i], d=bend*R.flatten[i];
-      if (!x && !z && !d) continue;
-      for (let c=0;c<3;c++) P[3*i+c] += x*outer[c]+z*front[c]-d*quad[c];
+      const i=list[q], x=hipLift*R.outer[i]+s*bend*R.spread[i]+extend*R.vastus[i], z=kneeLift*R.cap[i], d=bend*R.flatten[i], calf=point*R.calf[i];
+      if (!x && !z && !d && !calf) continue;
+      for (let c=0;c<3;c++) P[3*i+c] += x*outer[c]+z*front[c]-d*quad[c]-calf*Rs[3*c+2];
     }
   }
   // the foot: its turn from the shin, less the stance's
-  const Rs = mul(K, mul(D, f.Rs, M1), new Float64Array(9));
   const Df = mul(mul(Rs, mul(footTurn(s, a, M1), tr(f.E0, M2), M3), M1), tr(Rs, M2), new Float64Array(9));
   ang = axisAngle(Df, AX); turn(P, list, ankle, AX, ang, W.foot); toe = turnPoint(toe, ankle, Df);
   // the toes, about the foot's left-right line through the ball
@@ -281,7 +305,7 @@ export function poseLeg(P, f, a, list = f.W.list, load = 0) {
 // Expand the loaded heel and forefoot only tangent to the actual stage.
 // Fade above the contact pad. The ankle and toe pivots do not slide.
 function bearWeight(P,f,J,load) {
-  const { W, R, sin, cos }=f, { Rf, Rs }=J;
+  const { W, R, sin, cos }=f, { Rf }=J;
   const x=cos*Rf[0]-sin*Rf[3], z=Rf[6], k=load/(Math.sqrt(x*x+z*z)||1);
   let floor=Infinity;
   for (let q=0; q<W.sole.length; q++) {
@@ -294,10 +318,10 @@ function bearWeight(P,f,J,load) {
     // Static friction anchors the contact patch. Sidewalls above it bulge.
     const d=R.arch[q]*k*smooth((.038-h)/.031)*smooth(h/.004);
     P[o]+=d*x*cos; P[o+1]-=d*x*sin; P[o+2]+=d*z;
-  }
-  for (let q=0; q<R.calf.length; q+=2) {
-    const o=3*R.calf[q], d=load*R.calf[q+1];
-    P[o]-=d*Rs[2]; P[o+1]-=d*Rs[5]; P[o+2]-=d*Rs[8];
+    // The medial arch yields above the planted sole, fading towards the
+    // heel, ball and upper foot. Keep the lowest pad exactly in place.
+    const sag=load*R.instep[q]*smooth(h/.008)*smooth((.038-h)/.018);
+    P[o]-=sag*sin; P[o+1]-=sag*cos;
   }
 }
 // The turn from one of a thigh's turns to another (poseLeg's D): { axis, ang (radians) }.
@@ -360,7 +384,7 @@ function swing(P, list, pivot, axis, ang, w, turned, whole, below, aside, across
     const i = list[k], u = w[i], more = aside[i] - u; if (!u && !more) continue;
     const o = 3 * i, v0 = P[o] - p0, v1 = P[o + 1] - p1, v2 = P[o + 2] - p2; let q0, q1, q2;
     if (u === 1 || below[i]) {
-      const a = ang * u, c = Math.cos(a), s = Math.sin(a), d = (x0 * v0 + x1 * v1 + x2 * v2) * (1 - c);
+      const a = ang * u, c = u === 1 ? C : Math.cos(a), s = u === 1 ? S : Math.sin(a), d = (x0 * v0 + x1 * v1 + x2 * v2) * (1 - c);
       q0 = v0 * c + (x1 * v2 - x2 * v1) * s + x0 * d; q1 = v1 * c + (x2 * v0 - x0 * v2) * s + x1 * d; q2 = v2 * c + (x0 * v1 - x1 * v0) * s + x2 * d;
     } else {
       const y0 = whole[o], y1 = whole[o + 1], y2 = whole[o + 2], e = (x0 * y0 + x1 * y1 + x2 * y2) * (1 - C);
@@ -483,6 +507,16 @@ const inside = hit => hit[1] < -.5 * hit[0], ALL = () => true;
 //                                         // that foot put down again, it stands as it was put; lift: only where a leg
 //                                         // was led with the other foot in the air too, the height the figure hangs at
 //                                         // (the figure's own lift; otherwise its lowest sole is on the floor)
+// Top and bevel of the stool drawn by placeSeat. The stool and figure
+// share yaw, so the contact query uses the body's horizontal coordinates.
+export function seatHeight(H,x,z) {
+  const r2=(x/.86)**2+(z-H.seatZ+.218)**2;
+  if (r2<=.199**2) return H.seatY;
+  if (r2>=.218**2) return H.floorY;
+  const r=Math.sqrt(r2);
+  return H.seatY-(r<.213 ? (r-.199)*(.006/.014) : .006+(r-.213)*(.014/.005));
+}
+
 export class Legs {
   // drawn: the body's level-0 points as drawn now. A supported pose fixes
   // the pelvis to the seat, knees or back instead of following either foot.
@@ -524,6 +558,10 @@ export class Legs {
   take(S) {
     const O = S === 'L' ? 'R' : 'L', { rig, H, Q } = this;
     this.side = S; this.other = O; this.start = { ...this.a[S] }; this.put[S] = this.start; this.from = this.F[S].a;
+    // A saved pose can predate the coupled limit. Picking up a different
+    // joint must not snap a rotated thigh to the new limit.
+    const [lo, hi] = legRange(this.start, 'turn');
+    if (this.start.turn < lo || this.start.turn > hi) this.from = { ...this.from, turn:this.start.turn };
     this.lay(Q);
     // the floor in the body's frame: under the lowest sole, or, the figure hanging (a pose's `lift`), where it hangs over
     this.lift = this.support?.lift ?? this.hang ?? this.floorY - Math.min(this.low(Q, 'L'), this.low(Q, 'R'));
@@ -640,8 +678,7 @@ export class Legs {
     let depth = -Infinity;
     for (let k=0;k<list.length;k++) {
       const o=3*list[k];
-      let plane = this.floor;
-      if (seated && (P[o]/.171)**2 + ((P[o+2]-h.seatZ+.218)/.199)**2 < 1) plane=h.seatY-this.lift;
+      const plane = seated ? seatHeight(h,P[o],P[o+2])-this.lift : this.floor;
       // The control cage can lie a few mm below the smooth surface. Retain
       // its existing clearance at contact instead of popping up on pickup.
       depth=Math.max(depth,Math.min(plane,h.base0[o+axis])-P[o+axis]);
@@ -736,7 +773,8 @@ export class Legs {
   }
   // The led leg toward angles a (a slider's): inside the limits, and as far as the floor and the body allow.
   set(a, key) {
-    const now = this.a[this.side], goal = clampLeg({ ...now, ...a }, this.from);
+    const now = this.a[this.side], requested = { ...now, ...a };
+    let goal = clampLeg(requested, this.from);
     if (a.pitch !== undefined) this.pitch = goal.pitch;
     if (this.support || key !== 'abduct') return this.advance(goal);
 
@@ -744,7 +782,8 @@ export class Legs {
     // when the other foot is up. Take short angular steps through the bend,
     // folding the knee only enough to clear the floor. Counter-rotate the foot.
     const delta = goal.abduct - now.abduct;
-    goal.abduct = now.abduct + clamp(delta, -1, 1);
+    // Resolve the axial range at this step, not at the far end of the sweep.
+    if (Math.abs(delta) > 1) goal = clampLeg({ ...requested, abduct: now.abduct + Math.sign(delta) }, this.from);
     let via = goal;
     if (this.under(goal) > SINK) {
       const fold = d => ({ ...goal, knee: goal.knee + d, flex: goal.flex + .5*d, pitch: goal.pitch - .5*d });

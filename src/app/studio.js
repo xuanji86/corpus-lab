@@ -28,10 +28,12 @@ function check(ok){if(!ok)throw Error('存档数据不完整或不兼容，未�
 function number(x,min,max){check(Number.isFinite(x) && x>=min && x<=max);return x;}
 function angles(a,kind){
   const arm=kind==='arm';
+  check(a && typeof a==='object' && !Array.isArray(a));
   return Object.fromEntries((arm?ARM_KEYS:LEG_KEYS).map(k=>[k,number(a[k]??(arm?HANGING[k]:0),-360,360)]));
 }
 function readPose(p){
   check(figure.stanceIds.includes(p.stance) && [null,'sit','kneel','lie'].includes(p.support) && typeof p.breathing==='boolean');
+  check(typeof p.arms==='string' || (p.arms && typeof p.arms==='object' && pair.some(s=>Object.hasOwn(p.arms,s))));
   const arms=typeof p.arms==='string'?p.arms:Object.fromEntries(pair.map(s=>[s,p.arms[s]?angles(p.arms[s],'arm'):null]));
   if(typeof arms==='string')check(figure.armIds.includes(arms));
   const l=p.legPose;
@@ -51,9 +53,9 @@ function readPose(p){
 }
 function readModel(m){
   const {bodyStyle,band,shape,skin,nipple,areolaColor,look:l}=m;
-  check(Object.hasOwn(figure.H.bodyStyles,bodyStyle) && bodyBands().includes(band));
-  check(shape===null || Object.hasOwn(SHAPES,shape));
-  check(['protrude','flat','puffy','inverted','long'].includes(nipple) && [skin,areolaColor].every(c=>/^#[a-f0-9]{6}$/i.test(c)));
+  check(typeof bodyStyle==='string' && Object.hasOwn(figure.H.bodyStyles,bodyStyle) && bodyBands().includes(band));
+  check(shape===null || (typeof shape==='string' && Object.hasOwn(SHAPES,shape)));
+  check(['protrude','flat','puffy','inverted','long'].includes(nipple) && [skin,areolaColor].every(c=>typeof c==='string' && /^#[a-f0-9]{6}$/i.test(c)));
   const {hair,expression,head,studio,follow}=l;
   check(['short','bob','bun','none'].includes(hair) && ['neutral','smile','blink'].includes(expression));
   check([head,studio,follow].every(b=>typeof b==='boolean'));
@@ -71,6 +73,24 @@ function readClip(clip){
     return {t,type,side,value:angles(value,type)};
   });
 }
+
+// Rebuild plain records at the file boundary. Never accept storage keys
+// or extra model parameters from another browser.
+function readTake({kind,title,date,data}){
+  check(typeof kind==='string' && Object.hasOwn(names,kind) && typeof title==='string' && title.trim() && Number.isSafeInteger(date));
+  return {kind,title,date,data:kind==='model'?readModel(data):kind==='pose'?readPose(data):readClip(data)};
+}
+function backupRecords(){
+  const takes=[];
+  let skipped=0;
+  for(const k of Object.keys(localStorage))if(k.startsWith(prefix)){
+    const raw=localStorage.getItem(k);
+    try{takes.push(readTake(JSON.parse(raw)));}
+    catch{skipped++;}
+  }
+  return {takes,skipped};
+}
+const newKey=()=>prefix+crypto.getRandomValues(new Uint32Array(4)).join('-');
 
 export function installStudio(sync,chips,showFill){
   const range=$('exposure'), stop=$('stopMotion'), status=$('takeStatus');
@@ -98,7 +118,8 @@ export function installStudio(sync,chips,showFill){
     $('recordMotion').disabled=busy||!!playing;
     $('recordMotion').textContent=recording?'停止并保存':'开始录制';
     stop.hidden=!recording&&!playing;
-    for(const b of document.querySelectorAll('#saveModel,#savePose,#takes button'))b.disabled=disabled;
+    $('exportTakes').disabled=disabled || !$('takes').childElementCount;
+    for(const b of document.querySelectorAll('#saveModel,#savePose,#importTakes,#takes button'))b.disabled=disabled;
   }
   function commit(){
     if(busy || dragging || playing) return;
@@ -112,7 +133,7 @@ export function installStudio(sync,chips,showFill){
   panel.addEventListener('pointerdown',e=>{if(e.target.matches('input[type=range],input[type=color]'))dragging=true;},true);
   const end=()=>{if(dragging){dragging=false;commit();}};
   for(const type of ['pointerup','pointercancel','blur'])window.addEventListener(type,end);
-  panel.addEventListener('change',commit);
+  panel.addEventListener('change',e=>{if(!e.target.matches('[data-leg]') || !figure.preview)commit();});
   panel.addEventListener('click',e=>{if(e.target.closest('#build,#form'))commit();});
   async function apply(edit,from,to){
     if(busy||playing||recording)return;
@@ -148,8 +169,7 @@ export function installStudio(sync,chips,showFill){
   function save(kind,data){
     const title=$('takeName').value.trim()||names[kind]+' '+new Date().toLocaleString('zh-CN',{hour12:false});
     try{
-      const id=crypto.getRandomValues(new Uint32Array(4)).join('-');
-      localStorage.setItem(prefix+id,JSON.stringify({kind,title,date:Date.now(),data}));
+      localStorage.setItem(newKey(),JSON.stringify({kind,title,date:Date.now(),data}));
       $('takeName').value='';list();message('已保存「'+title+'」。');
     }catch{message('浏览器存储不可用或空间不足，未保存。');}
   }
@@ -192,6 +212,47 @@ export function installStudio(sync,chips,showFill){
   addEventListener('storage',e=>{if(!e.key||e.key.startsWith(prefix))list();});
   $('savePose').onclick=()=>save('pose',pose());
   $('saveModel').onclick=()=>save('model',model());
+
+  const backup=text=>{const el=$('backupStatus');el.textContent=text;el.hidden=false;};
+  $('exportTakes').onclick=()=>{
+    try{
+      const {takes,skipped}=backupRecords();
+      if(!takes.length)return backup('没有可导出的有效存档。');
+      const file=new Blob([JSON.stringify({format:'corpus.take.1',takes})],{type:'application/json'});
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(file);a.download='corpus-'+new Date().toISOString().slice(0,10)+'.json';
+      a.click();requestAnimationFrame(()=>URL.revokeObjectURL(a.href));
+      backup('已生成 '+takes.length+' 条存档的备份。'+(skipped?'已跳过 '+skipped+' 条损坏记录。':''));
+    }catch{backup('无法导出，请检查浏览器的存储和下载权限。');}
+  };
+  const picker=$('takeFile');
+  $('importTakes').onclick=()=>picker.click();
+  picker.onchange=async()=>{
+    const [file]=picker.files;picker.value='';
+    if(!file || busy || recording || playing)return;
+    if(file.size>16*1024*1024)return backup('备份超过 16 MB，请选用工作室导出的 JSON 文件。');
+    busy=true;controls();
+    const added=[];
+    try{
+      const data=JSON.parse(await file.text());
+      check(data.format==='corpus.take.1' && Array.isArray(data.takes) && data.takes.length);
+      const records=data.takes.map(readTake);
+      const seen=new Set(backupRecords().takes.map(v=>JSON.stringify(v)));
+      for(const record of records){
+        const raw=JSON.stringify(record);
+        if(seen.has(raw))continue;
+        const key=newKey();
+        localStorage.setItem(key,raw);added.push(key);seen.add(raw);
+      }
+      backup('已导入 '+added.length+' 条，跳过 '+(records.length-added.length)+' 条重复存档。');
+    }catch(error){
+      try{
+        for(const key of added)localStorage.removeItem(key);
+        backup(error.name==='QuotaExceededError' || error.name==='SecurityError'
+          ?'浏览器存储不可用或空间不足，未导入。':'文件损坏或版本不兼容，未导入。');
+      }catch{backup('导入中断，部分新记录可能已保存。请核对本机存档。');}
+    }finally{busy=false;list();controls();commit();}
+  };
 
   const stamp=()=>Math.round(performance.now()-recording.started);
   function capture(type,value,side){

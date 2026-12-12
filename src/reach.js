@@ -34,7 +34,7 @@ export class Reach {
   // relaxes toward its pronate and curl: the vee preset).
   constructor(rig, style, drawn, drop, side, start, raised) {
     const s = side === 'L' ? 1 : -1, B = armBody(rig, style.base0), R = B.R;
-    Object.assign(this, { rig, side, s, R, drop, raised, state: { ...start }, start: { ...start }, Q: R.slice(), frame: new Float64Array(9), entries: armEntries(side, start) });
+    Object.assign(this, { rig, style, side, s, R, drop, raised, state: { ...start }, start: { ...start }, Q: R.slice(), frame: new Float64Array(9), entries: armEntries(side, start) });
     const carry = b => rig.carry(b + '.' + side), up = carry('upperarm01'), fore = carry('lowerarm01');
     const joints = new Set(); for (const [name, pts] of rig.joints) if (name.endsWith('.' + side + '____head') || name.endsWith('.' + side + '____tail')) for (const p of pts) if (p >= rig.n0) joints.add(p);
     this.jointList = Uint32Array.from(joints);
@@ -133,8 +133,11 @@ export class Reach {
   // keeps (slack).
   clear(P, faces, near = null, keep = null) {
     const body = this.grid, at = off => this.swung(off);
-    let a = this.start; this.keep = keep;
-    this.grid = this.around(P, faces, a, 0);
+    let a = this.start;
+    const grid = this.around(P, faces, a, 0, keep);
+    if (!grid) return a;
+    this.keep = keep;
+    this.grid = grid;
     if (withinLimits(a) && this.slack(a, true) < 0) {
       let found = null;
       if (near !== null && near > a.off) {
@@ -159,6 +162,11 @@ export class Reach {
       }
       a = found;
     }
+    if (a === this.start && this.parked) {
+      const previous = this.clearParts.get(faces);
+      previous.keep = keep;
+      previous.points.set(P);
+    }
     this.grid = body; this.keep = null;
     return a;
   }
@@ -172,11 +180,27 @@ export class Reach {
     return this.Q;
   }
   // the grid of those of `faces` within NEAR + more of where the probes are at angles a
-  around(P, faces, a, more) {
+  around(P, faces, a, more, keep) {
     const Q = this.probesAt(a), { probes, drop } = this, r = NEAR + more, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (let k = 0; k < probes.length; k++) for (let o = 3 * probes[k], c = 0; c < 3; c++) { const x = Q[o + c] - (c === 1 ? drop : 0); if (x < lo[c]) lo[c] = x; if (x > hi[c]) hi[c] = x; }
     const by = f => { for (let c = 0; c < 3; c++) { let l = Infinity, h = -Infinity; for (let q = 0; q < f.length; q++) { const x = P[3 * f[q] + c]; if (x < l) l = x; if (x > h) h = x; } if (l > hi[c] + r || h < lo[c] - r) return false; } return true; };
-    return surfaceGrid(P, faces.filter(by), all, NEAR);
+    const near = faces.filter(by);
+    // The same thigh can bend at the knee without moving the patch nearest
+    // the resting hand. Reuse a clear result only for those exact faces and
+    // positions. A new entering face invalidates it even on an in-place drag.
+    if (a === this.start && this.parked) {
+      const cache = this.clearParts ??= new WeakMap();
+      let prior = cache.get(faces);
+      if (!prior) cache.set(faces, prior = {points: new P.constructor(P.length)});
+      if (prior.keep === keep && prior.near?.length === near.length && near.every((face,i) =>
+        face === prior.near[i] && face.every(v => {
+          const j=3*v, p=prior.points;
+          return p[j]===P[j] && p[j+1]===P[j+1] && p[j+2]===P[j+2];
+        }))) return null;
+      prior.near = near;
+      prior.keep = undefined;
+    }
+    return surfaceGrid(P, near, all, NEAR);
   }
   // The least clearance left at angles a (m): over the probes within NEAR of the grid, a probe's distance off it (negative
   // inside) less what it must keep (allowed's contact test; NEAR is more than the probes lie apart, so an arm that passes
@@ -255,7 +279,7 @@ export class Reach {
       while (roll - this.state.roll > 180) roll -= 360; while (roll - this.state.roll < -180) roll += 360;
       aa.roll = roll;
       // outside the limits: the nearest arm inside them, after every swivel that needs none brought in (OUT ahead)
-      const lim = limitArm(aa), over = ARM_KEYS.reduce((t, k) => t + Math.abs(lim[k] - aa[k]), 0);
+      const lim = limitArm(aa, null, this.style), over = ARM_KEYS.reduce((t, k) => t + Math.abs(lim[k] - aa[k]), 0);
       return { aa: lim, E, cost: (over > 1e-9 ? OUT + over : 0) + dist(E, this.elbowAt) / .01 + Math.abs(roll - this.state.roll) / 10 };
     };
     let best = null;
@@ -272,7 +296,7 @@ export class Reach {
     const S = this.shoulderAt, t = [this.s * point[0], point[1] + this.drop, point[2]], u = sub(t, S), l = norm(u);
     if (l < 1e-6) return this.state;
     // (the upper arm turns about its own line as far as the limits make it at the new height: a shoulder turns out as it rises)
-    return this.advance(limitArm(this.relax(Reach.aim({ ...this.state }, scale(u, 1 / l)))));
+    return this.advance(limitArm(this.relax(Reach.aim({ ...this.state }, scale(u, 1 / l))), null, this.style));
   }
   // the joints as drawn now (drawn frame): {shoulder, elbow, wrist}
   joints() {

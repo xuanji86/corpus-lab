@@ -82,8 +82,11 @@
       </div>
       <div class="group">
         <div class="group-head"><h3>本机存档</h3><output id="takeCount">0</output></div>
+        <div class="chips halves"><button class="chip" id="exportTakes">导出备份</button><button class="chip" id="importTakes">导入备份</button></div>
+        <input type="file" accept=".json,application/json" id="takeFile" aria-label="选择工作室备份" hidden>
+        <p class="status">存档保存在本机浏览器。换设备或清除网站数据前，请先导出。导入时保留已有存档。</p>
+        <p id="backupStatus" class="status" role="status" hidden></p>
         <div id="takes"></div>
-        <p class="status">只保存在这个浏览器和当前网址下，清除站点数据后会丢失。</p>
       </div>
     </section>
     <section id="build" role="tabpanel" aria-labelledby="tab-build" hidden>

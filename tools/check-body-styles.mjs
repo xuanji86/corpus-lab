@@ -139,6 +139,17 @@ assert.throws(()=>applyBodyStyle(H,'mature',{id:'mature',vertexCount:0}),/incomp
   assert.ok(unpaired.every(v=>v>=packed.pelvis.firstVertex),'Mirror partners must pair up: '+unpaired.filter(v=>v<packed.pelvis.firstVertex));
   const zero={leg:[0,0,0],foot:[0,0,0],arm:[0,0,0]}, D=new Float64Array(3*H.n0), graft=packed.pelvis.firstVertex;
   const offsets=(h,pose)=>{const out=new Float64Array(3*h.n0);reactionOffsets(h,{left:0,right:0,turns:{left:zero,right:zero},...pose},out);return out;};
+  const lean=offsets(H,{spine:[.02,.01,-.01]}), back=offsets(H,{spine:[-.02,-.01,.01]});
+  let waist=0;
+  for(const v of R.idx){
+    const o=3*v, travel=Math.hypot(lean[o],lean[o+1],lean[o+2]);
+    if(!travel)continue;
+    assert.ok(!H.arm0[v] && H.base0[o+1]>H.landmarks.pelvis.position[1]-.03 && H.base0[o+1]<.08,
+      'Lumbar bend moved a limb or chest vertex. Keep the arc between the hip and ribs.');
+    for(let c=o;c<o+3;c++)assert.equal(lean[c]+back[c],0);
+    waist=Math.max(waist,travel);
+  }
+  assert.ok(waist>.0001 && waist<.002,'Check the lumbar counter-rotation and its units');
   let previous=H;
   for(const id of Object.keys(H.bodyStyles)) {
     const h=id==='standard'?H:applyBodyStyle(previous,id,read('bodies/'+id+'.json')), rest=build.bodyPositions(id), plantar=id==='standard'?packed.reaction.plantar:read('bodies/'+id+'.json').reaction.plantar;

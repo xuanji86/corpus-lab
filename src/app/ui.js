@@ -176,18 +176,25 @@ chips($('supports'), {sit:'坐姿',kneel:'跪姿',lie:'仰卧'}, k=>changePostur
 chips($('arms'), Object.fromEntries(figure.armIds.map(id => [id, id === 'down' ? '垂手' : figure.rawBody.armPoses[id].label])), k => figure.setArms(k));
 chips($('legPresets'), LEG_NAMES, k => figure.setLegs(LEG_PRESETS[k]));
 for (const input of document.querySelectorAll('#panel input[type=range][data-leg]')) {
-  let pointer=null;
+  const prepare=()=>figure.prepareSlider(input.dataset.leg);
+  input.addEventListener('pointerenter',prepare);
+  input.addEventListener('focus',prepare);
+  let pointer=null, keyboard=false;
   input.onpointerdown = e => {
     if (e.button!==0 || !e.isPrimary) return;
     pointer=e.pointerId; input.setPointerCapture(pointer);
   };
+  input.onkeydown=e=>{
+    if (/^(Arrow(Left|Right|Up|Down)|Page(Up|Down)|Home|End)$/.test(e.key)) keyboard=true;
+  };
   input.oninput = () => {
-    if(pointer===null)figure.setLegs({[input.dataset.leg]:+input.value});
+    if(pointer===null && !keyboard)figure.setLegs({[input.dataset.leg]:+input.value});
     else figure.previewLegs(input.dataset.leg,+input.value);
     syncUI(false);
   };
-  input.onlostpointercapture = input.onpointercancel = input.onblur = () => {
-    if (pointer!==null) { pointer=null; figure.finishPreview(); }
+  input.onlostpointercapture = input.onpointercancel = input.onblur = input.onkeyup = e => {
+    if (e.type==='keyup' && !keyboard) return;
+    if (pointer!==null || keyboard) { pointer=null; keyboard=false; figure.finishPreview(); }
   };
 }
 

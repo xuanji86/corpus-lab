@@ -9,7 +9,7 @@ import { checkStudio } from './studio-check.mjs';
 import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -17,12 +17,12 @@ import { setTimeout as pause } from 'node:timers/promises';
 const url = process.argv.slice(2).find(x=>!x.startsWith('--')) ?? 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-pace-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
-const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(exe, ['--headless', ...AWAKE, ...(process.env.CI ? ['--use-angle=swiftshader'] : []), '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
 const exited = once(browser, 'close');
 // the headless Chrome goes with this process however it ends (an interrupt, a kill, a hang on the way out)
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { browser.kill('SIGKILL'); process.exit(1); });
 process.on('exit', () => { if (browser.exitCode === null && browser.signalCode === null) browser.kill('SIGKILL'); });
-setTimeout(() => { console.error('check-pace: timed out'); process.exit(1); }, 120000).unref();
+setTimeout(() => { console.error('check-pace: timed out'); process.exit(1); }, process.env.CI ? 360000 : 120000).unref();
 let socket;
 try {
   let port;
@@ -69,6 +69,37 @@ try {
   console.log('studio',await evaluate('('+checkStudio.toString()+')()'));
   await open(); // fresh page, same isolated Chrome profile and localStorage
   console.log('studio reload',await evaluate('('+checkStudio.toString()+')(true)'));
+  // Download the actual file, then restore one missing record into the
+  // isolated profile. The damaged record must not poison the whole backup.
+  await call('Page.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
+  await evaluate('document.querySelector("#exportTakes").click()');
+  let backup;
+  for(const end=Date.now()+10000;!backup && Date.now()<end;){
+    backup=(await readdir(profile)).find(name=>/^corpus-.*\.json$/.test(name));
+    if(!backup)await pause(50);
+  }
+  assert.ok(backup,'No studio backup downloaded. Check export validation and download URL.');
+  const file=path.join(profile,backup);
+  const {format,takes}=JSON.parse(await readFile(file,'utf8'));
+  assert.equal(takes.length,8,'Export all intact records, skipping only the damaged pose');
+  assert.deepEqual([...new Set(takes.map(t=>t.kind))].sort(),['model','motion','pose']);
+  const {root}=await call('DOM.getDocument');
+  const {nodeId}=await call('DOM.querySelector',{nodeId:root.nodeId,selector:'#takeFile'});
+  await evaluate(`{const del=document.querySelector('#takes [aria-label="删除model"]');del.click();del.click()}`);
+  assert.equal(await evaluate('document.querySelector("#takeCount").value'),'8');
+  const upload=async path=>{
+    await call('DOM.setFileInputFiles',{nodeId,files:[path]});
+    await evaluate(`(async()=>{while(document.querySelector('#importTakes').disabled)await new Promise(requestAnimationFrame)})()`);
+  };
+  const malformed=path.join(profile,'partly-invalid.json');
+  await writeFile(malformed,JSON.stringify({format,takes:[...takes,{...takes[0],data:null}]}));
+  await upload(malformed);
+  assert.equal(await evaluate('document.querySelector("#takeCount").value'),'8','Validate the entire backup before adding any records');
+  assert.ok(await evaluate('document.querySelector("#backupStatus").textContent.includes("未导入")'));
+  await upload(file);
+  assert.equal(await evaluate('document.querySelector("#takeCount").value'),'9','Import must restore missing records once, preserving unrelated records');
+  assert.ok(await evaluate('!!document.querySelector(\'#takes [aria-label="载入model"]\')'));
+  console.log('backup',await evaluate('document.querySelector("#backupStatus").textContent'));
   if (!process.argv.includes('--studio')) {
     await open('adapt=1');
     const whole = await evaluate(state);

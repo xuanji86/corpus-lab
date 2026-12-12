@@ -292,16 +292,28 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   vec2 knit = vMapUv * uKnit;
   vec2 cell = fract( knit ) - 0.5;
   float row = floor( knit.y );
-  float leg = abs( abs( cell.x ) - ( 0.22 - 0.16 * cell.y * ( 1.0 - 0.5 * alongLoad ) ) );
+  float lean = .16 * ( 1.0 - .5 * alongLoad );
+  float flank = abs( cell.x ) - ( .22 - lean * cell.y );
+  float leg = abs( flank );
   float footprint = max( fwidth( knit.x ), fwidth( knit.y ) );
-  float width = 0.09 * ( 1.0 - 0.35 * acrossLoad - 0.22 * vWear );
+  // Yarn diameter follows the square root of linear density. Keep its
+  // mean coverage independent of magnification as stitches resolve.
+  float yarnSize = clamp( sqrt( uDensity / ${DENSITY.toFixed(6)} ), .48, 1.65 );
+  float width = .09 * yarnSize * ( 1.0 - .35 * acrossLoad - .22 * vWear );
   float yarn = 1.0 - smoothstep( width - footprint, width + footprint, leg );
   float resolved = 1.0 - smoothstep( 0.35, 0.7, footprint );
-  float loops = mix( 1.0, ( 0.45 + 1.4 * yarn ) / 0.95, resolved ) * ( 1.0 + 0.10 * resolved * ( knitHash( row ) - 0.5 ) );
+  float loops = mix( 1.0, ( .45 + 1.4 * yarn ) / (.45 + 5.6 * width), resolved ) * ( 1.0 + .10 * resolved * ( knitHash( row ) - .5 ) );
+  // Across-course stretch opens gaps. At close range each leg of the
+  // stitch turns the glint in its own direction; blend to a smooth wale.
+  float tension = max( alongLoad, acrossLoad ) * smoothstep( 1.04, 1.5, stretch ) * ( 1.0 - welt );
+  float glint = resolved * yarn * (1.0 - welt) * (1.0 - vWear) * sign( cell.x );
+  vec3 acrossCourse = cross( n, wale );
   diffuseColor.rgb *= mix( 1.0, 0.9 + 0.2 * yarn, resolved );
   float depth = - log( max( 1.0 - diffuseColor.a, 1e-4 ) ) * uDensity * 0.8;
   float fuzz = mix( 0.5, knitHash( floor( knit.x ) + 113.0 * floor( row / 5.0 ) ), resolved );
   depth *= loops * ( 1.0 + 0.25 * fold * cos( phase ) ) * ( 1.0 - vWear * ( 0.24 + 0.38 * fuzz ) ) / stretch;
+  depth *= 1.0 - .17 * tension;
+  diffuseColor.rgb *= 1.0 + .10 * tension;
   diffuseColor.rgb *= 1.0 - 0.18 * fold * ( 1.0 - cos( phase ) ) + 0.34 * vWear * fuzz;
   if ( uTrim.w == 3.0 ) depth *= 1.0 + 0.68 * smoothstep( -0.17, -0.12, y - uJoints.z );
   if ( uTrim.w == 4.0 ) depth *= 1.35;
@@ -321,14 +333,14 @@ float knitHash( float n ) { return fract( sin( n * 91.3458 ) * 47453.5453 ); }` 
   }
   diffuseColor.a = uShowStrain > 0.5 ? 0.96 : 1.0 - exp( - depth );` + (kind ? NET_FRAGMENT : '')],
       ['#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-  normal = normalize( normal + foldSlope * wale );`],
+  normal = normalize( normal + foldSlope * wale + acrossCourse * (.22 * glint * clamp( flank / width, -1.0, 1.0 )) );`],
       ['#include <lights_physical_fragment>', `#include <lights_physical_fragment>
   #ifdef USE_SHEEN
     material.sheenColor *= 0.4 + 0.6 * diffuseColor.rgb; // dyed fibre: a black knit glints grey, not silver
   #endif
-  material.roughness = mix( clamp( material.roughness + 0.23 * vWear - 0.05 * alongLoad, 0.14, 1.0 ), 0.21, silicone );
+  material.roughness = mix( clamp( material.roughness + .23 * vWear - .05 * alongLoad - .05 * tension + .06 * (yarnSize - 1.0), .14, 1.0 ), .21, silicone );
   {
-    vec3 along = wale;
+    vec3 along = wale - acrossCourse * (lean * glint);
     along -= normal * dot( normal, along );
     if ( dot( along, along ) > 1e-4 ) {
       material.anisotropyT = normalize( along );
@@ -593,14 +605,15 @@ export function restretch(layer, worn) {
 
 function vertexAreas(F, P) {
   const out = new Float32Array(F.n);
-  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3();
-  const area = (P, i, j, k) => e1.subVectors(b.fromArray(P, 3 * j), a.fromArray(P, 3 * i)).cross(e2.subVectors(c.fromArray(P, 3 * k), a)).length() / 2;
-  F.faces.forEach(face => {
+  for (const face of F.faces) {
+    const i=face[0],a=3*i,x=P[a],y=P[a+1],z=P[a+2];
     for (let t = 1; t + 1 < face.length; t++) {
-      const i = face[0], j = face[t], k = face[t + 1];
-      const s = area(P, i, j, k) / 3; out[i] += s; out[j] += s; out[k] += s;
+      const j=face[t],k=face[t+1],b=3*j,c=3*k;
+      const u=P[b]-x,v=P[b+1]-y,w=P[b+2]-z,p=P[c]-x,q=P[c+1]-y,r=P[c+2]-z;
+      const s=Math.sqrt((v*r-w*q)**2+(w*p-u*r)**2+(u*q-v*p)**2)/6;
+      out[i]+=s;out[j]+=s;out[k]+=s;
     }
-  });
+  }
   return out;
 }
 

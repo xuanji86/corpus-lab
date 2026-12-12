@@ -97,13 +97,15 @@ export const shadowCatcher = floor.material;
 // Tight indirect shadow under the actual contact patches. Unlike the
 // directional map, this stays beneath a foot as the key moves across it.
 const patches=Array.from({length:8},()=>new THREE.Vector4(0,0,0,0));
+const footprints=Array.from({length:6},()=>new THREE.Vector3());
 const shadowCompile=shadowCatcher.onBeforeCompile;
 shadowCatcher.onBeforeCompile=function(shader,renderer){
   shadowCompile.call(this,shader,renderer);
   shader.uniforms.uPatch={value:patches};
+  shader.uniforms.uFootprint={value:footprints};
   shader.vertexShader='varying vec2 vGround;\n'+shader.vertexShader.replace('#include <project_vertex>',
     '#include <project_vertex>\nvGround=(modelMatrix*vec4(transformed,1.)).xz;');
-  shader.fragmentShader='uniform vec4 uPatch[8]; varying vec2 vGround;\n'+shader.fragmentShader.replace('#include <tonemapping_fragment>',`
+  shader.fragmentShader='uniform vec4 uPatch[8]; uniform vec3 uFootprint[6]; varying vec2 vGround;\n'+shader.fragmentShader.replace('#include <tonemapping_fragment>',`
     #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
       vec3 edge=abs(vDirectionalShadowCoord[0].xyz-.5);
       gl_FragColor.a*=1.-smoothstep(.34,.493,max(max(edge.x,edge.y),edge.z));
@@ -112,7 +114,9 @@ shadowCatcher.onBeforeCompile=function(shader,renderer){
     for(int i=0;i<8;i++){
       vec4 p=uPatch[i];
       vec2 d=vGround-p.xy;
-      float weight=max(0.,1.-dot(d,d)*p.z);
+      float distance2=dot(d,d)*p.z;
+      if(i<6)distance2=dot(vec3(d.x*d.x,d.x*d.y,d.y*d.y),uFootprint[i]);
+      float weight=max(0.,1.-distance2);
       contact+=p.w*weight*weight;
     }
     gl_FragColor.a+=min(.32,contact)*(1.-gl_FragColor.a);
@@ -133,15 +137,23 @@ export function groundContacts(H,mesh) {
       const p=mesh.getVertexPosition(list[start[i]],groundPoint).applyMatrix4(body.matrixWorld);
       const h=Math.max(0,p.y-H.floorY);
       if(h>.065)continue;
-      const spot=patches[index+(rig[side].foot[i]<.5?2:P[3*i+2]>front?1:0)];
+      const slot=index+(rig[side].foot[i]<.5?2:P[3*i+2]>front?1:0);
+      const spot=patches[slot], moments=footprints[slot];
       const weight=(1-h/.065)**3;
-      if(!spot.w)spot.set(0,0,0,0);
+      if(!spot.w){spot.set(0,0,0,0);moments.set(0,0,0);}
+      moments.x+=p.x*p.x*weight;moments.y+=p.x*p.z*weight;moments.z+=p.z*p.z*weight;
       spot.x+=p.x*weight;spot.y+=p.z*weight;spot.z+=weight;spot.w=Math.max(spot.w,weight);
     }
   }
   for(let i=0;i<6;i++){
     const p=patches[i]; if(!p.w)continue;
-    p.x/=p.z;p.y/=p.z;p.z=1/(i%3===0?.083:.108)**2;p.w*=.20;
+    // A pressure-weighted ellipse rotates with the sole. The soft border
+    // keeps even a single contact at the toe or knee nonsingular.
+    p.x/=p.z;p.y/=p.z;
+    const m=footprints[i], border=(i%3===2?.068:.045)**2;
+    const xx=border+6*(m.x/p.z-p.x*p.x), xz=6*(m.y/p.z-p.x*p.y), zz=border+6*(m.z/p.z-p.y*p.y);
+    m.set(zz,-2*xz,xx).divideScalar(xx*zz-xz*xz);
+    p.z=0;p.w*=.20;
   }
   if(H.support==='sit') patches[6].set(stool.position.x,stool.position.z,1/.255**2,.25);
   if(H.support==='lie') {
@@ -187,13 +199,18 @@ output.material.fragmentShader=output.material.fragmentShader
     float z=-gl_FragColor.a;
     if(z>0.05 && uDiffusion>0.0) {
       vec3 sum=gl_FragColor.rgb, weight=vec3(1.0);
-      for(int i=0;i<8;i++) {
+      for(int i=0;i<4;i++) {
         float a=float(i)*0.78539816;
         bool nearTap=mod(float(i),2.)==0.;
         vec2 d=vec2(cos(a),sin(a))*uProjection*(nearTap?0.00085:0.00235)/z;
-        vec4 q=texture2D(tDiffuse, vUv+d);
-        vec3 w=(nearTap?vec3(.32,.18,.10):vec3(.15,.037,.008))*(1.-smoothstep(.0015,.006,abs(z+q.a)));
-        sum+=w*q.rgb; weight+=w;
+        vec4 q=texture2D(tDiffuse,vUv+d), r=texture2D(tDiffuse,vUv-d);
+        // Opposite taps cancel depth slope on a tilted surface. Reject
+        // the far side independently at the silhouette and at cloth edges.
+        vec2 dz=vec2(z+q.a,z+r.a);
+        float slope=clamp(.5*(dz.x-dz.y),-.003,.003);
+        vec2 gate=(1.-smoothstep(.001,.004,abs(dz-vec2(slope,-slope))))*(1.-smoothstep(.004,.008,abs(dz)));
+        vec3 w=nearTap?vec3(.32,.18,.10):vec3(.15,.037,.008);
+        sum+=w*(gate.x*q.rgb+gate.y*r.rgb);weight+=w*(gate.x+gate.y);
       }
       gl_FragColor.rgb=mix(gl_FragColor.rgb,sum/weight,uDiffusion);
     }

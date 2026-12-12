@@ -25,8 +25,9 @@
 //   node tools/check-leg-pose.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { prepareHuman, applyBodyStyle, withLegs, withStance, withLegPose, withArms } from '../src/human.js';
-import { Legs, LEG_KEYS, LEG_LIMITS, flexLimit, legFrames, legJoints, poseLeg, centre, STEP } from '../src/legs.js';
+import { prepareHuman, applyBodyStyle, withLegs, withStance, withLegPose, withArms, lowerBody } from '../src/human.js';
+import { Legs, LEG_KEYS, LEG_LIMITS, flexLimit, legFrames, legJoints, poseLeg, centre, STEP, legRange, clampLeg, seatHeight } from '../src/legs.js';
+import { Soft } from '../src/soft.js';
 import { surfaceGrid, nearestOn, firstContact } from '../src/surface.js';
 import { hipStrain } from '../src/strain.js';
 import { intrusion } from './pose-metrics.mjs';
@@ -55,6 +56,43 @@ const random = seed => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = 
 const zero = Object.fromEntries(LEG_KEYS.map(k => [k, 0]));
 const rows = [];
 
+// Raw poses include previous saves. They must stay finite even beyond the
+// interactive turn limits, especially with the mature style's wider hips.
+{
+  const old = { ...zero, flex:90, abduct:45, turn:40, knee:95 };
+  assert.deepEqual(legRange({...old,abduct:0}, 'turn'), LEG_LIMITS.turn);
+  assert.deepEqual(legRange({...old,flex:0}, 'turn'), LEG_LIMITS.turn);
+  assert.ok(clampLeg(old).turn < old.turn, 'The most stretched hip still accepts a full axial turn');
+  for (const style of ['standard','full','mature']) {
+    const base = style==='standard' ? H0 : applyBodyStyle(H0,style,read('bodies/'+style+'.json'));
+    for (const st of STANCES) {
+      const H=withStance(base,st), F=legFrames(rig,H);
+      for (const S of ['L','R']) {
+        const f=F[S], P=H.base0.slice();
+        assert.equal(clampLeg(f.a,f.a).turn, f.a.turn);
+        for (const flex of [75,90,110]) for (const abduct of [0,25,45]) for (const turn of [-35,25,35,40]) {
+          P.set(H.base0);
+          poseLeg(P,f,{...old,flex,abduct,turn});
+          assert.ok(P.every(Number.isFinite), style+' '+st+' '+S+' '+[flex,abduct,turn]+': non-finite hip. Keep the projection origin inside its pad.');
+        }
+      }
+    }
+  }
+  const saved={L:old}, view=withLegPose(H0,saved), held=new Legs(rig,H0,saved,view.base0);
+  held.take('L');
+  assert.equal(held.set({knee:96},'knee').turn,old.turn,'Picking up a saved knee changed the original hip turn');
+
+  const start={L:{...old,flex:110,knee:110,abduct:0}}, P=withLegPose(H0,start).base0.slice();
+  const sweep=new Legs(rig,H0,start,P);
+  sweep.take('L');
+  for(let i=0;i<60;i++) {
+    sweep.set({...start.L,abduct:45},'abduct');
+    sweep.settle(P);
+  }
+  assert.equal(sweep.a.L.abduct,45,'Apply the hip turn limit at each sweep step to avoid blocking abduction');
+  assert.equal(sweep.a.L.turn,legRange(sweep.a.L,'turn')[1]);
+}
+
 // Loading a foot spreads the pad laterally without sliding its lowest point.
 // Check the released pose as well as the moving leg.
 for (const side of ['L','R']) {
@@ -75,7 +113,22 @@ for (const side of ['L','R']) {
   let calf=0;
   for (const i of f.W.cores.shin) calf=Math.max(calf,H0.base0[3*i+2]-P[3*i+2]);
   assert.ok(calf>.001 && calf<.003,side+' calf must contract under load');
-  console.log(side+' loaded sole spread '+mm(spread)+' mm, calf '+mm(calf)+' mm');
+  let arch=0,toes=0;
+  for (const i of sole) {
+    const o=3*i;
+    if (f.W.toes[i]===1) toes=Math.max(toes,Math.abs(P[o]-H0.base0[o]));
+    else arch=Math.max(arch,H0.base0[o+1]-P[o+1]);
+  }
+  assert.ok(arch>.001 && arch<.003 && toes>.0003 && toes<.003,side+' arch and toe pads should yield under load');
+  const extended=H0.base0.slice(), bent=H0.base0.slice(), pointed=H0.base0.slice();
+  poseLeg(extended,f,{...f.a,flex:70});
+  poseLeg(bent,f,{...f.a,flex:70,knee:90});
+  poseLeg(pointed,f,{...f.a,pitch:45});
+  let quad=0,ankle=0;
+  for (const i of f.W.cores.thigh) quad=Math.max(quad,f.s*(extended[3*i]-bent[3*i]));
+  for (const i of f.W.cores.shin) ankle=Math.max(ankle,H0.base0[3*i+2]-pointed[3*i+2]);
+  assert.ok(quad>.0005 && quad<.002 && ankle>.0005 && ankle<.002,side+' knee extension and toe point should engage the thigh and calf without shifting their pivots');
+  console.log(side+' loaded sole spread '+mm(spread)+' mm, calf '+mm(calf)+' mm, arch '+mm(arch)+' mm, toes '+mm(toes)+' mm, active thigh '+mm(quad)+' mm, calf '+mm(ankle)+' mm');
 }
 
 // A fast diagonal pass crosses both skins of a thin obstacle in one step.
@@ -97,9 +150,29 @@ for (const kind of ['sit','kneel','lie']) {
   const B=view.base3;
   for (let i=0;i<B.length;i+=3) {
     low=Math.min(low,B[i+axis]);
-    if (B[i+2]<.26 && Math.abs(B[i])<.175) seat=Math.min(seat,B[i+1]);
+    // As in bodyNow, hanging fingertips must not set the stool height.
+    if (B[i+2]<.26 && Math.abs(B[i])<.175 && !view.reaction.armMask[i/3]) seat=Math.min(seat,B[i+1]);
   }
   const lift=view.floorY-low+.001, support={...view,support:kind,lift,seatY:seat+lift+.001,seatZ:.26};
+  if (kind==='sit') {
+    const soft=new Soft(lowerBody(support),.5), matrix={elements:[1,0,0,0,0,1,0,0,0,0,1,0,0,lift,0,1]};
+    soft.body=support; soft.setSupport(0,0,true); soft.place(matrix);
+    const contact=P=>{
+      let count=0;
+      for (const i of soft.active) {
+        const o=3*i;
+        if(P[o+1]-seatHeight(support,P[o],P[o+2])<.0001)count++;
+      }
+      return count;
+    };
+    const before=contact(soft.pos);
+    for(let i=0;i<120;i++)soft.step(1/120,matrix);
+    const after=contact(soft.pos);
+    assert.ok(after>before,'The seated contact patch did not broaden under load');
+    assert.equal(seatHeight(support,.2,0),support.floorY,'Outside the elliptical seat the floor must remain available');
+    assert.ok(soft.active.every(i=>soft.pos[3*i+1]>=seatHeight(support,soft.restL[3*i],soft.restL[3*i+2])-1e-6),'Seated tissue penetrates its support');
+    console.log('seat contacts',before,'→',after);
+  }
   for (const S of ['L','R']) {
     const P=view.base0.slice(), kneeLegs=new Legs(rig,H0,pose,P,support);
     const knee=kneeLegs.take(S).knee, goal=add(knee,[S==='L' ? .12 : -.12,.08,.1]);

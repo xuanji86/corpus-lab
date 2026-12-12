@@ -62,15 +62,15 @@ export function turn(P, list, pivot, axis, ang, w) {
 // strain between the outside's stretch and the inside's squeeze; tuned for the widest bend each way that keeps the skin
 // inside SKIN. Each point of `list` moves by its share w[i] (the forearm's and the hand's: none elsewhere). MakeHuman's weights hand the skin from the forearm to the hand
 // within a few millimetres, so a hand turned on them folds the wrist at once (tools/check-wrist.mjs shows both).
-// lazy: one span for every body style and either way, tuned on the three styles by tools/check-wrist.mjs; corrective
-// shapes, or the span fitted per side of the wrist, would bend it further without folding.
+// The original forearm fractions are lower bounds. A longer wrist spreads
+// the bend farther into the hand, keeping the elbow end of the arc fixed.
 export const WRIST_BEND = { before: .2, after: .2, flex: [.04, .01], deviate: [.02, .02] };
 const BENT = {}, Q3 = new Float64Array(3), N3 = new Float64Array(3);
-function bendAlong(P, list, w, O, a, k, ang, fore, shift) {
+function bendAlong(P, list, w, O, a, k, ang, fore, shift, wrist) {
   if (Math.abs(ang) < 1e-9) return;
   const before = WRIST_BEND.before * fore;
   shift *= fore;
-  const L = before + WRIST_BEND.after * fore, rho = L / ang, sg = Math.sign(ang);
+  const L = before + Math.max(WRIST_BEND.after * fore, 1.5*wrist), rho = L / ang, sg = Math.sign(ang);
   setCross(N3, k, a); // the way the line bends
   // the arc's centre: rho off the shifted line's start (rho takes the bend's sign)
   for (let c = 0; c < 3; c++) Q3[c] = O[c] - before * a[c] - sg * shift * N3[c] + rho * N3[c];
@@ -126,7 +126,9 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
     const d = dot(AXIS, A); AXIS[0] -= d * A[0]; AXIS[1] -= d * A[1]; AXIS[2] -= d * A[2]; setUnit(AXIS, AXIS);
     // (the anatomical way: a flex's sign is the mirror's on the right, as a curl's)
     const shift = e.flex !== undefined ? WRIST_BEND.flex[(bone.endsWith('.R') ? -ang : ang) < 0 ? 0 : 1] : WRIST_BEND.deviate[ang < 0 ? 0 : 1];
-    bendAlong(P, list, rig.carry(LOWER[bone.slice(-1)]), head, A, AXIS, ang, fore, shift);
+    rig.point(P,b.tail,E);
+    const wrist=Math.hypot(E[0]-head[0],E[1]-head[1],E[2]-head[2]);
+    bendAlong(P, list, rig.carry(LOWER[bone.slice(-1)]), head, A, AXIS, ang, fore, shift, wrist);
     w = BENT;
   } else if (e.aim) {
     along(P, rig, b, e, A); setUnit(B, e.aim); setCross(C, A, B);
@@ -222,8 +224,19 @@ export const BEHIND = [[50, 50], [90, 35], [150, 5]];
 export const ROTATION = [[30, [-90, 80], [-90, 80]], [90, [-70, 95], [-70, 95]], [150, [-30, 40], [50, 105]]];
 // The hanging arm's clinical rotation, turned in (tools/body-pose.mjs restPose hangs it so; measured on the standard body,
 // the full one is turned in 34, the mature one 44: tools/check-arm-limits.mjs).
-// lazy: one figure for every body style; read each style's own from its rig to take the few degrees apart out.
 export const HUNG_IN = 40;
+// Read the hinge once per body style. With the upper arm hanging in the
+// coronal plane, bending 90° points the wrist along the elbow crease.
+export function hangingTurn(style) {
+  const rig = style.armRig(), body = armBody(rig, style.base0);
+  if (body.turnIn !== undefined) return body.turnIn;
+  const Q = body.R.slice();
+  poseArm(Q, rig.lists.L, rig, 'L', armEntries('L', { ...HANGING, bend:90 }), new Float64Array(9));
+  rig.point(Q, rig.bones[LOWER.L].head, A);
+  rig.point(Q, rig.bones[WRIST.L].head, B);
+  const angle = HANGING.off*deg;
+  return body.turnIn = Math.atan2((A[0]-B[0])*Math.cos(angle)+(A[1]-B[1])*Math.sin(angle), B[2]-A[2])/deg;
+}
 // the bones of an arm, from the trunk to the hand (the hand and the fingers turn with the wrist)
 export const ARM_BONES = ['clavicle', 'shoulder01', 'upperarm01', 'upperarm02', 'lowerarm01', 'lowerarm02', 'wrist'];
 const SIDED = { L: ARM_BONES.map(b => b + '.L'), R: ARM_BONES.map(b => b + '.R') }, B_ = n => ({ L: n + '.L', R: n + '.R' });
@@ -278,8 +291,8 @@ export function poseArm(P, list, rig, side, entries, frame) {
   const a = entries[0].angles;
   for (const key of FINGER_KEYS) if (a[key] && rig[side][key]) {
     rig.point(P, rig.bones[WRIST[side]].head, A);
-    for (const { at, axis, share, w } of rig[side][key]) {
-      for (let c=0; c<3; c++) B[c] = A[c] + at[c];
+    for (const { at, axis, share, w, opening } of rig[side][key]) {
+      for (let c=0; c<3; c++) B[c] = A[c] + at[c] + open*opening[c];
       turn(P, list, B, axis, a[key] * share * deg, w);
     }
   }
@@ -326,7 +339,7 @@ const lerp = (x, y, f) => x + f * (y - x), clamp = (v, lo, hi) => Math.min(hi, M
 // a table's row pair about x ([x, ...rest] rows, linear between, flat outside)
 function rows(table, x) { let k = 0; while (k + 2 < table.length && table[k + 1][0] < x) k++; const r = table[k], q = table[k + 1]; return [r, q, clamp((x - r[0]) / (q[0] - r[0]), 0, 1)]; }
 // The legal range [lo, hi] of one angle of an arm, the others as they are in a (src: JOINT_LIMITS, BEHIND, ROTATION).
-export function armRange(a, key) {
+export function armRange(a, key, style = null) {
   const L = JOINT_LIMITS, U = L.upperarm01;
   if (FINGERS[key]) return FINGERS[key];
   if (key === 'fwd') {
@@ -336,7 +349,10 @@ export function armRange(a, key) {
   if (key === 'roll') {
     const [r, q, f] = rows(ROTATION, a.off), c = Math.max(0, Math.cos(a.fwd * deg)) ** 2, at = k => lerp(lerp(r[1][k], r[2][k], c), lerp(q[1][k], q[2][k], c), f);
     const zero = axial({ off: a.off, fwd: a.fwd, roll: 0 });
-    return [at(0) - zero, at(1) - zero];
+    // Intersect the measured range with the original mesh-safe envelope.
+    // Explicit saved poses still use that original envelope.
+    const shift = style ? hangingTurn(style) - HUNG_IN : 0;
+    return [at(0) - zero + Math.max(0,shift), at(1) - zero + Math.min(0,shift)];
   }
   if (key === 'curl' || key === 'spread') {
     // the ellipse through the four limits, in the quadrant the other angle is in
@@ -349,8 +365,8 @@ export function armRange(a, key) {
 // The nearest arm inside the limits to angles a: a new object, every angle already inside kept bit for bit. Each in turn
 // is held to its range given the ones before it (off, fwd, roll: the rotation's range moves as the arm rises); the wrist's
 // two are brought onto the ellipse together, or, when `keep` names one of them (the one just set), by the other alone.
-export function limitArm(a, keep = null) {
-  const o = { ...a }, fit = k => { const [lo, hi] = armRange(o, k); if (!(o[k] >= lo)) o[k] = lo; else if (!(o[k] <= hi)) o[k] = hi; };
+export function limitArm(a, keep = null, style = null) {
+  const o = { ...a }, fit = k => { const [lo, hi] = armRange(o, k, style); if (!(o[k] >= lo)) o[k] = lo; else if (!(o[k] <= hi)) o[k] = hi; };
   for (const k of ['off', 'fwd', 'roll', 'bend', 'pronate']) fit(k);
   for (const k of FINGER_KEYS) { o[k] ??= 0; fit(k); }
   const W = JOINT_LIMITS.wrist;
@@ -405,9 +421,18 @@ export function armRig(asset, n0, arm, faces) {
       gaps(side.fingers.idx).forEach((v, j) => { for (let c = 0; c < 3; c++) d[3 * v + c] = side.fingers.d[3 * j + c] * 1e-5; });
     }
     for (const key of FINGER_KEYS) if (side[key]) digits[S][key] = side[key].map(({ at, axis, share, idx, w }) => {
-      const weight = new Float32Array(n0);
-      gaps(idx).forEach((v,i) => { weight[v] = w[i] * .001; });
-      return { at, axis, share, w:weight };
+      // Opening the hand also moves its hinges. Estimate the displacement
+      // from the skin shared by the two phalanges, excluding rigid tips.
+      const weight = new Float32Array(n0), opening=[0,0,0];
+      let total=0;
+      gaps(idx).forEach((v,i) => {
+        const t=weight[v]=w[i]*.001, blend=t*(1-t);
+        if(!blend || !fingers[S])return;
+        total+=blend;
+        for(let c=0;c<3;c++)opening[c]+=blend*fingers[S][3*v+c];
+      });
+      if(total)for(let c=0;c<3;c++)opening[c]/=total;
+      return { at, axis, share, w:weight, opening };
     });
     names.forEach((name, k) => { bones[name] = { head: name + '____head', tail: name + '____tail', rotation_plane: name + '____plane', parent: k ? names[k - 1] : null }; });
     Object.assign(planes, side.planes);

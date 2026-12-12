@@ -51,6 +51,11 @@ for (const [id, S] of Object.entries(styles)) for (const [side, label] of [['L',
     assert.ok(rest > .006 && rest < .018 && Math.abs(length(U, root, tip) - rest) < .0003, tag + ': check the nail landmarks and finger weights');
   }
   const gap = (H, i) => length(H, nails[i][1], nails[i+1][1]);
+  const curled=withArms(S,{[side]:{...S.armPoses.up[side],curl:36,...Object.fromEntries(FINGER_KEYS.map(k=>[k,12]))}});
+  for(const [root,tip] of nails){
+    assert.ok(Math.abs(length(curled,root,tip)-length(U,root,tip))<.0003,
+      tag+': curling a raised hand stretched a nail. Check the moving finger pivots.');
+  }
   assert.ok(gap(U, 0) > gap(S, 0) + .002 && gap(U, 3) > gap(S, 3) + .001, tag + ': thumb and little finger must open with the arm');
   const lift = U.landmarks[label+'Shoulder'].position[1] - S.landmarks[label+'Shoulder'].position[1];
   assert.ok(lift > .005 && lift < .015, tag + ': the collarbone must carry the raised shoulder');

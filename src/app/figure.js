@@ -165,14 +165,35 @@ export async function setLook(key,value) {
   renderer.shadowMap.needsUpdate=true; invalidate();
 }
 
-// Called per frame for the skin under a moving cuff: one shared mark array, cleared by the faces it marked.
-let faceMark = new Uint8Array(0);
+// Topology is shared by every style. Keep first-visit order for normal sums.
+const faceMark = new Uint8Array(H.faces3.length), faceRows = new Uint32Array(H.faces3.length);
 function facesOf(verts) {
-  if (faceMark.length !== H.faces3.length) faceMark = new Uint8Array(H.faces3.length);
-  const mark = faceMark, l = [];
-  for (const v of verts) for (let q = H.vf3.start[v]; q < H.vf3.start[v + 1]; q++) { const f = H.vf3.list[q]; if (!mark[f]) { mark[f] = 1; l.push(f); } }
-  for (const f of l) mark[f] = 0;
-  return Uint32Array.from(l);
+  const {start,list}=H.vf3;
+  let n=0;
+  for (let i=0;i<verts.length;i++) {
+    const v=verts[i];
+    for (let q=start[v];q<start[v+1];q++) {
+      const f=list[q];
+      if (!faceMark[f]) { faceMark[f]=1;faceRows[n++]=f; }
+    }
+  }
+  for (let i=0;i<n;i++) faceMark[faceRows[i]]=0;
+  return faceRows.slice(0,n);
+}
+const cornerMark=new Uint8Array(H.n3), cornerRows=new Uint32Array(H.n3);
+function cornersOf(faces,mask,also) {
+  const flat=packedFaces(H.faces3);
+  let n=0;
+  for(let i=0;i<faces.length;i++){
+    const j=4*faces[i];
+    for(let k=j;k<j+4;k++){
+      const v=flat[k];
+      if(v<0 || cornerMark[v] || (mask && !mask[v] && !also?.[v]))continue;
+      cornerMark[v]=1;cornerRows[n++]=v;
+    }
+  }
+  for(let i=0;i<n;i++)cornerMark[cornerRows[i]]=0;
+  return cornerRows.slice(0,n);
 }
 
 // The two shapes share the current lower body. Copy the unchanged upper
@@ -324,8 +345,8 @@ let rebuildQueued = false, legsQueued = false;
 // A lower slider moves the drawn surfaces on their existing bindings. The solver stays
 // on its last complete fit until the pointer is released, even for torn clothing.
 export let preview = null;
-let sliderEnds;
-// Compile the single-target material variants without cloning or drawing a
+let sliderEnds, warmRequest;
+// Compile the position + normal material variants without cloning or drawing a
 // second body. Use the same linear render target as the scene pass.
 export function warmPreview() {
   if (preview || !dressed()) return;
@@ -336,6 +357,7 @@ export function warmPreview() {
     geometry.attributes=mesh.geometry.attributes;
     geometry.morphTargetsRelative=true;
     geometry.morphAttributes.position=[geometry.attributes.position];
+    geometry.morphAttributes.normal=[geometry.attributes.normal];
     variants.add(new THREE.Mesh(geometry,mesh.material));
   }
   try {
@@ -344,6 +366,49 @@ export function warmPreview() {
   } finally {
     renderer.setRenderTarget(target);
   }
+}
+function sliderCache(key) {
+  const {bodyStyle,band,arms,stance,support,legPose,legs}=params;
+  const tag=JSON.stringify([key,bodyStyle,band,arms,stance,support,legPose,{...legs,[key]:0}]);
+  if (sliderEnds?.tag!==tag) sliderEnds={key,tag,ends:{}};
+  return sliderEnds;
+}
+const surfaceNormals=new WeakMap();
+function normalsAt(P) {
+  let n=surfaceNormals.get(P);
+  if (!n) {
+    n=new Float32Array(P.length);
+    accumulateNormals(H.faces3,null,P,n,all3);
+    surfaceNormals.set(P,n);
+  }
+  return n;
+}
+function sliderEnd({key,ends},x) {
+  if (!ends[x]) {
+    const {base3,legDrop}=x===params.legs[key] && !preview ? H : bodyNow({...params.legs,[key]:x});
+    ends[x]={base3,legDrop};
+  }
+  return ends[x];
+}
+// Only prepare the focused slider. A change to a different control cancels
+// the remaining work. Each idle turn prepares at most one anchor.
+export function prepareSlider(key) {
+  if (!window.requestIdleCallback || legsQueued || rebuildQueued || preview || !dressed()) return;
+  const cache=sliderCache(key);
+  if (warmRequest===cache) return;
+  warmRequest=cache;
+  const first=params.legs[key]<0?-1:1, order=[0,first,-first], base=H;
+  function next() {
+    if (warmRequest!==cache) return;
+    if (sliderEnds!==cache || base!==H || legsQueued || rebuildQueued || legDrag || armDrag || !dressed()) {
+      warmRequest=null;return;
+    }
+    const x=order.shift();
+    normalsAt(sliderEnd(cache,x).base3);
+    if (order.length) requestIdleCallback(next);
+    else warmRequest=null;
+  }
+  requestIdleCallback(next);
 }
 export function previewLegs(key,value) {
   if (preview && preview.key!==key) finishPreview();
@@ -358,10 +423,7 @@ export function previewLegs(key,value) {
     for (const g of legwear.values()) if (g.mesh.visible && g.state!=='detached') keep(g.mesh,g.src,g.fineSeed);
     // Only the last edited slider's three anchor surfaces are retained.
     // Garment bindings are always taken from the current, possibly damaged mesh.
-    const {bodyStyle,band,arms,stance,legPose,legs}=params;
-    const tag=JSON.stringify([key,bodyStyle,band,arms,stance,legPose,{...legs,[key]:0}]);
-    if (sliderEnds?.tag!==tag) sliderEnds={tag,ends:{}};
-    const initial=legs[key], {ends}=sliderEnds;
+    const initial=params.legs[key], {ends}=sliderCache(key);
     if (initial===0 || Math.abs(initial)===1) ends[initial]={base3:H.base3,legDrop:H.legDrop};
     preview={key,buffers,ends,initial};
   }
@@ -383,16 +445,9 @@ export function finishPreview() {
 function drawPreview() {
   // A shape slider has two linear spans. Sample only their endpoints on the
   // current stance and leave the nonlinear contacts to the exact release fit.
-  const {key,ends}=preview, value=params.legs[key], t=Math.abs(value), base=H.base3;
+  const {key}=preview, value=params.legs[key], t=Math.abs(value), base=H.base3;
   if (value===preview.initial && !preview.sign) { preview.dirty=false; return; }
-  const end=x=>{
-    if (!ends[x]) {
-      const {base3,legDrop}=bodyNow({...params.legs,[key]:x});
-      ends[x]={base3,legDrop};
-    }
-    return ends[x];
-  };
-  const sign=Math.sign(value) || preview.sign || 1, a=end(0), b=end(sign);
+  const sign=Math.sign(value) || preview.sign || 1, a=sliderEnd(preview,0), b=sliderEnd(preview,sign);
   // One relative morph per span. The solver's own position buffer is never
   // overwritten. Subsequent samples, shadow maps and AO use the GPU weight.
   for (const {mesh,source,seeds,live} of preview.buffers) {
@@ -400,15 +455,22 @@ function drawPreview() {
       if (mesh.geometry!==live) mesh.geometry.dispose();
       const geo=mesh.geometry=live.clone(), start=geo.attributes.position.array;
       const delta=new Float32Array(start.length), A=a.base3, B=b.base3;
+      // Carry the change of surface orientation across UV seams and garment
+      // bindings while retaining the live cuff, seams and pressure normals.
+      const normal=geo.attributes.normal.array, turn=new Float32Array(start.length);
+      const N=normalsAt(base), NA=normalsAt(A), NB=normalsAt(B);
       for (let i=0;i<source.length;i++) {
         const s=3*(seeds ? seeds[source[i]] : source[i]), o=3*i;
         for(let k=0;k<3;k++){
           start[o+k]+=A[s+k]-base[s+k];
           delta[o+k]=B[s+k]-A[s+k];
+          normal[o+k]+=NA[s+k]-N[s+k];
+          turn[o+k]=NB[s+k]-NA[s+k];
         }
       }
       geo.morphTargetsRelative=true;
       geo.morphAttributes.position=[new THREE.BufferAttribute(delta,3)];
+      geo.morphAttributes.normal=[new THREE.BufferAttribute(turn,3)];
       mesh.morphTargetInfluences=[0];
     }
     mesh.morphTargetInfluences[0]=t;
@@ -423,10 +485,33 @@ function drawPreview() {
   preview.dirty=false;
   renderer.shadowMap.needsUpdate=true; invalidate();
 }
+// Pre-fit only after the slider stops. withLegs and withStance cache by all
+// controls, and a late worker result belongs only to its original mesh.
+function anticipateShape() {
+  if (!worker || pendingFit || warmRequest || preview.preparing || params.legPose ||
+      params.arms!=='down' || params.legs.flank>0 || !window.requestIdleCallback) return;
+  const edit=preview, value=params.legs[edit.key];
+  edit.preparing=true;
+  requestIdleCallback(()=>{
+    if (!worker || pendingFit || preview!==edit || edit.dirty || value!==params.legs[edit.key] || legsQueued || rebuildQueued) return;
+    const exact=bodyNow({...params.legs});
+    if (exact===H || preparedTissue.has(exact.base1)) return;
+    const shape=lowerInputs(exact);
+    if (!exact.natural) shape.natural=null;
+    try {
+      worker.postMessage({shape,base0:exact.base0,base1:exact.base1});
+      pendingFit={shape:exact.base1};
+    } catch { disableWorker(); }
+  });
+}
 export function rebuildIfQueued() {
   if (preview) {
     if (legsQueued || rebuildQueued) finishPreview();
-    else { if (preview.dirty) drawPreview(); return false; }
+    else {
+      if (preview.dirty) { preview.preparing=false; drawPreview(); }
+      else anticipateShape();
+      return false;
+    }
   }
   if (legsQueued) { const upperChanged=rebuildQueued; legsQueued = rebuildQueued = false; fitLegs(upperChanged); }
   else if (rebuildQueued) { rebuildQueued = false; regenerate(); }
@@ -508,9 +593,7 @@ function syncHosePressure(layer) {
   if(!layer?.hose && !layer?.briefs)return;
   const verts=layer.applyCuffPressure(P3,human.nat.p3);
   if(!verts?.length)return;
-  const normalVerts=new Set();
-  for(const f of facesOf(verts))for(const v of H.faces3[f])normalVerts.add(v);
-  const patch=Uint32Array.from(normalVerts), faces=facesOf(patch);
+  const patch=cornersOf(facesOf(verts)), faces=facesOf(patch);
   accumulateNormals(H.faces3,faces,P3,N3,patch);
   const dst=skinGeo.attributes, mapping=H.v3r;
   let min=Infinity,max=0;
@@ -782,7 +865,29 @@ function updateLowStrain() {
 
 // Handled skin flushes and fades over a few seconds. Kept on the simulated vertices, refined like a displacement.
 // The lower tissue's flush is drawn in the reaction's rows of the buffers (lowFlush: it has some).
-let lowFlush = 0;
+let lowFlush = 0, cuffTrace=null;
+// A released welt leaves a short-lived indentation. The silhouette
+// recovers faster than the colour. Never feed the residual into the next fit.
+function updateCuffTrace(dt) {
+  if (!cuffTrace) return;
+  const t=cuffTrace, fade=t.body===H && dressed() && !showStrain && !lowerSelection.hosiery
+    ? Math.exp(-(t.age+=dt)/.8) : 0;
+  const {aFlush:a,aStudio:detail}=skinGeo.attributes, {start,list}=H.v3r;
+  let min=Infinity,max=-1;
+  for(let j=0;j<t.verts.length;j++){
+    const v=t.verts[j], depth=t.depth[j];
+    const value=Math.max(flushing ? flush3[v] : 0, fade>.015 ? .32*fade*depth/.0024 : 0);
+    const groove=Math.min(1,depth/.004)*fade*fade;
+    for(let q=start[v];q<start[v+1];q++){
+      const r=list[q];a.array[r]=value;detail.setZ(r,groove);min=Math.min(min,r);max=Math.max(max,r);
+    }
+  }
+  if(max>=min){
+    markSkinRange(a,min,max-min+1);
+    markSkinRange(detail,3*min,3*(max-min+1));
+  }
+  if(fade<=.015)cuffTrace=null;
+}
 export function touchSkin(i, amount) { flush1[i] = Math.min(1, flush1[i] + amount); flushing = 1; if (low?.g.mob[i] > 0) lowFlush = 1; }
 function updateFlush(dt) {
   if (!flushing) return;
@@ -841,7 +946,20 @@ function updateBody(dt) {
   const stepping = stepLegDrag();
   standBody();
   sheerLayers.matrix.copy(body.matrixWorld); sheerLayers.matrixWorldNeedsUpdate = true;
-  return jump >= 0 || breathWeight > 0 || Math.abs(motion.yawV) + Math.abs(motion.xV) > 1e-3 || reflex.moving || stepping;
+  const moving = jump >= 0 || breathWeight > 0 || Math.abs(motion.yawV) + Math.abs(motion.xV) > 1e-3 || reflex.moving;
+  // A supported torso does not accelerate when just the foot moves.
+  // Keep solving the moving limb, but let the upper solver go to sleep
+  // while the two contact regions are disjoint in body coordinates.
+  if (stepping && H.support && !moving && !armDrag && bra.state==='on') {
+    low?.wake(1);
+    const limit=legDrag.highest+.03;
+    for (let j=0;j<soft.active.length;j++) {
+      const o=3*soft.active[j]+1;
+      if (soft.local[o]<limit || soft.restL[o]<limit) return true;
+    }
+    return false;
+  }
+  return moving || stepping;
 }
 // The body's transform now: where H stands (its stance on the floor) under the turn, the bounce and the reflex.
 function standBody() {
@@ -878,7 +996,7 @@ function standBody() {
 // The soft tissue of the buttocks and thighs (low) is drawn through the same offsets: its rest follows the
 // posture (followPosture), and its lag behind it joins the refined offsets.
 // zero: the last full write had no posture (only the lower tissue moved the legs)
-const react = { pose: null, warp: null, version: 0, written: false, zero: false, armsOut: false, stale: false, rest: null, wide: null, last: new Float64Array(10) };
+const react = { pose: null, warp: null, version: 0, written: false, zero: false, armsOut: false, stale: false, rest: null, wide: null, last: new Float64Array(13) };
 const reactPose = { left: 0, right: 0, turns: { left: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] }, right: { leg: [0, 0, 0], foot: [0, 0, 0], arm: [0, 0, 0] } } };
 const leanEuler = new THREE.Euler(), leanMatrix = new THREE.Matrix4(), leanAt = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
 // The stance's own turn of the drawn figure (human.js: withStance): by roll about the floor point under the
@@ -979,6 +1097,7 @@ function poseBody(p) {
     t.leg[0] = bx - O[0]; t.leg[1] = -O[1]; t.leg[2] = bz - O[2]; t.foot[0] = -bx; t.foot[1] = 0; t.foot[2] = -bz;
   }
   const roll = O[2], soles = d ? d.soles : R.soles;
+  reactPose.spine=O;
   // the lowest sole stays on the floor
   const D0 = reactArrays().D0, P = d ? d.lay : H.base0, S = placed ? stanceMatrix() : null;
   postureOffsets(reactPose, D0, soles);
@@ -1081,7 +1200,7 @@ function placeLow() {
   const previous = reposed && lowState.led && lowState.on ? low : null;
   lowState.led = false; lowState.anchorFaces = null;
   const g = lowerBody(H,preparedTissue.get(H.base1));
-  low = g ? new Soft(g, LOW_SOFTNESS) : null; lowState.on = false; lowState.dyn2 = null; lowFlush = 0;
+  low = g ? new Soft(g, LOW_SOFTNESS) : null; lowState.on = false; lowFlush = 0;
   if (!low) return;
   low.setSupport(0, 0, true); low.place(body.matrixWorld); low.awake = H.support ? 1 : 0;
   // Committing a dragged leg bakes its last pose into H. Preserve the still-moving
@@ -1108,7 +1227,7 @@ function placeLow() {
   // membership (the hands can change it) before reusing subdivision rows.
   if (!prior || lowState.topology!==H.reaction.lists || !sameIndices(prior.active,low.active)
     || !sameIndices(prior.statics,low.statics) || !sameIndices(prior.g.across,g.across)) {
-    indexLow(g);
+    indexLow(g,prior);
     lowState.topology=H.reaction.lists;
   }
   lowState.belly = new Float32Array(H.n1);
@@ -1119,7 +1238,7 @@ function sameIndices(a,b) {
   for (let i=0;i<a.length;i++) if (a[i]!==b[i]) return false;
   return true;
 }
-function indexLow(g) {
+function indexLow(g,prior) {
   const m1 = new Uint8Array(H.n1); for (const i of low.active) m1[i] = 1;
   const R = H.reaction, d2 = reach(H.S2, m1), all3 = reach(H.S3, d2.mask).list, wide3 = H.wide3.mask; // inside the reaction's reach by construction (lowerBody)
   const wide = lowState.wide = all3.some(v => wide3[v]) ? legWide() : null, mask = wide ? wide.mask3 : R.mask3;
@@ -1127,18 +1246,20 @@ function indexLow(g) {
   lowState.faces = facesOf(lowState.dyn3);
   const turned = new Uint8Array(H.n3), moved = new Uint8Array(H.n3); if (wide) for (const v of wide.normalVerts) turned[v] = 1;
   for (const v of lowState.dyn3) moved[v] = 1;
-  const corners = new Set(); for (const f of lowState.faces) for (const v of H.faces3[f]) if (R.normalMask[v] || turned[v]) corners.add(v);
-  lowState.normalVerts = Uint32Array.from(corners); lowState.normalFaces = facesOf(lowState.normalVerts);
-  const rest = new Set(); if (wide) for (const f of lowState.normalFaces) for (const v of H.faces3[f]) if (wide3[v] && !moved[v]) rest.add(v);
-  lowState.rest3 = Uint32Array.from(rest);
+  const corners = lowState.normalVerts = cornersOf(lowState.faces,R.normalMask,turned);
+  lowState.normalFaces = facesOf(corners);
+  lowState.rest3 = wide ? cornersOf(lowState.normalFaces,wide3).filter(v=>!moved[v]) : new Uint32Array(0);
   // every drawn vertex writeLow moves or turns: what the fabric over it has to follow (Legwear.drawSurface)
-  lowState.changed = Uint32Array.from(new Set([...lowState.dyn3, ...corners]));
+  const extra=corners.filter(v=>!moved[v]);
+  lowState.changed=new Uint32Array(lowState.dyn3.length+extra.length);
+  lowState.changed.set(lowState.dyn3);lowState.changed.set(extra,lowState.dyn3.length);
   const span = on => { let first = Infinity, last = -1;
     for (const v of corners) if (Boolean(wide3[v]) === on) for (let q = H.v3r.start[v]; q < H.v3r.start[v + 1]; q++) { first = Math.min(first, H.v3r.list[q]); last = Math.max(last, H.v3r.list[q]); }
     return last < 0 ? null : { start: first, count: last - first + 1 }; };
   lowState.rows = span(false); lowState.wideRows = span(true);
   // the drawn skin over the waist's tissue (one piece across the mirror plane: lowerBody)
-  lowState.across3 = reach(H.S3, reach(H.S2, g.across).mask).mask;
+  if (!prior || lowState.topology!==R.lists || !sameIndices(prior.g.across,g.across))
+    lowState.across3 = reach(H.S3, reach(H.S2, g.across).mask).mask;
   // the reaction entries under the tissue (followPosture)
   const sites = lowState.sites = new Uint32Array(low.active.length + low.statics.length);
   sites.set(low.active); sites.set(low.statics, low.active.length);
@@ -1190,16 +1311,41 @@ function followPosture() {
     for (let c = 0; c < 3; c++) base[o+c] = L[o+c] - low.depth[i] * baseN[o+c];
   }
 }
+// Keep the sparse rows in their original order, including the UV duplicates.
+// WebKit spends a substantial part of a drag in typed-array iterators.
+function moveSkin(verts, P, D) {
+  for (let j=0;j<verts.length;j++) {
+    const o=3*verts[j];
+    P[o]=P3[o]+D[o]; P[o+1]=P3[o+1]+D[o+1]; P[o+2]=P3[o+2]+D[o+2];
+  }
+}
+function restSkin(verts, P) {
+  for (let j=0;j<verts.length;j++) {
+    const o=3*verts[j];
+    P[o]=P3[o]; P[o+1]=P3[o+1]; P[o+2]=P3[o+2];
+  }
+}
+function copySkin(verts, P, N) {
+  const {start,list}=H.v3r, p=skinGeo.attributes.position.array, n=skinGeo.attributes.normal.array;
+  for (let j=0;j<verts.length;j++) {
+    const v=verts[j], o=3*v;
+    for (let q=start[v];q<start[v+1];q++) {
+      const r=3*list[q];
+      p[r]=P[o]; p[r+1]=P[o+1]; p[r+2]=P[o+2];
+      n[r]=N[o]; n[r+1]=N[o+1]; n[r+2]=N[o+2];
+    }
+  }
+}
 // The lower tissue alone moved, over legs otherwise at rest (react.zero): only its own skin is rewritten.
 function writeLow(W) {
-  const { D1, D2, D3, R3, NR3 } = W, L = low.disp, pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
-  for (const i of low.active) { const o = 3 * i; D1[o] = L[o]; D1[o + 1] = L[o + 1]; D1[o + 2] = L[o + 2]; }
+  const { D1, D2, D3, R3, NR3 } = W, L = low.disp, pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal;
+  for (let j=0;j<low.active.length;j++) { const i=low.active[j], o=3*i; D1[o] = L[o]; D1[o + 1] = L[o + 1]; D1[o + 2] = L[o + 2]; }
   applyRows(H.S2, D1, D2, 3, lowState.dyn2); applyRows(H.S3, D2, D3, 3, lowState.dyn3);
-  for (const v of lowState.dyn3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
-  for (const v of lowState.rest3) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
+  moveSkin(lowState.dyn3,R3,D3);
+  restSkin(lowState.rest3,R3);
   if (low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
   accumulateNormals(H.faces3, lowState.normalFaces, R3, NR3, lowState.normalVerts);
-  for (const v of lowState.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+  copySkin(lowState.normalVerts,R3,NR3);
   for (const a of [pA, nA]) for (const rows of [lowState.rows, lowState.wideRows]) if (rows) markSkinRange(a, 3 * rows.start, 3 * rows.count);
 }
 // After the fixed steps. Returns whether the drawn lower body must be rewritten.
@@ -1243,8 +1389,8 @@ function legWide() {
 }
 function restoreWide() {
   const w = react.wide; if (!w) return;
-  const pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal, { start, list } = H.v3r;
-  for (const v of w.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+  const pA = skinGeo.attributes.position, nA = skinGeo.attributes.normal;
+  copySkin(w.normalVerts,P3,N3);
   for (const a of [pA, nA]) markSkinRange(a, 3 * w.rows.start, 3 * w.rows.count);
   react.wide = null;
 }
@@ -1259,19 +1405,20 @@ function pressureInputs() {
   const {L,R}=rawBody.legRig();
   return { levels:[H.S1,H.S2,H.S3].map(({n,col,w,rowStart})=>({n,col,w,rowStart})), thighs:[L.thigh,R.thigh] };
 }
+function disableWorker() { worker?.terminate(); worker=null; pendingFit=null; workerStance=null; }
 export function warmPressure() {
   if (!rawBody.legRig || worker || typeof Worker!=='function') return;
-  function disable() { worker?.terminate(); worker=null; pendingFit=null; workerStance=null; }
   try {
     worker=new Worker(new URL('./support-worker.js',import.meta.url),{type:'module'});
     worker.onmessage=({data})=>{
       if (data.weights) { shares3 ??= data.weights; return; }
-      if (legDrag && pendingFit===legDrag) legDrag.prepared=data;
+      if (pendingFit?.shape) preparedTissue.set(pendingFit.shape,data.tissue);
+      else if (legDrag && pendingFit===legDrag) legDrag.prepared=data;
       pendingFit=null;
     };
-    worker.onerror=worker.onmessageerror=disable;
+    worker.onerror=worker.onmessageerror=disableWorker;
     worker.postMessage({...pressureInputs(),corners:packedFaces(H.faces1)});
-  } catch { disable(); }
+  } catch { disableWorker(); }
 }
 function anticipateRelease(d) {
   if (!worker || pendingFit || !d.still || !d.legs.still || !d.drawn || d.sent) return;
@@ -1289,7 +1436,7 @@ function anticipateRelease(d) {
     worker.postMessage({base0,D0,tissue,stance},[base0.buffer,D0.buffer]);
     if (stance) workerStance=new WeakRef(d.stood);
     d.sent=true; pendingFit=d;
-  } catch { worker.terminate(); worker=null; workerStance=null; }
+  } catch { disableWorker(); }
 }
 function legShares3() {
   if (!shares3) {
@@ -1324,9 +1471,9 @@ function writeReaction(lower, tissue, legs = false) {
     if (!react.written) return false;
     restoreWide();
     // back to the rest frame, exactly: the rest positions and normals, the shared proxy
-    for (const v of react.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+    copySkin(react.normalVerts,P3,N3);
     const { forearm } = H.reaction ?? {};
-    if (forearm && react.armsOut) for (const v of forearm.list3) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = P3[o]; pA.array[r + 1] = P3[o + 1]; pA.array[r + 2] = P3[o + 2]; nA.array[r] = N3[o]; nA.array[r + 1] = N3[o + 1]; nA.array[r + 2] = N3[o + 2]; }
+    if (forearm && react.armsOut) copySkin(forearm.list3,P3,N3);
     for (const a of [pA, nA]) { markSkinRange(a, 3 * react.rows.start, 3 * react.rows.count); if (react.armsOut) markSkinRange(a, 3 * react.armRows.start, 3 * react.armRows.count); }
     react.armsOut = false;
     proxyGeo.setAttribute('position', new THREE.BufferAttribute(soft.local, 3));
@@ -1336,7 +1483,7 @@ function writeReaction(lower, tissue, legs = false) {
     lips.shown = lipsStill(); shadeLips(lips.shown);
     return true;
   }
-  const last = react.last, now = [pose.left, pose.right, ...pose.turns.left.leg, ...pose.turns.right.leg, pose.turns.left.foot[0], pose.bend || 0];
+  const last = react.last, now = [pose.left, pose.right, ...pose.turns.left.leg, ...pose.turns.right.leg, pose.turns.left.foot[0], pose.bend || 0, ...pose.spine??[0,0,0]];
   const W = reactArrays(), { D0, D1, D2, D3, R3, NR3 } = W, [, l1, l2, l3] = R.lists;
   // (a led leg's offsets and the belly's tissue lie over the skin the tissue's writer just wrote: they are written again)
   const lowWide = lowState.on ? lowState.wide : null;
@@ -1366,24 +1513,24 @@ function writeReaction(lower, tissue, legs = false) {
   }
   postureOffsets(pose, D0, R.legEntries); addLegDrag(D0, R.legEntries);
   applyRows(H.S1, D0, D1, 3, l1);
-  if (lowState.on) { const L = low.disp; for (const i of low.active) { const o = 3 * i; D1[o] += L[o]; D1[o + 1] += L[o + 1]; D1[o + 2] += L[o + 2] + inhale * lowState.belly[i]; } }
+  if (lowState.on) { const L = low.disp; for (let j=0;j<low.active.length;j++) { const i=low.active[j], o=3*i; D1[o] += L[o]; D1[o + 1] += L[o + 1]; D1[o + 2] += L[o + 2] + inhale * lowState.belly[i]; } }
   applyRows(H.S2, D1, D2, 3, l2); applyRows(H.S3, D2, D3, 3, l3);
-  for (const v of l3) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
-  for (const v of R.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
+  moveSkin(l3,R3,D3);
+  restSkin(R.still,R3);
   const wide = legDrag ? legWide() : lowWide;
   if (wide) {
     applyRows(H.S3, D2, D3, 3, wide.list);
-    for (const v of wide.still) { const o = 3 * v; R3[o] = P3[o]; R3[o + 1] = P3[o + 1]; R3[o + 2] = P3[o + 2]; }
-    for (const v of wide.list) { const o = 3 * v; R3[o] = P3[o] + D3[o]; R3[o + 1] = P3[o + 1] + D3[o + 1]; R3[o + 2] = P3[o + 2] + D3[o + 2]; }
+    restSkin(wide.still,R3);
+    moveSkin(wide.list,R3,D3);
   } else restoreWide();
   drawLips(R3, D3);
   turnPressed(R3, wide ? wide.mask3 : R.mask3);
   if (lowState.on && low.squeeze) pressDrawn(low.squeeze, R3, lowState.dyn3, lowState.faces);
   accumulateNormals(H.faces3, R.faces, R3, NR3, R.normalVerts);
-  for (const v of R.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+  copySkin(R.normalVerts,R3,NR3);
   if (wide) {
     accumulateNormals(H.faces3, wide.faces, R3, NR3, wide.normalVerts);
-    for (const v of wide.normalVerts) for (let q = start[v]; q < start[v + 1]; q++) { const r = 3 * list[q], o = 3 * v; pA.array[r] = R3[o]; pA.array[r + 1] = R3[o + 1]; pA.array[r + 2] = R3[o + 2]; nA.array[r] = NR3[o]; nA.array[r + 1] = NR3[o + 1]; nA.array[r + 2] = NR3[o + 2]; }
+    copySkin(wide.normalVerts,R3,NR3);
     for (const a of [pA, nA]) markSkinRange(a, 3 * wide.rows.start, 3 * wide.rows.count);
     react.wide = wide;
   }
@@ -1625,7 +1772,6 @@ export function finishFrame(elapsed) {
   if (legDrag) anticipateRelease(legDrag);
   studioLook();
   if (skinMat.userData.touch?.(elapsed,body,soft,low)) invalidate();
-  if (headVisible() && head.step?.(elapsed)) { renderer.shadowMap.needsUpdate=true; invalidate(); }
   const activity=skinMat.userData.uniforms.uActivity;
   const effort=Math.min(1,(jump>=0 || legDrag || armDrag || held?.tension>0 ? 1:0)+.2*Math.abs(motion.yawV));
   activity.value=THREE.MathUtils.damp(activity.value,effort,effort>activity.value?3:.6,elapsed);
@@ -1646,12 +1792,14 @@ export function finishFrame(elapsed) {
   const warp = react.warp ? react.warp.version : -1;
   for (const layer of legwear.values()) if (layer.mesh.visible && layer.state !== 'detached' && layer.drawnWarp !== warp) { layer.warp = react.warp; layer.redraw(); changes.lower = true; }
   if (armDrag && (armDrag.dirty || changes.skin)) { const moved = armDrag.dirty && !armDrag.led; writeArm(changes.skin); if (moved) notify('arm'); }
+  if (headVisible() && head.step?.(elapsed)) { renderer.shadowMap.needsUpdate=true; invalidate(); }
   if (legDrag && legDrag.told === false) {
     if (showStrain) updateHipStrain();
     legDrag.told = true; notify('leg');
   }
-  const wasFlushing = flushing;
+  const wasFlushing = flushing || !!cuffTrace;
   if (flushing) updateFlush(elapsed);
+  if (cuffTrace) updateCuffTrace(elapsed);
   if (changes.cloth) {
     braMesh.geometry.attributes.position.needsUpdate = true;
     braMesh.geometry.setDrawRange(0, bra.seamOpen ? bra.index.length - bra.seamIndexCount : bra.index.length);
@@ -1823,7 +1971,7 @@ export const armDragNow = () => armDrag && !armDrag.led && { side: armDrag.side,
 export function setArmAngle(side, key, value) {
   if (armDrag && (armDrag.side !== side || armDrag.which !== null)) return;
   if (!armDrag) { rebuildIfQueued(); beginArmDrag(side, null); if (!armDrag) return; }
-  armDrag.goal = limitArm({ ...armDrag.goal ?? armDrag.reach.state, [key]: value }, key);
+  armDrag.goal = limitArm({ ...armDrag.goal ?? armDrag.reach.state, [key]: value }, key, rawBody);
 }
 // Each arm's angles as the panel shows them: the goal while a slider moves it, else as drawn.
 export const armNow = side => armDrag?.side === side ? { ...armDrag.goal ?? armDrag.reach.state } : armAngles0(H, side);
@@ -1915,7 +2063,13 @@ function stepLegDrag() {
   const settling = legs.settle(d.lay), base = H.base0, { off, lay } = d;
   liveRevision++;
   d.sent=false;
-  for (const list of d.lists) for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; off[o] = lay[o] - base[o]; off[o + 1] = lay[o + 1] - base[o + 1]; off[o + 2] = lay[o + 2] - base[o + 2]; }
+  let highest=-Infinity;
+  for (const list of d.lists) for (let k = 0; k < list.length; k++) {
+    const o = 3 * list[k];
+    off[o] = lay[o] - base[o]; off[o + 1] = lay[o + 1] - base[o + 1]; off[o + 2] = lay[o + 2] - base[o + 2];
+    if(H.support)highest=Math.max(highest,lay[o+1]);
+  }
+  d.highest=highest;
   d.shiftX = d.shift0 + legs.shift[0]; d.shiftZ = legs.shift[1]; d.lift = legs.lift; d.drawn = true;
   d.raised = legs.free ? 'both' : legs.low(lay, d.side) > legs.floor + .005 ? (d.side === 'L' ? 'left' : 'right') : null;
   leadArms(d);
@@ -2009,6 +2163,12 @@ export function redress() { notify('release'); dressBra(); writeSkin('wide'); }
 export function chooseLower(kind, id) {
   notify('release');
   const old=legwear.get(lowerSelection[kind]);
+  if(kind==='hosiery' && cuffTrace)updateCuffTrace(Infinity);
+  if(id==='none' && old?.legCuffs && old.cuffPressure?.applied && dressed() && !showStrain){
+    const {affected,own}=old.cuffPressure;
+    const verts=Uint32Array.from(affected).filter(v=>own[v]<-.0001);
+    if(verts.length)cuffTrace={body:H,verts,age:0,depth:Float32Array.from(verts,v=>-own[v])};
+  }
   if(old) {
     redressLower(old);
     if(id===lowerSelection[kind]) { syncHosePressure(old); old.update(); notify('lower'); invalidate(); return; }
