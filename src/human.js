@@ -84,11 +84,12 @@ export function accumulateNormals(faces, faceList, P, N, verts) {
     const key = faceList || verts, cached = normalCorners.get(key);
     if (cached?.verts === verts && cached.faces === faces) corners = cached.corners;
     else {
-      const selected = new Set(verts);
+      const selected = new Uint8Array(N.length / 3);
+      for (const i of verts) selected[i] = 1;
       corners = new Uint8Array(faceList ? faceList.length : faces.length);
       for (let i = 0; i < corners.length; i++) {
         const face = faces[faceList ? faceList[i] : i];
-        for (let k = 0; k < face.length; k++) if (selected.has(face[k])) corners[i] |= 1 << k;
+        for (let k = 0; k < face.length; k++) if (selected[face[k]]) corners[i] |= 1 << k;
       }
       normalCorners.set(key, { verts, faces, corners });
     }
@@ -136,7 +137,20 @@ function packedNormals(flat, faceList, P, N, verts, corners) {
 // rows of S whose inputs include a marked vertex
 export function reach(S, srcMask) { const mask = new Uint8Array(S.n), l = []; for (let i = 0; i < S.n; i++) for (let k = S.rowStart[i]; k < S.rowStart[i + 1]; k++) if (srcMask[S.col[k]]) { mask[i] = 1; l.push(i); break; } return { mask, list: Uint32Array.from(l) }; }
 
-export async function loadHuman(url = './public/body.json') {
+export async function loadHuman(url) {
+  if (url===undefined && typeof DecompressionStream==='function') {
+    try {
+      const packed = await fetch('./public/body.bin');
+      if (!packed.ok) throw Error(String(packed.status));
+      const data = await new Response(packed.body.pipeThrough(new DecompressionStream('gzip'))).json();
+      const H = prepareHuman(data);
+      H.assetRoot = new URL('../',packed.url);
+      return H;
+    } catch (error) {
+      console.warn('压缩人体数据不可用，改用原始数据。',error);
+    }
+  }
+  url ??= './public/body.json';
   const response = await fetch(url);
   if (!response.ok) throw new Error('Could not load the body mesh (' + response.status + ')');
   const H = prepareHuman(await response.json());
@@ -454,8 +468,15 @@ function handClearance(H) {
       const v = R.idx[k], w = side * P[3 * v] > 0 ? R.arm[side > 0 ? k : R.mirror[k]] : 0; if (!w) continue;
       arm.push(v); share.push(w); if (w > .95 && P[3 * v + 1] < top + .01) hand.push(v);
     }
+    let x0=Infinity, x1=-Infinity, z0=Infinity, z1=-Infinity;
+    for (const h of hand) {
+      const x=P[3*h], z=P[3*h+2];
+      x0=Math.min(x0,x-.04); x1=Math.max(x1,x+.04);
+      z0=Math.min(z0,z-.04); z1=Math.max(z1,z+.04);
+    }
     for (let v = 0; v < H.n0; v++) {
       const o = 3 * v, y = P[o + 1]; if (H.arm0[v] >= .05 || side * P[o] <= 0 || y < top - .25 || y > top + .08) continue;
+      if (P[o]<x0 || P[o]>x1 || P[o+2]<z0 || P[o+2]>z1) continue;
       let best = .04 ** 2, q = -1;
       for (const h of hand) { const d = (P[3 * h] - P[o]) ** 2 + (P[3 * h + 1] - y) ** 2 + (P[3 * h + 2] - P[o + 2]) ** 2; if (d < best) { best = d; q = h; } }
       if (q < 0) continue;
@@ -491,28 +512,45 @@ function swingHands(src, base0, marks) {
 // In the S-shaped stance a hand hangs off the hip beside it by design: each forearm turns sideways at the elbow
 // until its hand is exactly as near the hip and thigh (level 0, the skin within 4 cm of it on src) as on src,
 // whether they came nearer or drew back. base0 and the wrist offsets in marks in place.
+const handPatches = new WeakMap();
 function matchHands(src, base0, marks) {
-  // the skin as a surface: refined (cage vertices keep their numbers) with its normals
-  const surface = P => { const P1 = applyRows(src.S1, P, new Float32Array(3 * src.n1)), N1 = new Float32Array(3 * src.n1); accumulateNormals(src.faces1, null, P1, N1, Uint32Array.from({ length: src.n1 }, (_, i) => i)); return { P1, N1 }; };
-  const was = surface(src.base0), now = surface(base0);
-  for (const [s, side] of handClearance(src).entries()) {
+  const sides=handClearance(src);
+  let patch=handPatches.get(src);
+  if (!patch) {
+    const verts=Uint32Array.from(new Set(sides.flatMap(side=>side.near.map(n=>n[0]))));
+    const adjacent=new Set(), {start,list}=src.vf1;
+    for (const v of verts) for(let j=start[v];j<start[v+1];j++) adjacent.add(list[j]);
+    // Preserve the summation order of a full normals pass.
+    const faces=Uint32Array.from(adjacent).sort(), rows=new Set();
+    for(const i of faces) for(const v of src.faces1[i]) rows.add(v);
+    const was={P1:src.base1,N1:new Float32Array(3*src.n1)};
+    accumulateNormals(src.faces1,faces,was.P1,was.N1,verts);
+    handPatches.set(src,patch={faces,verts,rows:Uint32Array.from(rows),was});
+  }
+  const {faces,verts,rows,was}=patch;
+  const now={P1:applyRows(src.S1,base0,new Float32Array(3*src.n1),3,rows),N1:new Float32Array(3*src.n1)};
+  accumulateNormals(src.faces1,faces,now.P1,now.N1,verts);
+  for (const [s, side] of sides.entries()) {
     const sign = s ? -1 : 1, hand = [], near = side.near.map(n => n[0]);
     for (let j = 0; j < side.arm.length; j++) if (side.share[j] > .95 && src.base0[3 * side.arm[j] + 1] < src.landmarks[side.wrist].position[1] + .01) hand.push(side.arm[j]);
     if (!hand.length || !near.length) continue;
-    const gap = ({ P1, N1 }, Q, a) => { // nearest hand point off the skin, along the skin's normal, with the hand turned by a (rad, outward)
+    const gap = ({ P1, N1 }, Q, a, stop=-Infinity) => { // nearest hand point off the skin, along the skin's normal, with the hand turned by a (rad, outward)
       const c = side.elbow, cs = Math.cos(sign * a), sn = Math.sin(sign * a); let best = Infinity;
       for (const h of hand) {
         const x = Q[3 * h] - c[0], y = Q[3 * h + 1] - c[1], hx = c[0] + x * cs - y * sn, hy = c[1] + x * sn + y * cs, hz = Q[3 * h + 2];
         for (const v of near) {
           const o = 3 * v, dx = hx - P1[o], dy = hy - P1[o + 1], dz = hz - P1[o + 2], d = dx * N1[o] + dy * N1[o + 1] + dz * N1[o + 2];
-          if (dx * dx + dy * dy + dz * dz - d * d < .025 ** 2) best = Math.min(best, d);
+          if (d < best && dx * dx + dy * dy + dz * dz - d * d < .025 ** 2) {
+            if (d < stop) return d;
+            best = d;
+          }
         }
       }
       return best;
     };
     const want = gap(was, src.base0, 0);
     let lo = -.25, hi = .25;
-    for (let it = 0; it < 24; it++) { const m = (lo + hi) / 2; if (gap(now, base0, m) < want) lo = m; else hi = m; }
+    for (let it = 0; it < 24; it++) { const m = (lo + hi) / 2; if (gap(now, base0, m, want) < want) lo = m; else hi = m; }
     const a = sign * (lo + hi) / 2, c = side.elbow, cs = Math.cos(a), sn = Math.sin(a);
     const turn = (P, o, w) => { const x = P[o] - c[0], y = P[o + 1] - c[1], ca = Math.cos(w * a), sa = Math.sin(w * a); P[o] = c[0] + x * ca - y * sa; P[o + 1] = c[1] + x * sa + y * ca; };
     for (let j = 0; j < side.arm.length; j++) turn(base0, 3 * side.arm[j], side.share[j]);
@@ -685,23 +723,41 @@ function keepThighRoom(style, stance, give, base0) {
     }
     const list = [...near];
     for (const f of faces) if (f.every(i => give * l1[i] < -.6) && f.some(i => list.some(v => (P[3 * v] - P[3 * i]) ** 2 + (P[3 * v + 1] - P[3 * i + 1]) ** 2 + (P[3 * v + 2] - P[3 * i + 2]) ** 2 < .07 ** 2))) tris.push(f);
-    cache.set(stance, pairs = { free: Uint32Array.from(near), tris });
+    const rows = new Set(near);
+    for (const f of tris) for (const v of f) rows.add(v);
+    cache.set(stance, pairs = { free: Uint32Array.from(near), tris, rows: Uint32Array.from(rows) });
   }
   if (!pairs.free.length) return;
   const n1 = style.n1, P1 = new Float32Array(3 * n1), q = [0, 0, 0], p = [0, 0, 0], at = i => [P1[3 * i], P1[3 * i + 1], P1[3 * i + 2]];
   const push = new Float32Array(3 * style.n0);
+  const boxes = new Float32Array(6*pairs.tris.length);
   for (let pass = 0; pass < 4; pass++) {
-    applyRows(S, base0, P1, 3);
+    applyRows(S, base0, P1, 3, pairs.rows);
     push.fill(0); let any = false;
+    // Reject only faces whose entire bounding box lies beyond the current
+    // nearest point or outside the contact distance. Keep donor face order.
+    for(let i=0;i<pairs.tris.length;i++) {
+      const f=pairs.tris[i], b=6*i;
+      for (let c=0;c<3;c++) {
+        let lo=Infinity, hi=-Infinity;
+        for (const v of f) { const x=P1[3*v+c]; lo=Math.min(lo,x); hi=Math.max(hi,x); }
+        boxes[b+c]=lo; boxes[b+c+3]=hi;
+      }
+    }
     for (const v of pairs.free) {
       p[0] = P1[3 * v]; p[1] = P1[3 * v + 1]; p[2] = P1[3 * v + 2];
       let best = Infinity, gap = 0, nx = 0, ny = 0, nz = 0;
-      for (const f of pairs.tris) for (let k = 1; k + 1 < f.length; k++) {
-        const a = at(f[0]), b = at(f[k]), c = at(f[k + 1]); closestOnTriangle(p, a, b, c, q);
-        const d = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2; if (d >= best) continue;
-        let ux = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]), uy = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]), uz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        const l = Math.hypot(ux, uy, uz) || 1; ux /= l; uy /= l; uz /= l;
-        best = d; nx = ux; ny = uy; nz = uz; gap = (p[0] - q[0]) * ux + (p[1] - q[1]) * uy + (p[2] - q[2]) * uz;
+      for (let i=0;i<pairs.tris.length;i++) {
+        const j=6*i, f=pairs.tris[i];
+        const dx=Math.max(0,boxes[j]-p[0],p[0]-boxes[j+3]), dy=Math.max(0,boxes[j+1]-p[1],p[1]-boxes[j+4]), dz=Math.max(0,boxes[j+2]-p[2],p[2]-boxes[j+5]);
+        if (dx*dx+dy*dy+dz*dz>Math.min(best,.03**2)) continue;
+        for (let k = 1; k + 1 < f.length; k++) {
+          const a = at(f[0]), b = at(f[k]), c = at(f[k + 1]); closestOnTriangle(p, a, b, c, q);
+          const d = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2; if (d >= best) continue;
+          let ux = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]), uy = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]), uz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+          const l = Math.hypot(ux, uy, uz) || 1; ux /= l; uy /= l; uz /= l;
+          best = d; nx = ux; ny = uy; nz = uz; gap = (p[0] - q[0]) * ux + (p[1] - q[1]) * uy + (p[2] - q[2]) * uz;
+        }
       }
       const need = THIGH_ROOM + .0004 - gap; if (!(need > 0) || best > .03 ** 2) continue;
       // the cage vertices this refined one is drawn from give way by as much (the most any of theirs needs)
@@ -812,14 +868,15 @@ export function withStance(H, stance) {
 // figure hangs at with both feet off the floor }. Each leg is turned from the stance; the figure is drawn moved by `shift`
 // (what kept the standing foot where it stood while the pose was made: src/legs.js Legs) and lifted so its lowest sole is
 // on the floor, or by the pose's `lift` (raised: 'left', 'right', 'both' or null). The arms, the trunk and the breasts are H's.
-export function withLegPose(H, pose) {
+const legRefinement = new WeakMap();
+export function withLegPose(H, pose, prepared) {
   const rig = styleOf(restOf(H)).legRig?.();
   if (!pose || !rig || !H.reaction || !(pose.L || pose.R)) return H;
   const F = legFrames(rig, H), base0 = H.base0.slice(), hung = H.hung?.slice(), landmarks = { ...H.landmarks }, L0 = H.landmarks;
   for (const [S, knee, ankle] of [['L', 'leftKnee', 'leftAnkle'], ['R', 'rightKnee', 'rightAnkle']]) {
     // (the leg that bears the weight while the other foot is off the floor stands as pose.stand has it: src/legs.js)
     const angles = pose.stand?.side === S ? pose.stand.a : pose[S]; if (!angles) continue;
-    const J = poseLeg(base0, F[S], angles), list = rig[S].list;
+    const list = rig[S].list, J = poseLeg(base0, F[S], angles, list, pose.stand?.side === S ? pose.stand.load : 0);
     landmarks[knee] = { vertex: L0[knee].vertex, position: J.knee }; landmarks[ankle] = { vertex: L0[ankle].vertex, position: J.ankle };
     if (hung) for (let k = 0; k < list.length; k++) { const o = 3 * list[k]; hung[o] = base0[o]; hung[o + 1] = base0[o + 1]; hung[o + 2] = base0[o + 2]; }
   }
@@ -831,7 +888,22 @@ export function withLegPose(H, pose) {
   const Rr = H.reaction, soles = []; for (let k = 0; k < Rr.idx.length; k++) if (worldY(3 * Rr.idx[k]) < low + .012) soles.push(k);
   const view = { ...H, base0, hung, natural: restOf(H), landmarks, legPose: pose, legBase: H, placed: true, raised, roll, poseShift: (H.poseShift ?? 0) + (pose.shift?.[0] ?? 0), poseShiftZ: pose.shift?.[1] ?? 0,
     poseLift: pose.lift ?? Fy - low, reaction: { ...Rr, soles: Uint32Array.from(soles) } };
-  refineBase(view);
+  let rows=legRefinement.get(rig);
+  if (!rows) {
+    const touched=new Uint8Array(H.n0);
+    for (const S of ['L','R']) for (const v of rig[S].list) touched[v]=1;
+    const one=reach(H.S1,touched), two=reach(H.S2,one.mask);
+    legRefinement.set(rig,rows=[one.list,two.list,reach(H.S3,two.mask).list]);
+  }
+  // A late pointer event or balance correction can invalidate the worker's
+  // prediction. Compare the real cage rather than just the requested angles.
+  if (prepared && base0.every((x,i)=>Object.is(x,prepared.base0[i]))) {
+    view.base1=prepared.base1; view.base2=prepared.base2; view.base3=prepared.base3;
+  } else {
+    view.base1=applyRows(H.S1,base0,H.base1.slice(),3,rows[0]);
+    view.base2=applyRows(H.S2,view.base1,H.base2.slice(),3,rows[1]);
+    view.base3=applyRows(H.S3,view.base2,H.base3.slice(),3,rows[2]);
+  }
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < base0.length; i++) { const k = i % 3; min[k] = Math.min(min[k], base0[i]); max[k] = Math.max(max[k], base0[i]); }
   view.bounds = { min, max, height: max[1] - min[1] };
@@ -848,7 +920,7 @@ export function withLegPose(H, pose) {
 // pose that is); null for an arm that hangs.
 function armAngles(a) {
   if (a == null) return null;
-  const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' || k === 'swing' ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
+  const out = {}; for (const k of ARM_KEYS) { const v = a[k] ?? (k === 'spread' || k === 'swing' || k.startsWith('finger') ? 0 : NaN); if (!Number.isFinite(v)) throw new Error('Invalid arm angle ' + k); out[k] = v; }
   return limitArm(out);
 }
 // How far each level-0 vertex follows an arm pose (0..1): not at all where the breasts' tissue lies (the mobile
@@ -1162,8 +1234,8 @@ function glandRoots(H) {
 // Everything the simulation and the renderer need for one set of slider values. A body with an arm pose
 // (withArms) is sized and measured with its arms hanging (H.armsDown), as a tape is read: the cup's scale, the
 // chest wall and the measurements are that body's; its breasts are the same skin (withArms holds them).
-export function buildBody(H, p) {
-  const M=H.armsDown??H, down=M===H?null:buildBody(M,p);
+export function buildBody(H, p, measured=null) {
+  const M=H.armsDown??H, down=measured ?? (M===H?null:buildBody(M,p));
   const ref=cupReference(M,()=>shape0(M,weights(p,'flat')),refine);
   // the breasts are shaped on the body with its arms hanging, the arms' offsets laid on after: the cup's scale and turn do
   // not reach the skin an arm moves (an arm dragged on the page moves it by those offsets alone: app/figure.js)
@@ -1250,9 +1322,11 @@ function simTopology(H, P1, mob) {
   const n1 = H.n1, edges = [], seen = new Set(), tris = { 1: [], [-1]: [] };
   const add = (a, b, s) => { if (!(mob[a] > 0 || mob[b] > 0)) return; const k = a < b ? a * n1 + b : b * n1 + a; if (seen.has(k)) return; seen.add(k); edges.push(a, b, s); };
   for (const f of H.faces1) {
+    if (!(mob[f[0]] || mob[f[1]] || mob[f[2]] || mob[f[3]])) continue;
     for (let k = 0; k < 4; k++) add(f[k], f[(k + 1) % 4], .25);
     add(f[0], f[2], .12); add(f[1], f[3], .12);
-    if (mob[f[0]] + mob[f[1]] + mob[f[2]] + mob[f[3]] > 0) { const cx = P1[3 * f[0]] + P1[3 * f[1]] + P1[3 * f[2]] + P1[3 * f[3]]; tris[cx >= 0 ? 1 : -1].push(f[0], f[1], f[2], f[0], f[2], f[3]); }
+    const cx = P1[3 * f[0]] + P1[3 * f[1]] + P1[3 * f[2]] + P1[3 * f[3]];
+    tris[cx >= 0 ? 1 : -1].push(f[0], f[1], f[2], f[0], f[2], f[3]);
   }
   return { edges, tris };
 }
@@ -1273,13 +1347,12 @@ function simTopology(H, P1, mob) {
 // thickness at build time (tools/build-body.mjs) if more styles come.
 export const LOWER_STYLE = { standard: { depth: 1, lax: .3 }, full: { depth: 1.3, lax: .45 }, mature: { depth: 1.1, lax: .6 } };
 const WAIST_RIM = 4, WAIST_LAYER = [.010, .008, .005]; // m: the layer on a flat belly, more where the full end adds most; the least there is
-const lowerFrames = new WeakMap();
-export function lowerBody(H) {
-  if (lowerFrames.has(H)) return lowerFrames.get(H);
-  const shapes = H.reaction ? legShapes(H) : null;
-  if (!shapes) { lowerFrames.set(H, null); return null; }
-  // sides and the distance from the mirror plane are read on the natural stance (restOf)
-  const n0 = H.n0, n1 = H.n1, P1 = H.base1, X1 = restOf(H).base1, L = H.landmarks, legs = H.legs ?? {};
+const lowerFrames = new WeakMap(), lowerFields = new WeakMap();
+// A pose or a shape slider changes the surface but not a style's slider end
+// displacements or the mesh rings that separate the two simulation domains.
+function tissueFields(H, shapes) {
+  if (lowerFields.has(shapes)) return lowerFields.get(shapes);
+  const { n0, n1 } = H;
   // how far an end moves the skin (level 0, metres), refined to the simulated level
   const moved = (key, end) => {
     const d = shapes[key][end].d, f = new Float32Array(n0);
@@ -1299,12 +1372,49 @@ export function lowerBody(H) {
   const breast2 = new Uint8Array(H.n2);
   for (const v of H.wide3.list) for (let k = H.S3.rowStart[v]; k < H.S3.rowStart[v + 1]; k++) breast2[H.S3.col[k]] = 1;
   for (let v = 0; v < H.n2; v++) if (breast2[v]) for (let k = H.S2.rowStart[v]; k < H.S2.rowStart[v + 1]; k++) inside[H.S2.col[k]] = 0;
+  // rings of vertices from the nearest one the reaction cannot move, or the upper tissue moves
+  const rim = new Uint8Array(n1).fill(WAIST_RIM); let ring = [];
+  for (let i = 0; i < n1; i++) if (!reached[i] || H.mob1[i] > 0) { rim[i] = 0; ring.push(i); }
+  for (let r = 1; r < WAIST_RIM; r++) { const next = []; for (const v of ring) for (let q = H.vf1.start[v]; q < H.vf1.start[v + 1]; q++) for (const c of H.faces1[H.vf1.list[q]]) if (rim[c] > r) { rim[c] = r; next.push(c); } ring = next; }
+  const waist = shapes.belly && shapes.flank && ['belly','flank'].map(key => ({
+    key, fat: share(key, 1), ends: [0,1].map(end => applyRows(H.S1, moved(key,end), new Float32Array(n1), 1))
+  }));
+  const fields = { b, t, h, inside, rim, waist, all1: Uint32Array.from({length:n1}, (_,i) => i) };
+  lowerFields.set(shapes, fields); return fields;
+}
+// Rigid hand clearances and the natural surface are shared by all successive
+// leg poses on one stance. Only send this subset of the model to the worker.
+function fixedHands(H) {
+  const near=new Float32Array(H.n0);
+  for (const side of handClearance(restOf(H).legSource ?? restOf(H))) for (const [v] of side.near) near[v]=1;
+  return near;
+}
+export function lowerInputs(H) {
+  const {n0,n1,arm0,arm1,landmarks,legs,styleId}=H, {idx,arm,at,mirror}=H.reaction;
+  const N=restOf(H);
+  return {n0,n1,arm0,arm1,landmarks,legs,styleId,reaction:{idx,arm,at,mirror},
+    natural:{base1:N.base1,landmarks:N.landmarks}, fields:tissueFields(H,legShapes(H)), near:fixedHands(H)};
+}
+export function lowerBody(H,prepared=null) {
+  if (lowerFrames.has(H)) return lowerFrames.get(H);
+  const shapes = H.reaction ? legShapes(H) : null;
+  if (!shapes) { lowerFrames.set(H, null); return null; }
+  const sim=prepared ?? lowerRest(H,tissueFields(H,shapes),fixedHands(H));
+  const N=restOf(H), L=N.landmarks, knee=Math.max(L.leftKnee.position[1], L.rightKnee.position[1]);
+  let cover;
+  Object.defineProperty(sim,'skin',{enumerable:true,get:()=>cover??=lowerCover(H,N.base1,knee,sim.mob)});
+  lowerFrames.set(H,sim);
+  return sim;
+}
+export function lowerRest(H,fields,near0) {
+  const { b,t,h,inside,rim,waist: waistFields,all1 } = fields;
+  // sides and the distance from the mirror plane are read on the natural stance (restOf)
+  const n0 = H.n0, n1 = H.n1, P1 = H.base1, X1 = restOf(H).base1, L = H.landmarks, legs = H.legs ?? {};
   const Ln = restOf(H).landmarks, knee = Math.max(Ln.leftKnee.position[1], Ln.rightKnee.position[1]), hip = .5 * (Ln.leftHip.position[1] + Ln.rightHip.position[1]);
   const style = LOWER_STYLE[H.styleId] ?? LOWER_STYLE.standard, mob = new Float32Array(n1), depth = new Float32Array(n1);
   const full = (key, w) => w * (1 + .35 * clamp(legs[key] || 0, -1, 1));
   // the hands hang 6-8 mm off the thighs: the skin within 4 cm of them (handClearance), and a little around
   // it, stays put
-  const near0 = new Float32Array(n0); for (const side of handClearance(restOf(H).legSource ?? restOf(H))) for (const [v] of side.near) near0[v] = 1;
   // in the S-shaped stance the hands hang by other skin: that too, and its mirror image (the region stays symmetric)
   if (H.natural) for (const side of handClearance(H)) for (const [v] of side.near) { near0[v] = 1; const k = H.reaction.at[v]; if (k >= 0) near0[H.reaction.idx[H.reaction.mirror[k]]] = 1; }
   const near = applyRows(H.S1, near0, new Float32Array(n1), 1);
@@ -1319,14 +1429,10 @@ export function lowerBody(H) {
   }
   // across: the tissue of the waist, one piece from side to side (a hand on the belly lies over the mirror plane)
   const across = new Uint8Array(n1);
-  if (shapes.belly && shapes.flank) {
-    // rings of vertices from the nearest one the reaction cannot move, or the breasts' tissue moves
-    const rim = new Uint8Array(n1).fill(WAIST_RIM); let ring = [];
-    for (let i = 0; i < n1; i++) if (!reached[i] || H.mob1[i] > 0) { rim[i] = 0; ring.push(i); }
-    for (let r = 1; r < WAIST_RIM; r++) { const next = []; for (const v of ring) for (let q = H.vf1.start[v]; q < H.vf1.start[v + 1]; q++) for (const c of H.faces1[H.vf1.list[q]]) if (rim[c] > r) { rim[c] = r; next.push(c); } ring = next; }
-    const waist = ['belly', 'flank'].map(key => {
+  if (waistFields) {
+    const waist = waistFields.map(({key, fat, ends}) => {
       const s = clamp(legs[key] || 0, -1, 1);
-      return { fat: share(key, 1), more: applyRows(H.S1, moved(key, s > 0 ? 1 : 0), new Float32Array(n1), 1), s };
+      return { fat, more: ends[s > 0 ? 1 : 0], s };
     });
     for (let i = 0; i < n1; i++) {
       if (!rim[i] || H.arm1[i] > .02) continue;
@@ -1340,12 +1446,36 @@ export function lowerBody(H) {
     }
   }
   // the muscle under it lies one tissue depth in along the rest normal
-  const all1 = Uint32Array.from({ length: n1 }, (_, i) => i), baseN = new Float32Array(3 * n1);
+  const baseN = new Float32Array(3 * n1);
   accumulateNormals(H.faces1, null, P1, baseN, all1);
-  const base = P1.slice(), side = new Int8Array(n1);
-  for (let i = 0; i < n1; i++) { const o = 3 * i; side[i] = X1[o] >= 0 ? 1 : -1; for (let c = 0; c < 3; c++) base[o + c] -= depth[i] * baseN[o + c]; }
+  const base = P1.slice(), side = new Int8Array(n1), muscle = new Float32Array(n1);
+  for (let i = 0; i < n1; i++) {
+    const o = 3*i; side[i] = X1[o] >= 0 ? 1 : -1;
+    if (!mob[i]) continue;
+    // Load travels from the foot through the thigh and hip, fading into the
+    // abdomen. Thick subcutaneous tissue softens its effect at the surface.
+    muscle[i] = mob[i] * Math.max(t[i], b[i], .5*h[i]) * .025 / (.025 + depth[i]);
+    for (let c = 0; c < 3; c++) base[o + c] -= depth[i] * baseN[o + c];
+  }
   const { edges, tris } = simTopology(H, X1, mob);
   const origin = { 1: L.leftHip.position.slice(), [-1]: L.rightHip.position.slice() };
+  // span: per side, the waist's tissue of the other half (triangles and their vertices): one piece with this side's
+  // across the mirror plane, so a hand on one half presses the other as the same material (hand-contact.js)
+  const span = {};
+  for (const s of [1, -1]) {
+    const o = tris[-s], t = [], vs = new Set();
+    for (let k = 0; k < o.length; k += 3) if (across[o[k]] && across[o[k + 1]] && across[o[k + 2]]) { t.push(o[k], o[k + 1], o[k + 2]); vs.add(o[k]).add(o[k + 1]).add(o[k + 2]); }
+    span[s] = { tris: Uint32Array.from(t), verts: Uint32Array.from(vs) };
+  }
+  // bulge: what a hand presses in comes up within about 6 cm of it (soft.js), not over the whole region;
+  // match: a weak whole-region shape match, so a press stays local
+  return { n: n1, restN: P1, restS: P1, base, baseN, mob, side, muscle, across,
+    span, lax: style.lax, edges, tris, origin, areola: 0, bulge: .06, match: [.1, 0] };
+}
+
+// Only the contact tool needs this surface. A pose edit may never touch it.
+function lowerCover(H,X1,knee,mob) {
+  const n1=H.n1;
   // skin: the whole skin of each side from under the knees to over the waist, arms apart (triangles and their
   // vertices). The region has patches that stay put (by the hands) with other tissue behind them from the side: a
   // hand's contact reads the outer skin from this, not what shows through those patches (hand-contact.js: cover).
@@ -1357,19 +1487,7 @@ export function lowerBody(H) {
     s.tris.push(f[0], f[1], f[2], f[0], f[2], f[3]); for (const v of f) s.verts.add(v);
   }
   for (const s of [1, -1]) skin[s] = { tris: Uint32Array.from(skin[s].tris), verts: Uint32Array.from(skin[s].verts) };
-  // span: per side, the waist's tissue of the other half (triangles and their vertices): one piece with this side's
-  // across the mirror plane, so a hand on one half presses the other as the same material (hand-contact.js)
-  const span = {};
-  for (const s of [1, -1]) {
-    const o = tris[-s], t = [], vs = new Set();
-    for (let k = 0; k < o.length; k += 3) if (across[o[k]] && across[o[k + 1]] && across[o[k + 2]]) { t.push(o[k], o[k + 1], o[k + 2]); vs.add(o[k]).add(o[k + 1]).add(o[k + 2]); }
-    span[s] = { tris: Uint32Array.from(t), verts: Uint32Array.from(vs) };
-  }
-  // bulge: what a hand presses in comes up within about 6 cm of it (soft.js), not over the whole region;
-  // match: a weak whole-region shape match, so a press stays local
-  const sim = { n: n1, restN: P1, restS: P1, base, baseN, mob, side, across, skin, span, lax: style.lax, edges, tris, origin, areola: 0, bulge: .06, match: [.1, 0] };
-  lowerFrames.set(H, sim);
-  return sim;
+  return skin;
 }
 
 // A MakeHuman garment follows the body: every vertex is a weighted point of three level-0 body vertices plus an offset.

@@ -30,6 +30,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
+//   - tights over both thighs raised and parted (the S-shaped stance, a leg put up and the other led up by its sliders):
+//     the skin does not show through them, drawn so while the leg is led and once it is let go (BARE: pixels of the
+//     tights the skin covers, seen from the front below and from under the crotch, the tights drawn in one flat colour
+//     with the skin shown and hidden; the gusset left between the thighs lay under the vulva's folds, and the fabric
+//     on the groin went into its fold: 450 to 4500 pixels. src/legwear.js: span)
 // lazy: PRESSED, FABRIC: a let-go leg is fitted with its lower wear again. The fabric is fitted as the body stood and
 // carried to the pose as it was drawn (Legwear.fitPattern), and a stocking's welt presses as the leg stood (Legwear.asStood),
 // but a brief's leg opening is measured again on the posed leg (hosiery-pressure.js: BriefPressure), so its groove can
@@ -37,7 +42,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 // it carried.
 // WELT, NEAR (m): the welt's offset of each skin vertex along its normal, and the stockings' least clearance over
 // their skin, raised against standing.
-const base = (process.argv[2] ?? 'http://localhost:5178/').replace(/\?.*$/, ''), FOLLOW = 4, RELEASE = 1e-4, PRESSED = .004, FABRIC = .003, PLANT = .001, WELT = 2e-5, NEAR = 1e-4;
+const base = (process.argv[2] ?? 'http://localhost:5178/').replace(/\?.*$/, ''), FOLLOW = 4, RELEASE = 1e-4, PRESSED = .004, FABRIC = .003, PLANT = .001, WELT = 2e-5, NEAR = 1e-4, BARE = 250;
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 async function session(stance, rate) {
   const profile = await mkdtemp(path.join(tmpdir(), 'corpus-leg-drag-'));
@@ -70,11 +75,12 @@ async function session(stance, rate) {
     // the pixel of a body point; a body point on the stage; the drawn skin and legwear on the stage (every fifth vertex)
     await evaluate(`window.px = p => { const l = __lab, c = document.querySelector('#scene'), r = c.getBoundingClientRect(), v = new l.THREE.Vector3(...p).applyMatrix4(l.body.matrixWorld).project(l.camera); return { x: r.x + (1 + v.x) * r.width / 2, y: r.y + (1 - v.y) * r.height / 2 }; };
       window.staged = p => new __lab.THREE.Vector3(...p).applyMatrix4(__lab.body.matrixWorld).toArray();
-      window.drawn = () => { const l = __lab, v = new l.THREE.Vector3(), of = a => { const out = []; for (let i = 0; i < a.length; i += 15) out.push(...v.set(a[i], a[i + 1], a[i + 2]).applyMatrix4(l.body.matrixWorld).toArray()); return out; };
+      // getVertexPosition includes the live GPU morph weight during a preview.
+      window.drawn = () => { const l = __lab, v = new l.THREE.Vector3(), of = mesh => { const out = []; for (let i = 0; i < mesh.geometry.attributes.position.count; i += 5) out.push(...mesh.getVertexPosition(i,v).applyMatrix4(l.body.matrixWorld).toArray()); return out; };
         // pressed: the drawn skin vertices (as skin) that a garment's elastic presses in or rolls up (hosiery-pressure.js)
         const H = l.humanData, { start, list } = H.v3r, n = l.body.children[0].geometry.attributes.position.count, pressed = new Uint8Array(Math.ceil(n / 5));
         for (const g of l.legwear.values()) { const own = g.cuffPressure?.own; if (own) for (let v = 0; v < H.n3; v++) if (own[v]) for (let q = start[v]; q < start[v + 1]; q++) if (list[q] % 5 === 0) pressed[list[q] / 5] = 1; }
-        return { skin: of(l.body.children[0].geometry.attributes.position.array), pressed: Array.from(pressed), fabric: [...l.legwear.values()].filter(g => g.mesh.visible).flatMap(g => of(g.mesh.geometry.attributes.position.array)) }; };
+        return { skin: of(l.body.children[0]), pressed: Array.from(pressed), fabric: [...l.legwear.values()].filter(g => g.mesh.visible).flatMap(g => of(g.mesh)) }; };
       // how far a and b are apart at most, over the points where (i) is true
       window.apartWhere = (a, b, where) => { let w = 0; for (let i = 0; i < a.length; i += 3) if (where(i / 3)) { const d = Math.hypot(a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2]); if (d > w) { w = d; window.farthest = [a[i], a[i + 1], a[i + 2]].map(v => +v.toFixed(3)); } } return w; };
       window.apart = (a, b) => { let w = 0; for (let i = 0; i < a.length; i += 3) w = Math.max(w, Math.hypot(a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2])); return w; }; 0`);
@@ -120,10 +126,11 @@ async function session(stance, rate) {
       for (const [k, v] of Object.entries(shown.sliders)) assert.equal(v, Math.round(held.state[k]) || 0, `the ${k} slider must follow the leg dragged`);
       const before = await evaluate('drawn()');
       await mouse('mouseReleased', to); await frames(3);
-      const after = await evaluate(`(()=>{ const d = drawn(), b = ${JSON.stringify(before)}; const under = i => d.pressed[i] || b.pressed[i]; return { skin: apartWhere(d.skin, b.skin, i => !under(i)), pressed: apartWhere(d.skin, b.skin, under), fabric: d.fabric.length === b.fabric.length ? apart(d.fabric, b.fabric) : -1, n: d.fabric.length / 3, pose: __lab.legPose, pressed: document.querySelectorAll('#stances [aria-pressed=true]').length, sole: staged(__lab.humanData.landmarks.rightSole.position) }; })()`);
+      const after = await evaluate(`(()=>{ const d = drawn(), b = ${JSON.stringify(before)}; const under = i => d.pressed[i] || b.pressed[i]; return { skin: apartWhere(d.skin, b.skin, i => !under(i)), pressed: apartWhere(d.skin, b.skin, under), fabric: d.fabric.length === b.fabric.length ? apart(d.fabric, b.fabric) : -1, n: d.fabric.length / 3, pose: __lab.legPose, stanceCount: document.querySelectorAll('#stances [aria-pressed=true]').length, sole: staged(__lab.humanData.landmarks.rightSole.position) }; })()`);
       console.log(`let go: the drawn skin moves ${(1000 * after.skin).toFixed(3)} mm, ${(1000 * after.pressed).toFixed(2)} mm where an elastic presses it, the legwear ${(1000 * after.fabric).toFixed(2)} mm (${after.n} vertices looked at)`);
       assert.ok(same(after.pose, held.pose), `letting go must make the dragged angles the leg pose: ${round(after.pose)} for ${round(held.pose)}`);
-      assert.equal(after.pressed, 0, 'no stance chip is pressed for a dragged pose');
+      assert.ok(before.pressed.some(Boolean), 'Release comparison needs skin under a fitted elastic. Check the cuff pressure mask.');
+      assert.equal(after.stanceCount, 0, 'no stance chip is pressed for a dragged pose');
       assert.ok(after.skin <= RELEASE, `the drawn skin jumps ${(1000 * after.skin).toFixed(2)} mm when the leg is let go`);
       assert.ok(after.pressed <= PRESSED, `the skin an elastic presses jumps ${(1000 * after.pressed).toFixed(2)} mm when the leg is let go`);
       assert.ok(after.n > 100 && after.fabric >= 0 && after.fabric <= FABRIC, `the legwear jumps ${(1000 * after.fabric).toFixed(2)} mm when the leg is let go`);
@@ -144,6 +151,28 @@ async function session(stance, rate) {
       const first = await evaluate(`(()=>{ const B = __lab.humanData.base0, A = ${JSON.stringify(base0)}; for (let i = 0; i < B.length; i++) if (B[i] !== Math.fround(A[i])) return i; return -1; })()`);
       assert.equal(first, -1, '自然 must give back the body as it was, bit for bit');
       assert.equal(await evaluate(`document.querySelector('#stances [aria-pressed=true]')?.dataset.v`), 'natural', 'the 自然 chip must be pressed again');
+      // A body slider previews both the skin and the stocking without rebuilding their solvers.
+      const legBox = await evaluate(`(()=>{
+        const i=document.querySelector('[data-leg=thigh]'); i.scrollIntoView({block:'center'});
+        const r=i.getBoundingClientRect(); window.prior=__lab.humanData; window.priorDraw=drawn();
+        return {x:r.x+.5*r.width,y:r.y+.5*r.height,w:r.width};
+      })()`);
+      await press(legBox);
+      const wider = {x:legBox.x+.24*legBox.w,y:legBox.y};
+      await mouse('mouseMoved',wider); await frames(2);
+      const preview = await evaluate(`(()=>{const d=drawn(); return {same:__lab.humanData===prior, skin:apart(d.skin,priorDraw.skin), cloth:apart(d.fabric,priorDraw.fabric)};})()`);
+      assert.ok(preview.same && preview.skin>.002 && preview.cloth>.002, 'Slider should move both surfaces on the old fit until release. Check pointer capture. '+JSON.stringify(preview));
+      await mouse('mouseReleased',wider); await frames(2);
+      assert.ok(await evaluate('__lab.humanData!==prior && __lab.humanData.legs.thigh>0'), 'Releasing a body slider must commit the new shape and fit.');
+      await evaluate('__lab.setLegs({thigh:0});click("#strainMode");click("#bounce");0');
+      const strain = await evaluate(`(()=>{
+        const l=__lab, a=l.body.children[0].geometry.attributes.aStrain.array,{start,list}=l.humanData.v3r;
+        function peak(){let m=0;for(const v of l.lowerTissue.dyn3)for(let i=start[v];i<start[v+1];i++)m=Math.max(m,a[list[i]]);return m;}
+        let motion=0;for(let i=0;i<25;i++){stepScreen();motion=Math.max(motion,peak());}
+        l.tick(240);click('#surfaceMode');return {motion,rest:peak()};
+      })()`);
+      assert.ok(strain.motion>.001 && strain.rest<.001, 'Lower skin strain must respond to motion and clear on rest. Check the lower tissue rows. '+JSON.stringify(strain));
+      console.log('thigh slider preview and lower skin strain',preview,strain);
       // ---- a slider: the leg follows it as a drag draws it, let go it is rebuilt -------------------------------------
       const slider = key => `document.querySelector('#limbSliders [data-limb=legL] [data-angle=${key}]')`;
       const box = await evaluate(`(()=>{ const i = ${slider('knee')}; i.scrollIntoView({ block: 'center' }); const r = i.getBoundingClientRect(); return { x: r.x, y: r.y + r.height / 2, w: r.width, min: +i.min, max: +i.max, value: +i.value, flex: +${slider('flex')}.max }; })()`);
@@ -215,6 +244,29 @@ async function session(stance, rate) {
       const bg = { x: 120, y: 450 }; await press(bg, 1);
       assert.equal(await evaluate('__lab.dragKind'), 'view', 'a drag on the background must turn the view');
       await mouse('mouseMoved', { x: 200, y: 450 }); await frames(2); await mouse('mouseReleased', { x: 200, y: 450 }); await frames(2);
+      // Read the uniforms of the programs actually drawn, including the garment.
+      const hip = await evaluate(`(()=>{
+        const l=__lab, gl=l.renderer.getContext(), skin=l.body.children[0], briefs=l.legwear.get('sport-briefs').mesh;
+        const read=(mesh,name)=>{
+          const p=l.renderer.properties.get(mesh.material).currentProgram.program;
+          return gl.getUniform(p,gl.getUniformLocation(p,name));
+        };
+        const load=mesh=>read(mesh,'uHip[0]')[3];
+        click('#strainMode');l.tick(1);const rest=load(skin);
+        l.setLegAngle('L','abduct',35); l.tick(2);const early=load(skin);
+        l.tick(55);const held=load(skin),cloth=load(briefs);
+        l.endLegAngle();l.tick(2);const released=load(skin);
+        l.setLegAngle('R','abduct',5);l.tick(9);
+        l.setLegAngle('R','abduct',35);l.tick(45);l.endLegAngle();l.tick(2);
+        const both=load(skin), left=l.legPose.L.abduct, right=l.legPose.R.abduct;
+        click('#surfaceMode');l.tick(1);const off=read(skin,'uShowStrain');
+        l.setLegPose(null);click('#strainMode');l.tick(1);
+        return {rest,early,held,cloth,released,both,left,right,off,back:load(skin),error:gl.getError()};
+      })()`);
+      assert.ok(hip.rest===0 && hip.early>0 && hip.early<hip.held && hip.held===hip.cloth && Math.abs(hip.released-hip.held)<.0001 &&
+        hip.left===35 && hip.right===35 && hip.both>hip.held && hip.off===0 && hip.back===0 && !hip.error,
+        'Hip strain must follow the drawn joints and fitted cloth, settle without a pop and clear on reset. '+JSON.stringify(hip));
+      console.log('hip strain diagram',JSON.stringify(hip));
     } else {
       // ---- the S-shaped stance: the weight-bearing leg lifted, the idle one stands -----------------------------------
       const [bearing, idleSide] = await evaluate(`(()=>{ const L = __lab.humanData.landmarks; return L.leftKnee.position[2] > L.rightKnee.position[2] ? ['right', 'L'] : ['left', 'R']; })()`);
@@ -273,6 +325,27 @@ async function session(stance, rate) {
       const hung = await evaluate(`(()=>{ const d = drawn(), b = ${JSON.stringify(before2)}; const under = i => d.pressed[i] || b.pressed[i]; return { skin: apartWhere(d.skin, b.skin, i => !under(i)), raised: __lab.humanData.raised, pose: __lab.legPose }; })()`);
       assert.ok(same(hung.pose, other.pose) && hung.raised === 'both', `let go, both legs are in the air as dragged (raised: ${hung.raised})`);
       assert.ok(hung.skin <= RELEASE, `the drawn skin jumps ${(1000 * hung.skin).toFixed(2)} mm when the second leg is let go`);
+    }
+    if (stance === 'sway' && rate === 1) {
+      await evaluate(`window.bare = () => { const l = __lab, T = l.THREE, g = l.legwear.get('pantyhose-01'), cv = l.renderer.domElement, flat = new T.MeshBasicMaterial({ color: 0xff00ff, side: T.DoubleSide, toneMapped: false }), keep = g.mesh.material; let skin; l.camera.parent.traverseVisible(o => { if (o.geometry?.hasAttribute('aMask')) skin = o; });
+        const at = new T.Vector3(0, -.13, .03).applyMatrix4(l.body.matrixWorld), was = [l.camera.position.clone(), l.camera.quaternion.clone()], out = [], is = (p, i) => p[i] > 200 && p[i + 1] < 60 && p[i + 2] > 180;
+        const grab = () => { const c = document.createElement('canvas'); c.width = cv.width; c.height = cv.height; const x = c.getContext('2d', { willReadFrequently: true }); l.tick(1); x.drawImage(cv, 0, 0); return x.getImageData(0, 0, c.width, c.height).data; };
+        g.mesh.material = flat;
+        for (const pitch of [-.6, -1.3]) { l.camera.position.set(0, Math.sin(pitch), Math.cos(pitch)).multiplyScalar(.7).add(at); l.camera.lookAt(at); l.camera.updateMatrixWorld(); skin.visible = false; const a = grab(); skin.visible = true; const b = grab(); let fabric = 0, through = 0; for (let i = 0; i < a.length; i += 4) if (is(a, i)) { fabric++; if (!is(b, i)) through++; } out.push({ fabric, through }); }
+        g.mesh.material = keep; flat.dispose(); l.camera.position.copy(was[0]); l.camera.quaternion.copy(was[1]); l.camera.updateMatrixWorld(); return out; };
+        __lab.setLegPose(null); __lab.setArms('up'); click('#briefChoices [data-v=none]'); click('#hoseChoices [data-v="pantyhose-01"]'); 0`);
+      await frames(60);
+      const up = { flex: 95, abduct: 40, turn: 10, knee: 100 };
+      await evaluate(`__lab.setLegPose({ L: ${JSON.stringify({ ...up, pitch: 0, out: 0, tilt: 0, toes: 0 })}, R: null, shift: [0, 0], stand: null, lift: .35 }); 0`); await frames(10);
+      for (const [k, v] of Object.entries(up)) { await evaluate(`__lab.setLegAngle('R', '${k}', ${v}); 0`); await frames(30); }
+      await frames(30);
+      const led = await evaluate('bare()');
+      await evaluate('__lab.endLegAngle(); 0'); await frames(5);
+      const let_ = await evaluate('bare()'), worst = l => Math.max(...l.map(v => v.through));
+      console.log(`tights over both thighs raised: the skin covers ${led.map(v => v.through).join(' / ')} of their pixels while the leg is led, ${let_.map(v => v.through).join(' / ')} let go (${BARE}; of ${let_.map(v => v.fabric).join(' / ')})`);
+      assert.ok([...led, ...let_].every(v => v.fabric > 20000), `the tights must be in view: ${JSON.stringify([led, let_])}`);
+      assert.ok(worst(led) <= BARE, `the skin shows through the tights while the second leg is led up: ${worst(led)} pixels (src/legwear.js: span)`);
+      assert.ok(worst(let_) <= BARE, `the skin shows through the tights once both legs are up and let go: ${worst(let_)} pixels (src/legwear.js: span)`);
     }
     assert.deepEqual(errors, [], 'console errors');
     console.log(`leg drag in the page ok (${stance})`);

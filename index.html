@@ -7,6 +7,9 @@
 <link rel="icon" href="data:,">
 <title>Corpus · 人体实验室</title>
 <link rel="stylesheet" href="./studio.css">
+<link rel="preload" href="./public/body.bin" as="fetch" crossorigin>
+<link rel="preload" href="./public/skins/asian.jpg" as="image" crossorigin>
+<link rel="preload" href="./public/garments/bikinibra2.webp" as="image" crossorigin>
 <script type="importmap">
 { "imports": { "three": "./public/vendor/three-r170/three.module.min.js" } }
 </script>
@@ -33,8 +36,9 @@
     </div>
   </nav>
   <div id="loading" role="status">正在准备模型…</div>
+  <button id="stopMotion" class="glass" hidden>停止录制</button>
   <div id="contact" hidden aria-hidden="true"></div>
-  <div id="legend" class="glass" hidden><span>局部应变</span><i></i><span>0</span><span>25%+</span></div>
+  <div id="legend" class="glass" hidden><span>局部应变</span><i></i><span>0</span><span>25%+</span><span>髋部为姿态估算</span></div>
   <div class="stage-foot">
     <div class="measure" title="焦平面上的 5 厘米参考长度"><span id="scaleMark"></span><span>5 cm</span></div>
     <div class="glass dock" role="toolbar" aria-label="交互工具">
@@ -50,11 +54,38 @@
 <aside id="panel" aria-label="模型参数">
   <div class="panel-head">
     <div class="tabs" role="tablist" aria-label="参数类别">
-      <button role="tab" id="tab-build" data-tab="build" aria-controls="build" aria-selected="false" tabindex="-1">身体</button><button role="tab" id="tab-form" data-tab="form" aria-controls="form" aria-selected="true">胸部</button><button role="tab" id="tab-topWear" data-tab="topWear" aria-controls="topWear" aria-selected="false" tabindex="-1">上衣</button><button role="tab" id="tab-lowerWear" data-tab="lowerWear" aria-controls="lowerWear" aria-selected="false" tabindex="-1">下装</button>
+      <button role="tab" id="tab-build" data-tab="build" aria-controls="build" aria-selected="false" tabindex="-1">身体</button><button role="tab" id="tab-form" data-tab="form" aria-controls="form" aria-selected="true">胸部</button><button role="tab" id="tab-topWear" data-tab="topWear" aria-controls="topWear" aria-selected="false" tabindex="-1">上衣</button><button role="tab" id="tab-lowerWear" data-tab="lowerWear" aria-controls="lowerWear" aria-selected="false" tabindex="-1">下装</button><button role="tab" id="tab-hosiery" data-tab="hosiery" aria-controls="hosiery" aria-selected="false" tabindex="-1">丝袜</button>
+      <button role="tab" id="tab-studio" data-tab="studio" aria-controls="studio" aria-selected="false" tabindex="-1">工作室</button>
     </div>
     <button id="closePanel" aria-label="收起模型参数">×</button>
   </div>
   <div class="scroll">
+    <section id="studio" role="tabpanel" aria-labelledby="tab-studio" hidden>
+      <div class="group">
+        <h3>摄影棚</h3>
+        <div class="chips halves" id="lighting" role="group" aria-label="灯光方案"></div>
+        <label class="field">曝光<input id="exposure" type="range" min="-1" max="1" step=".05" value="0"></label>
+        <div class="studio-row"><output id="exposureValue" for="exposure">0 EV</output><button id="resetLight" class="text-button">恢复默认灯光</button></div>
+      </div>
+      <div class="group">
+        <h3>人物与姿势</h3>
+        <div class="chips halves"><button class="chip" id="backEdit" disabled>撤销调整</button><button class="chip" id="forwardEdit" disabled>重做</button></div>
+        <label class="field">名称<input id="takeName" type="text" maxlength="36" placeholder="留空自动命名" autocomplete="off"></label>
+        <div class="chips halves"><button class="chip" id="saveModel">保存人物</button><button class="chip" id="savePose">保存姿势</button></div>
+        <p class="status">人物保存体型与外观，姿势可换人使用。加载时保留当前衣物。</p>
+      </div>
+      <div class="group">
+        <h3>动作录制</h3>
+        <div class="chips halves"><button class="chip" id="recordMotion">开始录制</button><button class="chip" id="playMotion" disabled>回放</button></div>
+        <p class="status">记录关节动作、姿势切换、呼吸与弹跳。停止时自动存到本机，回放时可转动镜头。</p>
+        <p id="takeStatus" role="status" class="status" hidden></p>
+      </div>
+      <div class="group">
+        <div class="group-head"><h3>本机存档</h3><output id="takeCount">0</output></div>
+        <div id="takes"></div>
+        <p class="status">只保存在这个浏览器和当前网址下，清除站点数据后会丢失。</p>
+      </div>
+    </section>
     <section id="build" role="tabpanel" aria-labelledby="tab-build" hidden>
       <div class="group">
         <h3>体型</h3>
@@ -62,11 +93,22 @@
         <p id="styleStatus" class="status" role="status" hidden></p>
       </div>
       <div class="group">
-        <h3>姿势</h3>
+        <div class="group-head"><h3>姿势</h3><label class="switch">呼吸与重心<input type="checkbox" role="switch" id="breathing"></label></div>
         <div class="chips thirds" id="stances" role="group" aria-label="姿势"></div>
+        <div class="chips thirds" id="supports" role="group" aria-label="坐跪卧姿势"></div>
+        <p id="supportHint" class="status" hidden>拖动膝盖或脚踝调整单腿，躯干保持支撑。切回站姿可弹跳。</p>
         <div class="chips fourths" id="arms" role="group" aria-label="手臂"></div>
         <div class="chips fourths" id="limbs" role="group" aria-label="肢体"></div>
         <div id="limbSliders"></div>
+      </div>
+      <div class="group">
+        <div class="group-head"><h3>头部</h3><label class="switch">显示头部<input type="checkbox" role="switch" id="showHead"></label></div>
+        <div id="headOptions" hidden>
+          <div class="chips fourths" id="hair" role="group" aria-label="发型"></div>
+          <div class="chips thirds" id="expression" role="group" aria-label="表情"></div>
+          <div class="group-head"><button class="chip" id="portrait">头部近景</button><label class="switch">视线跟随<input type="checkbox" role="switch" id="gaze" checked></label></div>
+        </div>
+        <p id="headStatus" class="status" role="status" hidden></p>
       </div>
       <div class="group">
         <h3>腰腹</h3>
@@ -88,7 +130,7 @@
         </div>
       </div>
       <div class="group">
-        <h3>肤色</h3>
+        <div class="group-head"><h3>肤色</h3><label class="switch">光散射与微表面<input type="checkbox" role="switch" id="studioSkin" checked></label></div>
         <div class="swatches" id="skins" role="group" aria-label="肤色"></div>
       </div>
     </section>
@@ -154,19 +196,38 @@
         <div class="swatches" id="briefColors" role="group" aria-label="内裤颜色"></div>
       </div>
       <div class="group">
-        <h3>丝袜</h3>
-        <div class="chips" id="hoseChoices" role="group" aria-label="丝袜"></div>
-        <div class="swatches" id="hoseColors" role="group" aria-label="丝袜颜色"></div>
-        <div class="chips fifths" id="hosePattern" role="group" aria-label="丝袜花纹"></div>
-        <label class="field"><output id="hoseDenierValue" for="hoseDenier">20 D</output><input type="range" id="hoseDenier" min="5" max="80" step="1" value="20" aria-label="厚度"></label>
-        <label class="field">光泽<input type="range" id="hoseGloss" min="0" max="1" step=".01" value=".5"></label>
-      </div>
-      <div class="group">
         <h3>吊袜带</h3>
         <div class="chips" id="beltChoices" role="group" aria-label="吊袜带"></div>
       </div>
     </section>
 
+    <section id="hosiery" role="tabpanel" aria-labelledby="tab-hosiery" hidden>
+      <div class="group" id="hoseChoices" role="group" aria-label="丝袜款式">
+        <div class="group-head"><h3>分腿袜</h3><div id="hoseOff"></div></div>
+        <div class="chips thirds" id="stockingCuts"></div>
+        <h3>连裤袜</h3>
+        <div class="chips halves" id="tightsCuts"></div>
+      </div>
+      <div class="group">
+        <div class="group-head"><h3>厚度</h3><output id="hoseDenierValue" for="hoseDenier">20 D</output></div>
+        <input type="range" id="hoseDenier" min="3" max="150" step="1" value="20" aria-label="丝袜厚度">
+        <div class="chips fifths" id="hoseWeights" role="group" aria-label="厚度预设"></div>
+        <h3>颜色</h3>
+        <div class="swatches" id="hoseColors" role="group" aria-label="丝袜颜色"></div>
+        <h3>光泽</h3>
+        <div class="chips fourths" id="hoseFinish" role="group" aria-label="光泽预设"></div>
+        <input type="range" id="hoseGloss" min="0" max="1" step=".01" value=".5" aria-label="光泽微调">
+      </div>
+      <div class="group">
+        <h3>织法与花纹</h3>
+        <div class="chips fifths" id="hosePattern" role="group" aria-label="丝袜花纹"></div>
+        <h3 id="weltLabel">袜口</h3>
+        <div class="chips fourths" id="hoseWelt" role="group" aria-labelledby="weltLabel"></div>
+        <h3>足部</h3>
+        <div class="chips fifths" id="hoseToe" role="group" aria-label="足部结构"></div>
+        <p class="status">切换袜款或开口会换上新袜。再点当前款可重新穿上。</p>
+      </div>
+    </section>
   </div>
 </aside>
 <script type="module">

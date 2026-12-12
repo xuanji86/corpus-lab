@@ -2,7 +2,7 @@
 // Drives the real simulation (src/soft.js on the real body) through a jump for every
 // shape and cup, and asserts the orderings real tissue shows.
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
-import { prepareHuman, buildBody, accumulateNormals, SHAPES, CUPS } from '../src/human.js';
+import { prepareHuman, buildBody, lowerBody, accumulateNormals, SHAPES, CUPS } from '../src/human.js';
 import { Soft } from '../src/soft.js';
 
 const root = path.dirname(path.dirname(url.fileURLToPath(import.meta.url)));
@@ -199,6 +199,29 @@ if (process.argv[1] === url.fileURLToPath(import.meta.url)) {
   }
   console.table(rows);
   const fail = []; const ok = (c, m) => { if (!c) fail.push(m); };
+  // A local dent with a fixed central contact should recover volume in the
+  // nearby tissue without displacing the pinned surface or the far side.
+  {
+    const s=new Soft(lowerBody(H),.5), M=mat(0,0);
+    s.setSupport(0,0,true); s.place(M);
+    const i=s.lists[1].reduce((a,b)=>s.depth[a]>s.depth[b]?a:b),k=3*i,P=s.pos,R=s.restW,N=s.g.baseN,free=s.g.mob.slice();
+    const range=o=>Math.hypot(R[o]-R[k],R[o+1]-R[k+1],R[o+2]-R[k+2]);
+    for(const v of s.lists[1]){
+     const o=3*v, d=range(o),indent=.4*s.depth[v]*Math.max(0,1-d/.05);
+     for(let c=0;c<3;c++)P[o+c]-=indent*N[o+c];
+     if(d<.009)free[v]=0;
+    }
+    const start=P.slice(),before=s.volume(1,P,s.origin[1]);s.localPressure(M.elements,free);
+    let fixed=0,far=0,peak=0;
+    for(const v of s.active){
+     const o=3*v,d=Math.hypot(P[o]-start[o],P[o+1]-start[o+1],P[o+2]-start[o+2]);
+     if(!free[v])fixed=Math.max(fixed,d);else if(range(o)>.12)far=Math.max(far,d);else peak=Math.max(peak,d);
+    }
+    const after=s.volume(1,P,s.origin[1]);
+    ok(!fixed && !far && peak>.0001 && peak<.002, 'Local pressure must only displace the free ring around a contact');
+    ok(before<after && after<s.restVolume[1], 'Compressed cells must restore part of their volume before global pressure');
+    console.log('Local pressure recovered', (1e6*(after-before)).toFixed(3),'ml, peak', (peak*1000).toFixed(3),'mm');
+  }
   const tv = k => R[k].down + R[k].up; // peak-to-peak travel of the tip in the jump
   for (const k in R) { ok(!R[k].bad, k + ': NaN'); ok(R[k].drift < .02, k + ': rest pose is not an equilibrium (drifts ' + R[k].drift.toFixed(2) + ' cm)'); ok(R[k].loss < .85, k + ': barely damped'); }
   for (const sh of Object.keys(SHAPES)) {

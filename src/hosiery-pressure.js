@@ -1,3 +1,4 @@
+import {topCourses} from './hosiery-cuts.js';
 import {Vector2} from '../public/vendor/three-r170/three.module.min.js';
 import {applyRows} from './subdiv.js';
 import {fitGarment,closestSkinVertex,restOf} from './human.js';
@@ -9,39 +10,21 @@ function weights(H) {
   if(!legWeights.has(H.S3)){
     const mid=applyRows(H.S2,H.leg1,new Float32Array(H.n2),1);
     const armMid=applyRows(H.S2,H.arm1,new Float32Array(H.n2),1);
-    legWeights.set(H.S3,{
-      legs:applyRows(H.S3,mid,new Float32Array(H.n3),1),
-      arms:applyRows(H.S3,armMid,new Float32Array(H.n3),1)
-    });
+    const legs=applyRows(H.S3,mid,new Float32Array(H.n3),1);
+    const arms=applyRows(H.S3,armMid,new Float32Array(H.n3),1);
+    legWeights.set(H.S3,{legs,legMask:legs.map(w=>smooth((Math.abs(w)-.08)/.32)),waistMask:arms.map(w=>1-smooth(w/.16)),rings:new Map()});
   }
   return legWeights.get(H.S3);
 }
 
-// In the donor UV atlas the lace cuff occupies four actual quad courses.
-// The first is the folded welt, the last meets the plain stocking yarn.
-function cuffCourses(asset,X,waistband) { // X: each vertex's x in the natural stance (Legwear.wornX)
-  const n=asset.n,edges=new Map(),key=(a,b)=>Math.min(a,b)*n+Math.max(a,b);
-  asset.faces.forEach((face,f)=>face.forEach((a,j)=>{
-    const b=face[(j+1)%face.length],k=key(a,b);if(!edges.has(k))edges.set(k,[]);edges.get(k).push([a,b,f]);
-  }));
-  const next=new Map([...edges.values()].filter(uses=>uses.length===1).map(([[a,b]])=>[a,b])),halves=[];
-  while(next.size){
-    const first=next.keys().next().value,ring=[];let v=first;
-    do{ring.push(v);const b=next.get(v);if(b===undefined)throw Error('Open stocking hem: restore the donor cuff loop.');next.delete(v);v=b;}while(v!==first);
-    const part=waistband?0:ring.reduce((s,i)=>s+X[i],0)>0?0:1;
-    const used=new Set(),rows=[ring],topFaces=new Set();let row=ring;
-    for(let step=0;step<(waistband?1:4);step++){
-      const inward=[];
-      for(let k=0;k<row.length;k++){
-        const a=row[k],b=row[(k+1)%row.length],use=edges.get(key(a,b))?.find(([, ,f])=>!used.has(f));
-        if(!use)throw Error('Missing stocking cuff course: check the donor lace boundary.');
-        const f=asset.faces[use[2]],at=f.indexOf(a);if(f.length!==4)throw Error('Stocking cuff needs quad courses.');
-        inward.push(f[(at+(f[(at+1)%4]===b?3:1))%4]);used.add(use[2]);if(step===0)topFaces.add(use[2]);
-      }
-      rows.push(inward);row=inward;
-    }
+// Pressure belongs to the top hems. The foot cut can add separate toe and heel openings.
+function cuffCourses(asset,X,waistband) {
+  const halves=[];
+  const steps=waistband?1:asset.courses??4;
+  for(const {rows,topFaces} of topCourses(asset,steps)){
+    const part=waistband?0:rows[0].reduce((s,i)=>s+X[i],0)>0?0:1;
     if(halves[part])throw Error('Unexpected extra hosiery opening. Check the donor hem topology.');
-    halves[part]={rows:waistband?rows:[rows[0],rows[2],rows[4]],topFaces};
+    halves[part]={rows:steps<3?rows:[rows[0],rows[2],rows[steps]],topFaces};
   }
   if(!halves[0]||!waistband&&!halves[1])throw Error('The paired stockings need a distinct left and right cuff.');
   return halves;
@@ -103,18 +86,42 @@ function pressSkin(self,P,base,i,d) {
   for(const p of list){const e=p.own[i],N=p.healthyNormals;if(e){x+=N[o]*e;y+=N[o+1]*e;z+=N[o+2]*e;}}
   P[o]=x;P[o+1]=y;P[o+2]=z;
 }
+// The normals N of the skin P as they were before anything pressed it, into out: each pressed vertex's from the
+// garment that pressed it first (the others kept theirs with that one's groove in them).
+export function unpressedNormals(P,N,out) {
+  out.set(N);
+  for(const p of [...pressing.get(P)??[]].reverse()){
+    const H=p.healthyNormals;
+    for(const v of p.affected){const o=3*v;out[o]=H[o];out[o+1]=H[o+1];out[o+2]=H[o+2];}
+  }
+  return out;
+}
 export function releasePressure(pressure) { if(pressure?.skin)pressing.get(pressure.skin)?.delete(pressure); }
+// A partial torso rewrite replaces the skin under a high waistband even if
+// the garment did not move. Restore only the rows just overwritten, once per layer.
+export function restorePressure(P,wide,live) {
+  const layers=pressing.get(P);
+  if(!layers)return;
+  for(const {affected,healthyNormals:N,own} of layers) {
+    for(let k=0;k<affected.length;k++) {
+      const i=affected[k];
+      if (!wide[i] || live && !live[i]) continue;
+      const j=3*i, d=own[i];
+      P[j]+=N[j]*d; P[j+1]+=N[j+1]*d; P[j+2]+=N[j+2]*d;
+    }
+  }
+}
 export class HosieryPressure {
   constructor(layer,base,charts) {
     this.layer=layer;this.base=base;this.healthyNormals=layer.skinNormals.slice();
     const donor=fitGarment(layer.asset,layer.H.standard.base0),sides=this.sides=cuffCourses(layer.asset,layer.wornX,layer.pantyhose);
     this.coarseOffset=new Float32Array(layer.rest.length);this.coarseRest=layer.rest.slice();this.fineRest=layer.fineRest.slice();
-    this.own=new Float32Array(base.length/3);this.sideSignature=[];this.affected=sides.map(()=>new Uint32Array(0));this.center=new Vector2();
-    const {legs,arms}=weights(layer.H),c=this.center,at=layer.stood?.skin??base; // where the skin is read (Legwear.asStood)
-    this.mask=layer.pantyhose?arms.map(w=>1-smooth(w/.16)):legs.map(w=>smooth((Math.abs(w)-.08)/.32));
+    this.own=new Float32Array(base.length/3);this.sideSignature=[];this.affected=[];this.center=new Vector2();
+    const {legs,legMask,waistMask}=weights(layer.H),c=this.center,at=layer.stood?.skin??base;
+    this.mask=layer.pantyhose?waistMask:legMask;
     for(let part=0;part<sides.length;part++){
       const s=sides[part],chart=charts[part],sign=part?-1:1;
-      s.chart=chart;s.relaxed=s.rows.map(r=>perimeter(donor,r));s.points=[];
+      s.chart=chart;s.relaxed=s.rows.map(r=>perimeter(donor,r));s.points=[];s.affected=[];
       for(let i=0;i<legs.length;i++){
         const o=3*i,y=at[o+1];if(!this.mask[i] || !layer.pantyhose && legs[i]*sign<=0 || y>chart.top+.10||y<chart.top-chart.maxDrop-.22)continue;
         const u=bin(chart,at[o],y,at[o+2],c),k=Math.floor(u);
@@ -139,12 +146,13 @@ export class HosieryPressure {
     const baseChanged=this.base!==base;this.base=base;this.revision=revision;this.enabled=enabled;
     const changed=new Set(),rest=l.asStood(l.rest,l.restSeed,base,this.healthyNormals);
     for(let part=0;part<this.sides.length;part++){
-      const side=this.sides[part],intact=enabled && ![...side.topFaces].some(fi=>l.damageFaces.has(fi));
+      const side=this.sides[part],intact=enabled && ![...side.topFaces].some(fi=>l.damageFaces.has(fi))
+        && !side.rows[0].some(i=>l.runs.gone[i]||l.runs.broken[i]);
       const levels=intact?side.rows.map(r=>sliceProfile(r,rest,side.chart)):null;
-      const signature=levels?levels.flatMap(a=>Array.from(a)):[];const old=this.sideSignature[part];
-      if(!baseChanged&&old&&old.length===signature.length&&old.every((v,k)=>Math.abs(v-signature[k])<.000005))continue;
+      const signature=levels?[l.welt,...levels.flatMap(a=>Array.from(a))]:[];const old=this.sideSignature[part];
+      if(!baseChanged&&old&&old.length===signature.length&&old.every((v,k)=>k===0?v===signature[k]:Math.abs(v-signature[k])<.000005))continue;
       this.sideSignature[part]=signature;
-      for(const i of this.affected[part]){pressSkin(this,P,base,i,0);changed.add(i);}
+      for(const i of side.affected){pressSkin(this,P,base,i,0);changed.add(i);}
       const live=[];
       if(intact){
         side.top=levels[0];side.bottom=levels.at(-1);side.girth=levels.map(row=>legPerimeter(row,side.chart));
@@ -152,7 +160,12 @@ export class HosieryPressure {
         // unloaded or slack course exerts no inward displacement.
         // A compliant knit takes most of the excess length. Saturate the soft-
         // tissue response smoothly so extra stretch cannot carve a sharp ledge.
-        side.depths=side.girth.map((g,k)=>.0024*Math.tanh(.34*Math.max(0,g-side.relaxed[k])/(TAU*.0024)));
+        // Negative ease: the reinforcing yarn and silicone grip shorten the relaxed circumference.
+        const cut=l.asset.cut, fit=l.legCuffs ? l.welt : cut;
+        const ease=({grip:.060,plain:.024,narrow:.035,shape:.075,thermal:.036,seamless:.012})[fit] ?? (cut?.026:0);
+        const width=({grip:.032,plain:.016,narrow:.025,shape:.078,seamless:.012})[fit];
+        if(width)side.bottom=side.top.map(y=>y-width);
+        side.depths=side.girth.map((g,k)=>.0024*Math.tanh(.34*Math.max(0,g-side.relaxed[k]*(1-ease))/(TAU*.0024)));
         for(const q of side.points){
           const d=distanceFromRest(side,q.y,q.k,q.f)*this.mask[q.i];if(Math.abs(d)<.000006)continue;
           pressSkin(this,P,base,q.i,d);
@@ -160,8 +173,10 @@ export class HosieryPressure {
         }
       }else{side.depths=side.rows.map(()=>0);}
       side.engaged=side.depths.some(v=>v>0);
-      this.affected[part]=Uint32Array.from(live);
+      side.affected=live;
     }
+    // figure.turnPressed and unpressedNormals both visit skin vertex numbers, as for BriefPressure.
+    this.affected=this.sides.length===1?this.sides[0].affected:this.sides[0].affected.concat(this.sides[1].affected);
     if(enabled){
       this.fitCloth(l.rest,this.coarseRest,l.restSeed,true);
       this.fitCloth(l.fineRest,this.fineRest,l.fineSeed,false);
@@ -176,7 +191,7 @@ export class HosieryPressure {
     for(let i=0;i<seeds.length;i++){
       const o=3*i,s=this.sides[this.layer.legCuffs&&X[3*seeds[i]]<0?1:0],y=at[o+1],j=3*seeds[i];
       let d=0;
-      if(s.engaged&&y<s.chart.top+.10&&y>s.chart.top-s.chart.maxDrop-.22){
+      if(!l.runs.gone[i]&&s.engaged&&y<s.chart.top+.10&&y>s.chart.top-s.chart.maxDrop-.22){
         const u=bin(s.chart,at[o],y,at[o+2],c),k=Math.floor(u);
         d=distanceFromRest(s,y,k,u-k)*this.mask[seeds[i]];
       }
@@ -208,7 +223,7 @@ export class BriefPressure {
     // with a leg pose the elastic and the skin are read on the body as it stood (Legwear.asStood), as a stocking's welt
     // is: the groove stays on the skin it pressed and as deep, wherever the leg is put
     const G=layer.asset,n=G.n,N=this.healthyNormals,P=layer.asStood(layer.worn,layer.wornSeed,base,N),at=layer.stood?.skin??base,donor=fitGarment(G,layer.H.standard.base0),{legs}=weights(layer.H);
-    this.mask=legs.map(w=>smooth((Math.abs(w)-.08)/.32));
+    this.mask=weights(layer.H).legMask;
     const joined=new Set(),uses=new Map(),key=(a,b)=>Math.min(a,b)*n+Math.max(a,b),inward=new Map();
     for(const [a,b] of layer.seams.flatMap(s=>s.pairs)){joined.add(a);joined.add(b);}
     G.faces.forEach(f=>f.forEach((a,j)=>{const k=key(a,f[(j+1)%f.length]);uses.set(k,(uses.get(k)??0)+1);}));
@@ -269,7 +284,14 @@ export class BriefPressure {
     for(let i=0;i<this.mask.length;i++){const q=this.mask[i]&&across(at[3*i],at[3*i+1],at[3*i+2]);if(q)this.points.push({i,...q});}
     // a cell of fabric spans more than one skin vertex across the groove's steep walls: near the elastic
     // the fabric sinks only as far as the least pressed skin within two rings of the vertex it lies on
-    const {faces3,vf3}=layer.H,ring=v=>{const out=new Set([v]);for(let k=0;k<2;k++)for(const u of [...out])for(let q=vf3.start[u];q<vf3.start[u+1];q++)for(const w of faces3[vf3.list[q]])out.add(w);return Uint32Array.from(out);};
+    // The two-ring neighbourhood depends only on topology, shared by all shapes and poses.
+    const {faces3,vf3}=layer.H,{rings}=weights(layer.H);
+    const ring=v=>{
+      if(rings.has(v))return rings.get(v);
+      const out=new Set([v]);
+      for(let k=0;k<2;k++)for(const u of [...out])for(let q=vf3.start[u];q<vf3.start[u+1];q++)for(const w of faces3[vf3.list[q]])out.add(w);
+      const row=Uint32Array.from(out);rings.set(v,row);return row;
+    };
     const cloth=(P,seeds)=>Array.from(seeds,(s,i)=>across(P[3*i],P[3*i+1],P[3*i+2])?ring(s):null);
     this.coarse=cloth(P,layer.restSeed);this.fine=cloth(layer.asStood(layer.fineWorn,layer.fineWornSeed,base,N),layer.fineWornSeed);
     this.affected=new Uint32Array(0);this.own=new Float32Array(base.length/3);

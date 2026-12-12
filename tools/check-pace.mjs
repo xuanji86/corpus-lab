@@ -5,6 +5,7 @@
 //     movement starts at the step it had reached.
 // Requires Node 22+ and a local Chrome.
 import assert from 'node:assert/strict';
+import { checkStudio } from './studio-check.mjs';
 import { AWAKE } from './chrome.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -13,7 +14,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 
-const url = process.argv[2] ?? 'http://localhost:5178/';
+const url = process.argv.slice(2).find(x=>!x.startsWith('--')) ?? 'http://localhost:5178/';
 const profile = await mkdtemp(path.join(tmpdir(), 'corpus-pace-'));
 const exe = process.env.CHROME_PATH ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const browser = spawn(exe, ['--headless', ...AWAKE, '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
@@ -52,7 +53,7 @@ try {
   };
   // zoom in and out with the wheel, a notch every frame (the camera alone moves: nothing for the page to compute),
   // and read the state in that last frame
-  const state = '(() => { const l = __lab; return { ...l.pace, width: l.renderer.domElement.width, ao: l.gtao.enabled }; })()';
+  const state = '(() => { const l = __lab; return { ...l.pace, triangles:l.body.children[0].geometry.index.count/3, width: l.renderer.domElement.width, ao: l.gtao.enabled }; })()';
   const move = frames => evaluate(`new Promise(done => { let i = 0; (function frame() {
     if (i === ${frames}) return done(${state});
     document.getElementById('scene').dispatchEvent(new WheelEvent('wheel', { clientX: 60, clientY: 400, deltaY: i++ % 40 < 20 ? -30 : 30, bubbles: true, cancelable: true }));
@@ -60,22 +61,33 @@ try {
   })(); })`);
 
   await open();
-  const plain = await evaluate(state), turned = await move(40);
-  assert.equal(plain.on, false, 'with a mouse the picture keeps its quality');
-  assert.deepEqual([turned.width, turned.ao, turned.moving], [plain.width, plain.ao, 0], 'the drawing buffer must not change while the view moves');
-
-  await open('adapt=1');
-  const whole = await evaluate(state);
-  assert.deepEqual([whole.on, whole.now, whole.moving, whole.ao], [true, 0, 0, true], 'it starts with the whole picture');
-  const low = await move(120);
-  console.log('moving', JSON.stringify(low));
-  assert.equal(low.now, 3, 'slow frames must step the moving quality down to the last step');
-  assert.ok(Math.abs(low.width / whole.width - .57) < .01 && low.ao === false, 'the last step draws .57 of the pixels a side, without ambient occlusion');
-  await pause(700);
-  const rest = await evaluate(state);
-  assert.deepEqual([rest.now, rest.moving, rest.width, rest.ao], [0, 3, whole.width, true], 'at rest the whole picture is drawn again');
-  const again = await move(20);
-  assert.deepEqual([again.now, again.width < whole.width], [3, true], 'the next movement starts at the step it had reached');
+  if (!process.argv.includes('--studio')) {
+    const plain = await evaluate(state), turned = await move(40);
+    assert.equal(plain.on, false, 'with a mouse the picture keeps its quality');
+    assert.deepEqual([turned.width, turned.ao, turned.moving], [plain.width, plain.ao, 0], 'the drawing buffer must not change while the view moves');
+  }
+  console.log('studio',await evaluate('('+checkStudio.toString()+')()'));
+  await open(); // fresh page, same isolated Chrome profile and localStorage
+  console.log('studio reload',await evaluate('('+checkStudio.toString()+')(true)'));
+  if (!process.argv.includes('--studio')) {
+    await open('adapt=1');
+    const whole = await evaluate(state);
+    assert.deepEqual([whole.on, whole.now, whole.moving, whole.ao], [true, 0, 0, true], 'it starts with the whole picture');
+    const low = await move(120);
+    console.log('moving', JSON.stringify(low));
+    assert.equal(low.now, 3, 'slow frames must step the moving quality down to the last step');
+    assert.ok(Math.abs(low.width / whole.width - .57) < .01 && low.ao === false, 'the last step draws .57 of the pixels a side, without ambient occlusion');
+    await pause(700);
+    const rest = await evaluate(state);
+    assert.deepEqual([rest.now, rest.moving, rest.width, rest.ao], [0, 3, whole.width, true], 'at rest the whole picture is drawn again');
+    assert.ok(low.triangles < .25 * whole.triangles && rest.triangles===whole.triangles, 'moving LOD must reduce triangles and restore the full mesh at rest');
+    const again = await move(20);
+    assert.deepEqual([again.now, again.width < whole.width], [3, true], 'the next movement starts at the step it had reached');
+    await evaluate('__lab.pace.slow=100;0');
+    const recovered=await move(260);
+    console.log('recovered',JSON.stringify(recovered));
+    assert.ok(recovered.moving===0 && recovered.ao && recovered.triangles===whole.triangles, 'four fast windows per step should restore motion quality');
+  }
   assert.deepEqual(errors, [], 'page errors');
   console.log('ok');
 } finally {

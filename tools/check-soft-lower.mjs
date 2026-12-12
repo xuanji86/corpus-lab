@@ -16,7 +16,7 @@
 //   - the same tools on a stocking over the calf (no soft tissue under it) lead the leg by its shin and take hold
 //     of no fabric (let go without a move, nothing has moved);
 // Only the pull (牵拉) takes hold of the lower wear (app/input.js: pick, pointerdown).
-// --only OUTFIT: one outfit (bare, briefs, stockings, pantyhose). --no-pull: without the stocking pull.
+// --only OUTFIT: one outfit (bare, briefs, stockings, pantyhose) or motion for the posture tests. --no-pull: without the stocking pull.
 //   - a bounce: the tissue swings, decays and falls asleep at rest within 4 s; the fabric follows it.
 //     while it swings the fabric is redrawn in part (legwear.js: drawSurface); every such frame is the whole
 //     redraw's to the bit, positions and normals;
@@ -189,8 +189,7 @@ try {
       console.log('stocking over the calf', tool, 'holds', held.drag, '· fabric moved', after.moved, 'mm');
     }
   }
-  // --no-pull: without the stocking pull (the S-shaped stance answers a pull by leaning only; tools/check-reaction.mjs
-  // checks that there)
+  // --no-pull: the S-shaped stance has its own pull check in tools/check-reaction.mjs.
   if (!only && !argv.includes('--no-pull')) {
     // a pull on the stocking: the body reacts (app/reflex.js) and the buttocks and thighs follow it
     await dress('stockings');
@@ -211,6 +210,74 @@ try {
     assert.equal(under, 0, 'Fabric drawn under the reacting, swinging skin');
     assert.ok(settled.asleep && !settled.on && !settled.drawn && settled.rows, 'After the pull everything must come back to rest. ' + JSON.stringify(settled));
     console.log('stocking pull: reaction weight', posed.toFixed(2), '· tissue swing', swing.toFixed(2), 'mm · fabric under skin', under, '· back at rest');
+  }
+  if (!only || only === 'motion') {
+    await dress('stockings');
+    const m = await evaluate(`(() => {
+      const l = __lab, H = l.humanData, tick = n => l.tick(n, 1/120), pos = l.body.children[0].geometry.attributes.position;
+      // A separate copy of the worn figure's tissue, driven through a sharp
+      // change of direction on all three axes at the fixed simulation rate.
+      const probe=new l.low.constructor(l.low.g,.5), matrix=new l.THREE.Matrix4();
+      probe.setSupport(0,0,true); probe.body=H; probe.place(matrix);
+      let peakML=0;
+      for (let q=1;q<=72;q++) {
+        matrix.makeTranslation(.012*Math.sin(q/3),.016*Math.sin(q/4),.008*Math.sin(q/2));
+        probe.step(1/120,matrix);
+        for (const s of [1,-1]) {
+          const origin=probe.origin[s].map((x,i)=>x+matrix.elements[12+i]);
+          peakML=Math.max(peakML,1e6*Math.abs(probe.volume(s,probe.pos,origin)-probe.restVolume[s]));
+        }
+      }
+      const where = i => new l.THREE.Vector3().fromBufferAttribute(pos, H.v3r.list[H.v3r.start[i]]).applyMatrix4(l.body.matrixWorld);
+      const soles = Array.from(H.reaction.soles, k => H.reaction.idx[k]), feet = soles.map(where), Y = l.body.position.y;
+      const knee = Array.from(H.legRig().R.list).filter(v => Math.abs(H.base0[3*v+1] - H.landmarks.rightKnee.position[1]) < .04);
+      const forward = () => knee.reduce((sum,v) => sum + where(v).z, 0) / knee.length, Z = forward();
+      const contact = () => ({ drop: Y - l.body.position.y, knee: forward() - Z, slip: Math.max(...soles.map((v,i) => where(v).distanceTo(feet[i]))) });
+      const loads = l.motion.support, total = () => loads.L.load + loads.R.load;
+      const planted = total();
+      click('#bounce'); tick(12); const push = contact(); tick(14); const flight = l.body.position.y - Y, airborne = total();
+      let shear = 0;
+      for (const i of l.low.active) for (let j=3*i;j<3*i+3;j++) shear = Math.max(shear,Math.abs(l.low.deep[j] - l.low.disp[j]));
+      tick(15); const land = contact();
+      l.tick(90,1/30);
+      const initial = l.body.matrixWorld.clone(), shoulder = new l.THREE.Vector3(...H.landmarks.rightShoulder.position);
+      click('#breathing'); l.tick(63,1/30);
+      const shoulderBack = shoulder.clone().applyMatrix4(initial).z - shoulder.applyMatrix4(l.body.matrixWorld).z;
+      let belly = 0;
+      for (const i of l.low.active) if (l.low.g.across[i]) belly = Math.max(belly, l.low.local[3*i+2] - H.base1[3*i+2]);
+      const sway = Math.abs(l.body.position.x - initial.elements[12]), sole = contact().slip;
+      // Swap the support leg while breathing. The new planted foot was originally on tiptoe.
+      l.setLegAngle('R','knee',85); l.tick(14,1/30);
+      const D = l.reaction.offsets.D0, at = new l.THREE.Vector3(), delta = new l.THREE.Vector3();
+      const single = [loads.L.load, loads.R.load, loads.L.heel + loads.L.ball, ...loads.centre];
+      let support = Infinity;
+      for (const i of H.legRig().L.sole) support = Math.min(support, at.fromArray(H.base0,3*i).add(delta.fromArray(D,3*i)).applyMatrix4(l.body.matrixWorld).y - H.floorY);
+      l.endLegAngle(); l.setLegPose(null);
+      click('#breathing'); l.tick(125,1/30);
+      const rest = initial.equals(l.body.matrixWorld) && !l.reaction.drawn && !l.motion.breathing;
+      l.setLegAngle('L','knee',80); l.tick(70,1/30);
+      const before = l.low, ref = before.restL.slice(); l.setLegAngle('L','flex',80); tick(14);
+      let moved = 0, lag = 0, lost = 0;
+      l.endLegAngle();
+      for (const i of before.active) for (let j = 3*i; j < 3*i+3; j++) {
+        moved = Math.max(moved, Math.abs(before.restL[j] - ref[j]));
+        lag = Math.max(lag, Math.abs(before.disp[j]));
+        if (l.low.g.mob[i]) lost = Math.max(lost, Math.abs(before.disp[j] - l.low.disp[j]));
+      }
+      tick(2); const rebound = slp.swing().disp;
+      l.tick(135,1/30); const quiet = !l.lowerTissue.on && l.low.awake <= 0;
+      l.setLegPose(null);
+      return { peakML, push, flight, land, shoulderBack, belly, sway, sole, support, rest, moved, lag, lost, rebound, quiet, planted, airborne, single, shear };
+    })()`);
+    console.log('posture (m, rebound in mm)', JSON.stringify(m));
+    assert.ok(m.peakML < 1, 'Rapid diagonal acceleration lost over 1 mL. Reproject pressure after contacts.');
+    assert.ok([m.push,m.land].every(p => p.drop > .01 && p.knee > .02 && p.slip < .0005) && m.flight > .015, 'Before take-off and after landing the knees must bend with feet planted.');
+    assert.ok(m.shoulderBack > .002 && m.belly > .001 && m.sway > .001 && m.sole < .0005 && m.rest, 'Inhale: draw the shoulders back and expand the abdomen over planted feet. Return to rest when disabled.');
+    assert.ok(Math.abs(m.support) < .0005, 'During a drag, breathing must use the new supporting foot and its current ankle, not the original stance.');
+    assert.ok(m.planted === 1 && !m.airborne && m.single[0] === 1 && m.single[1] === 0 && m.single[2] === 1 && m.single.every(Number.isFinite),
+      'Distribute weight across grounded soles only. Reset both loads in flight, then transfer to the new support leg.');
+    assert.ok(m.shear > .0005 && m.shear < .04, 'The deep layer must follow the moving surface with a bounded lag on take-off.');
+    assert.ok(m.moved > .04 && m.lag > .0001 && m.lost < 1e-6 && m.rebound > .1 && m.quiet, 'Move the tissue rest with the thigh and preserve its displacement at release, then settle.');
   }
   if (shots && !only) {
     // side views, and two lower-body presets from behind and the side

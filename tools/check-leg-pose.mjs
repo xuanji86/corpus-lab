@@ -25,9 +25,11 @@
 //   node tools/check-leg-pose.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { prepareHuman, withStance, withLegPose, withArms } from '../src/human.js';
-import { Legs, LEG_KEYS, LEG_LIMITS, flexLimit, legFrames, legJoints, centre, STEP } from '../src/legs.js';
-import { surfaceGrid, nearestOn } from '../src/surface.js';
+import { prepareHuman, applyBodyStyle, withLegs, withStance, withLegPose, withArms } from '../src/human.js';
+import { Legs, LEG_KEYS, LEG_LIMITS, flexLimit, legFrames, legJoints, poseLeg, centre, STEP } from '../src/legs.js';
+import { surfaceGrid, nearestOn, firstContact } from '../src/surface.js';
+import { hipStrain } from '../src/strain.js';
+import { intrusion } from './pose-metrics.mjs';
 import { inside, armsAside } from '../src/reach.js';
 
 // lazy: READ: degrees, a posed leg's angles read back off its skin; JUMP: a joint's move in one step (src/legs.js: STEP,
@@ -52,6 +54,80 @@ const add = (a, b) => a.map((x, c) => x + b[c]), lerp = (a, b, f) => a.map((x, c
 const random = seed => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
 const zero = Object.fromEntries(LEG_KEYS.map(k => [k, 0]));
 const rows = [];
+
+// Loading a foot spreads the pad laterally without sliding its lowest point.
+// Check the released pose as well as the moving leg.
+for (const side of ['L','R']) {
+  const f=legFrames(rig,H0)[side], P=H0.base0.slice(), {sole}=f.W;
+  const width=()=>{
+    let lo=Infinity,hi=-Infinity;
+    for (const i of sole) if (P[3*i+1]<H0.floorY+.025) {
+      lo=Math.min(lo,P[3*i]);hi=Math.max(hi,P[3*i]);
+    }
+    return hi-lo;
+  };
+  const start=width();
+  poseLeg(P,f,f.a,f.W.list,1);
+  const spread=width()-start;
+  assert.ok(spread>.001 && spread<.004,side+' pad should widen smoothly under load');
+  const heel=sole.reduce((a,b)=>H0.base0[3*a+1]<H0.base0[3*b+1]?a:b);
+  assert.deepEqual(P.slice(3*heel,3*heel+3),H0.base0.slice(3*heel,3*heel+3));
+  let calf=0;
+  for (const i of f.W.cores.shin) calf=Math.max(calf,H0.base0[3*i+2]-P[3*i+2]);
+  assert.ok(calf>.001 && calf<.003,side+' calf must contract under load');
+  console.log(side+' loaded sole spread '+mm(spread)+' mm, calf '+mm(calf)+' mm');
+}
+
+// A fast diagonal pass crosses both skins of a thin obstacle in one step.
+// Use the entry face, even when no face is within one grid cell of the end.
+{
+  const P = [0,0,0, .1,0,0, 0,.1,0, 0,0,-.005, .1,0,-.005, 0,.1,-.005];
+  const grid = surfaceGrid(P, [[3,5,4],[0,1,2]], null, .024), hit = new Float64Array(5);
+  assert.ok(firstContact(grid, .01,.01,.04, .05,.02,-.04,hit) && hit[0] === .5 && hit[4] === 1);
+  assert.ok(!firstContact(grid, .09,.09,.04, .1,.09,-.04,hit), 'Missing a triangle must not create a contact');
+}
+
+// The support stays fixed while either ankle is moved. In a supine pose
+// the ground normal is local +z. In a kneel the shin can touch before the foot.
+for (const kind of ['sit','kneel','lie']) {
+  const F=legFrames(rig,H0), axis=kind==='lie' ? 2 : 1;
+  const angles=S=>({...F[S].a,abduct:3,flex:kind==='sit'?90:0,knee:kind==='sit'?90:kind==='kneel'?91.2:0,pitch:kind==='kneel'?50:0});
+  const pose={L:angles('L'),R:angles('R')}, view=withLegPose(H0,pose);
+  let low=Infinity, seat=Infinity;
+  const B=view.base3;
+  for (let i=0;i<B.length;i+=3) {
+    low=Math.min(low,B[i+axis]);
+    if (B[i+2]<.26 && Math.abs(B[i])<.175) seat=Math.min(seat,B[i+1]);
+  }
+  const lift=view.floorY-low+.001, support={...view,support:kind,lift,seatY:seat+lift+.001,seatZ:.26};
+  for (const S of ['L','R']) {
+    const P=view.base0.slice(), kneeLegs=new Legs(rig,H0,pose,P,support);
+    const knee=kneeLegs.take(S).knee, goal=add(knee,[S==='L' ? .12 : -.12,.08,.1]);
+    for (let q=0;q<20;q++) {
+      kneeLegs.toKnee(goal); kneeLegs.settle(P);
+      if (kneeLegs.held || !kneeLegs.capped) break;
+    }
+    assert.ok(dist(kneeLegs.joints().knee,knee)>.05,kind+' '+S+' knee stuck at support');
+    const legs=new Legs(rig,H0,pose,view.base0,support);
+    const start=legs.take(S).ankle, other=legs.J[legs.other].ankle.slice();
+    const up=add(start,[S==='L' ? .12 : -.12,.08,.1]), down=start.slice(); down[axis]-=.2;
+    for (const point of [up,down]) {
+      for (let q=0;q<24;q++) {
+        legs.toAnkle(point); legs.settle(P);
+        if (legs.held || !legs.capped) break;
+      }
+      assert.equal(legs.lift,lift);
+      assert.deepEqual(legs.J[legs.other].ankle,other);
+      assert.ok(!('lift' in legs.pose()),'A support must not turn into a hanging stance');
+      if (point===up) assert.ok(dist(legs.joints().ankle,up)<.005,kind+' '+S+' ankle stuck');
+      for (const i of rig[S].list) if (rig[S].thigh[i] >= .5) {
+        const o=3*i+axis;
+        assert.ok(P[o]>=Math.min(view.floorY-lift,view.base0[o])-FLOOR,kind+' '+S+' through floor');
+      }
+    }
+  }
+}
+console.log('Diagonal crossing and supported knee and ankle drags OK (sit, kneel, lie, both sides)');
 
 // ---- the rig ----------------------------------------------------------------------------------------------------------
 {
@@ -95,6 +171,106 @@ for (const st of STANCES) {
   }
   assert.ok(mirror < .001, `the right leg is not the left one's mirror image (${mm(mirror)} mm)`);
   rows.push(`directions: each angle moves its joint its own way; right against left within ${mm(mirror)} mm`);
+}
+
+// Hip diagram: only relative abduction produces traction. Mirroring a pose
+// reverses the bias, and a pure lift or common sideways swing leaves no load.
+{
+  const field = new Float32Array(8);
+  for (const st of STANCES) {
+    const F = legFrames(rig, withStance(H0, st));
+    const set = (l,r) => hipStrain(field,F,{...zero,abduct:l},{...zero,abduct:r});
+    let last = -Infinity;
+    for (let a=-20; a<=45; a++) {
+      set(a,a);
+      assert.ok(field.every(Number.isFinite) && field[3]>last && field[7]===0, st+': symmetric spread must increase smoothly without a lateral bias');
+      last=field[3];
+    }
+    set(30,0); const bias=field[7]; set(0,30);
+    assert.ok(bias>0 && field[7]===-bias, st+': unilateral hip load must follow the moving side');
+    set(15,-15); assert.equal(field[3],0);
+    hipStrain(field,F,{...zero,flex:85,turn:25},zero);
+    assert.equal(field[3],0, st+': flexion or rotation alone cannot spread the hips');
+  }
+}
+
+// Closing after a lift can touch above the old knee probes. Measure both
+// actual thigh surfaces independently of which vertices the solver sampled.
+{
+  const H=withStance(H0,'wide');
+  let peak=0;
+  for (const S of ['L','R']) {
+    const O=S==='L'?'R':'L', legs=new Legs(rig,H), P=H.base0.slice();
+    legs.take(S);
+    for (const goal of [{flex:30,knee:45,abduct:28},{abduct:-20},{turn:24},{turn:-30},{flex:8,abduct:-20},{flex:65,knee:80,abduct:-20}]) {
+      for (let k=0;k<55;k++) {
+        const was=legs.a[S]; legs.set(goal);
+        if (!legs.settle(P) && legs.a[S]===was) break;
+      }
+      const d=intrusion(P,rig.faces,v=>rig[S].thigh[v]>.6 && !rig[S].shin[v],v=>rig[O].thigh[v]>.6);
+      peak=Math.max(peak,d.depth);
+      assert.ok(d.depth<=INTO, S+': upper thigh enters the other leg by '+mm(d.depth)+' mm. Include the medial hip in the opposite-leg probes.');
+    }
+  }
+  rows.push('hip adduction and rotation: maximum thigh overlap '+mm(peak)+' mm');
+}
+
+// Dragging the two abduction sliders in succession must not pin the last
+// support foot to the ground. Its temporary bend clears the floor throughout.
+{
+  let sink=0, step=0;
+  for (const st of STANCES) {
+    const H=withStance(H0,st), P=H.base0.slice();
+    let pose=null;
+    for (const S of ['L','R']) {
+      const legs=new Legs(rig,H,pose,P);
+      legs.take(S);
+      for(let n=0;n<80;n++){
+        const before=legs.joints();
+        legs.set({...legs.start,abduct:25},'abduct');
+        legs.settle(P);
+        const after=legs.joints();
+        step=Math.max(step,dist(before.ankle,after.ankle),dist(before.knee,after.knee));
+        sink=Math.max(sink,H.floorY-legs.lift-legs.low(P,S));
+        if (!legs.capped && legs.still) break;
+      }
+      assert.equal(legs.a[S].abduct,25,st+' '+S+': the outward sweep is blocked. Check the knee and foot clearance during the transition through vertical.');
+      if (pose) {
+        assert.deepEqual(legs.a.L,pose.L,st+': the first leg moved');
+        assert.equal(legs.lift,withLegPose(H,pose).poseLift,st+': a free sweep changed body height');
+      }
+      pose=legs.pose();
+    }
+  }
+  assert.ok(sink<=FLOOR && step<=JUMP,'The abduction sweep sank through the floor or jumped over a joint step');
+  rows.push('two outward sweeps in every stance: maximum sole penetration '+mm(sink)+' mm, joint step '+mm(step)+' mm');
+}
+
+// Side silhouette of the raised thigh. Sample the refined surface in the
+// hip-to-knee frame so a change of body size or stance does not tilt the result.
+{
+  let smallest=Infinity, largest=0, trough=0;
+  for (const style of ['standard','full','mature']) {
+    const base=style==='standard'?H0:applyBodyStyle(H0,style,read('bodies/'+style+'.json'));
+    for (const thigh of [-1,0,1]) for (const stance of ['natural','sway']) for (const S of ['L','R']) {
+      const N=withLegs(base,{thigh}), H=withStance(N,stance), F=legFrames(H.legRig(),H);
+      const B=withLegPose(H,{[S]:{...F[S].a,flex:90,knee:95,abduct:7}});
+      const side=S==='L'?'left':'right', hip=B.landmarks[side+'Hip'].position, root=N.landmarks[side+'Hip'].position;
+      const knee=B.landmarks[side+'Knee'].position, y=knee[1]-hip[1], z=knee[2]-hip[2], span=Math.hypot(y,z);
+      const P=B.base3, X=N.base3, top=new Float64Array(9);
+      for(let i=0;i<P.length;i+=3) {
+        if(Math.abs(X[i]-root[0])>.059 || X[i+1]>root[1]-.065)continue;
+        const a=P[i+1]-hip[1], b=P[i+2]-hip[2], t=(y*a+z*b)/(span*span);
+        const j=Math.round((t-.30)/.04);
+        if(j>=0 && j<=8 && Math.abs(t-(.30+.04*j))<=.007) top[j]=Math.max(top[j],(z*a-y*b)/span);
+      }
+      const arc=top.map((v,j)=>v-top[0]-(top[8]-top[0])*j/8), peak=Math.max(...arc), low=Math.min(...arc);
+      assert.ok(top.every(v=>v>0) && peak>.001 && peak<.006 && low>-.001,
+        style+' '+stance+' thigh '+thigh+' '+S+': raised thigh crest '+mm(peak)+' mm, trough '+mm(low)+' mm. Check the hip-to-thigh blend in poseLeg, before fitting any cuff.');
+      smallest=Math.min(smallest,peak); largest=Math.max(largest,peak); trough=Math.min(trough,low);
+    }
+  }
+  rows.push('raised thigh front: crest '+mm(smallest)+'–'+mm(largest)+' mm, worst trough '+mm(trough)+' mm');
 }
 
 // ---- the thigh raised: the buttock stretches, it does not hang ---------------------------------------------------------

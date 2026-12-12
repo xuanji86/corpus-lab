@@ -27,6 +27,8 @@
 
 本项目对衣物进行了人体绑定转换、体型贴合、细分、改色与布料模拟。三角款另烘焙了针脚，抹胸主片修正了部分面与纹理坐标的绕序，经典模杯的背中缝拆成可连接的节点。经典模杯的原始 4096 像素底色和法线图缩至 2048 像素，灰度粗糙度图缩至 1024 像素。
 
+分腿袜由 punkduck 的 French Lingerie Stockings 派生，连裤袜由 kwnet_at 的 Pantyhose 01 派生。[版型代码](src/hosiery-cuts.js) 裁短、延长和重新绑定袜口或腰口，并按足部结构裁出露趾和踩脚开口。[丝袜材质](src/hosiery-material.js) 复用原贴图，并以程序生成花纹、纱线高光和加固边缘。
+
 法式文胸的包边、杯面和花边保留原有面及纹理坐标，并在三层衣片接合处拆分顶点、建立永久缝线。薄纱款仅沿下围后系带预留开合，挂脖带保持连续。原始模型与绑定随项目保留，以上转换由 [人体与衣物构建脚本](tools/build-body.mjs) 生成。
 
 身体尺码依据 [Wacoal America 的英寸量码器](https://wacoal-america.com/pages/bra-fit-calculator) 标定，衣物使用同一规格。下围按原表分组，杯号依据上胸围英寸数减去下围号确定。高杯号取量码器区间中心。页面使用该品牌的 [美码杯号](https://wacoal-america.com/pages/size-charts)。自动配码按身体尺码选用同款裁片。手动选择下围或杯号后使用固定尺码，布边按面料的弹性范围受力。
@@ -38,3 +40,7 @@
 转换保留全部 2,331 个原始点及 21 个关节。原 FBX 中有 330 个点受五个关节影响，WebGL 版本沿用 Three.js FBXLoader 的四权重蒙皮并重新归一化，未经改写的微软 FBX 与两个动画片段保存在 [原始素材目录](tools/mrtk-hand/)。
 
 骨盆以原代理的 310 个四边面为基础，与身体边界共用顶点。项目在原有闭合的后侧表面增加两圈外缘细分，16 个新增顶点随原始绑定变形。三套肤色使用 wolgade 发布的 CC0 同系皮肤。构建时保留原始图像，根据同一体表位置两侧的实际肤色协调臀沟与代理图块之间的颜色，并延展 UV 边缘以供缩小时采样。[贴图构建脚本](tools/build-skin-atlases.py)。原始贴图可下载：[浅肤色](https://files.makehumancommunity.org/sites/default/files/skins/14/525144525/young_lightskinned_female_genitals_diffuse.png)、[亚洲肤色](https://files.makehumancommunity.org/sites/default/files/skins/14/1248493782/young_lightskinned_female_genitals_diffuse3.png)、[深肤色](https://files.makehumancommunity.org/sites/default/files/skins/14/22961035/young_darkskinned_female_genitals_diffuse.png)。
+
+## 着装人台的可选头颈
+
+[头颈构建脚本](tools/build-head.mjs) 从同一份 MakeHuman hm08 成人网格（CC0）提取头脸与原始 UV，复用三套现有肤色，并把颈部连到躯干截口的 44 个顶点。[头颈模块](src/head.js) 使用原骨架眼部和嘴角定位点。眼球、虹膜、眉睫、短发、齐颈发和盘发均由程序生成，微笑与闭眼采用局部网格变形。未引入外部人物、头发或表情素材。

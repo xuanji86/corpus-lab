@@ -45,9 +45,10 @@ export const IDENTITY = () => Float64Array.of(1, 0, 0, 0, 1, 0, 0, 0, 1);
 export function turn(P, list, pivot, axis, ang, w) {
   if (Math.abs(ang) < 1e-12) return;
   const n = list ? list.length : P.length / 3, x0 = axis[0], x1 = axis[1], x2 = axis[2], p0 = pivot[0], p1 = pivot[1], p2 = pivot[2];
+  const cos = Math.cos(ang), sin = Math.sin(ang);
   for (let k = 0; k < n; k++) {
     const i = list ? list[k] : k, a = ang * w[i]; if (!a) continue;
-    const o = 3 * i, v0 = P[o] - p0, v1 = P[o + 1] - p1, v2 = P[o + 2] - p2, c = Math.cos(a), s = Math.sin(a);
+    const o = 3 * i, v0 = P[o] - p0, v1 = P[o + 1] - p1, v2 = P[o + 2] - p2, c = a === ang ? cos : Math.cos(a), s = a === ang ? sin : Math.sin(a);
     const k0 = x1 * v2 - x2 * v1, k1 = x2 * v0 - x0 * v2, k2 = x0 * v1 - x1 * v0, kd = (x0 * v0 + x1 * v1 + x2 * v2) * (1 - c);
     P[o] = p0 + v0 * c + k0 * s + x0 * kd; P[o + 1] = p1 + v1 * c + k1 * s + x1 * kd; P[o + 2] = p2 + v2 * c + k2 * s + x2 * kd;
   }
@@ -140,6 +141,21 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
     const [p, q, r] = e.plane ?? rig.planes[b.rotation_plane];
     rig.point(P, p, A); rig.point(P, q, B); rig.point(P, r, C);
     setUnit(AXIS, setCross(AXIS, setSub(B, B, A), setSub(C, C, A))); ang = -e.bend * deg; // MakeHuman's plane normals make flexion negative
+    if (e.bend > 18 && bone.startsWith('lowerarm01.')) {
+      // The flexor belly rises between its attachments, on the side toward the bending forearm.
+      const side = bone.slice(-1), upper = UPPER[side], arm = rig.carry(upper);
+      rig.point(P, bones[upper].head, A); setSub(B, head, A);
+      const length = Math.sqrt(dot(B, B)), gain = (side === 'L' ? .012 : .013) * ease((e.bend - 18) / 86);
+      setUnit(B, B); setUnit(C, setCross(C, B, AXIS));
+      for (let k = 0, count = list ? list.length : arm.length; k < count; k++) {
+        const i = list ? list[k] : k; if (arm[i] < .8) continue;
+        const o = 3*i; D[0] = P[o] - A[0]; D[1] = P[o+1] - A[1]; D[2] = P[o+2] - A[2];
+        const along = dot(B, D) / length, u = (along - .56) / .32;
+        if (Math.abs(u) >= 1) continue;
+        const bulge = length * gain * (1-u*u)**2 * ease(dot(C,D) / (.16 * length));
+        P[o] += C[0] * bulge; P[o+1] += C[1] * bulge; P[o+2] += C[2] * bulge;
+      }
+    }
   } else if (e.curl !== undefined || e.spread !== undefined) {
     let wrist = bone; while (!wrist.startsWith('wrist.')) wrist = bones[wrist].parent;
     const [p, q, r] = rig.planes[bones[wrist].rotation_plane];
@@ -176,10 +192,12 @@ export function poseEntry(P, list, rig, bone, e, head, frame) {
 //               with the arm; held as it is while the arm is moved)
 //   pronate, curl, spread   the forearm's rotation, the wrist's flexion and its abduction (curl flexes either hand,
 //               spread turns it toward the little finger)
-// JOINT_LIMITS bounds them. The hand and the fingers keep the hanging hand's shape.
-export const ARM_KEYS = ['off', 'fwd', 'roll', 'bend', 'swing', 'pronate', 'curl', 'spread'];
+// JOINT_LIMITS bounds them. Fingertips open individually as the arm rises.
+const FINGERS = { finger1: [-8,16], finger2: [-7,21], finger3: [-3,17], finger4: [-8,16], finger5: [-8,17] };
+export const FINGER_KEYS = Object.keys(FINGERS);
+export const ARM_KEYS = ['off', 'fwd', 'roll', 'bend', 'swing', 'pronate', 'curl', 'spread', ...FINGER_KEYS];
 // the hanging arm's own angles (the build's stance hangs it so: tools/body-pose.mjs restPose)
-export const HANGING = Object.freeze({ off: 11, fwd: 0, roll: 0, bend: 0, swing: 0, pronate: 0, curl: 0, spread: 0 });
+export const HANGING = Object.freeze({ off: 11, fwd: 0, roll: 0, bend: 0, swing: 0, pronate: 0, curl: 0, spread: 0, ...Object.fromEntries(FINGER_KEYS.map(k=>[k,0])) });
 // How far each angle may go (degrees). Each limit is the nearer of anatomy's and of what the skin takes, measured: the
 // skin of the forearm and hand inside SKIN (tools/pose-metrics.mjs) on every body style, a few degrees short of where it
 // first leaves it, the elbow not folding into itself (tools/check-wrist.mjs, tools/check-arm-limits.mjs sweep them and
@@ -209,15 +227,32 @@ export const HUNG_IN = 40;
 // the bones of an arm, from the trunk to the hand (the hand and the fingers turn with the wrist)
 export const ARM_BONES = ['clavicle', 'shoulder01', 'upperarm01', 'upperarm02', 'lowerarm01', 'lowerarm02', 'wrist'];
 const SIDED = { L: ARM_BONES.map(b => b + '.L'), R: ARM_BONES.map(b => b + '.R') }, B_ = n => ({ L: n + '.L', R: n + '.R' });
-const UPPER = B_('upperarm01'), LOWER = B_('lowerarm01');
+const UPPER = B_('upperarm01'), LOWER = B_('lowerarm01'), COLLAR = B_('clavicle'), SCAPULA = B_('shoulder01');
 const HINGE = Object.fromEntries(['L', 'R'].map(S => [S, [`lowerarm01.${S}____tail`, `lowerarm01.${S}____head`, `upperarm01.${S}____head`]]));
 // direction `off` degrees from straight down, `fwd` degrees in front of the coronal plane, left arm
 export const upperArm = (out, off, fwd) => { off *= deg; fwd *= deg; out[0] = Math.sin(off) * Math.cos(fwd); out[1] = -Math.cos(off); out[2] = Math.sin(off) * Math.sin(fwd); return out; };
+// Leave the low reaches and the hanging hand beside the thigh unchanged. As the arm goes up, the collarbone
+// lifts a little and the resting curl gives way, less so with the elbow bent.
+const ease = x => { const t = clamp01(x); return t * t * (3 - 2 * t); };
+export const openHand = a => ease((a.off - 22) / 103) * (1 - .45 * ease(a.bend / 100));
+const collarRise = off => 4 * ease((off - 55) / 95);
+// The shoulder blade glides around the ribs and rotates upward as the arm rises.
+// Both the rig and its clinical range must start the swing at this same turn.
+function bladeTurn(a,axis) {
+  // At the overhead limit the collar already carries most of the lift.
+  const lift=2.4*ease((a.off-32)/90)*(1-.65*ease((a.off-114)/34));
+  const reach=4*ease((a.off-24)/62)*Math.sin(a.fwd*deg)*Math.sin(a.off*deg)*(1-ease((a.off-110)/38));
+  axis[0]=0; axis[1]=-reach; axis[2]=lift || (reach ? 0 : 1);
+  return Math.hypot(lift,reach);
+}
 // The entries that pose one arm (side 'L' or 'R') at angles `a`; `out`: entries to fill in place (the page's, reused).
 export function armEntries(side, a, out = null) {
   const s = side === 'L' ? 1 : -1;
-  out ??= [{ aim: [0, 0, 0] }, {}, {}, { axis: [0, 0, 0] }, {}, {}, {}];
-  const [upper, roll, bend, swing, rot, curl, spread] = out;
+  out ??= [{ axis: [0, 0, 1] }, { axis: [0, 0, 1] }, { aim: [0, 0, 0] }, {}, {}, { axis: [0, 0, 0] }, {}, {}, {}];
+  const [collar, blade, upper, roll, bend, swing, rot, curl, spread] = out;
+  collar.bone = COLLAR[side]; collar.angle = s * collarRise(a.off);
+  collar.open = openHand(a); collar.angles = a;
+  blade.bone = SCAPULA[side]; blade.angle = s*bladeTurn(a,blade.axis);
   upper.bone = UPPER[side]; upper.to = LOWER[side]; upperArm(upper.aim, a.off, a.fwd); upper.aim[0] *= s;
   roll.bone = UPPER[side]; roll.roll = a.roll;
   // the elbow's hinge: the plane of the forearm, the elbow and the shoulder (MakeHuman's own takes a point halfway down the
@@ -233,6 +268,21 @@ export function armEntries(side, a, out = null) {
 // bone was reached, the bind frame carried down).
 const ID9 = IDENTITY();
 export function poseArm(P, list, rig, side, entries, frame) {
+  const open = entries[0].open, fingers = rig.fingers[side];
+  if (open && fingers) for (let k = 0; k < list.length; k++) {
+    const o = 3 * list[k]; if (o >= fingers.length) continue;
+    P[o] += open * fingers[o]; P[o + 1] += open * fingers[o + 1]; P[o + 2] += open * fingers[o + 2];
+  }
+  // Tip first so each parent carries the bends already made farther out. The authored pivots
+  // are offsets from the wrist, before the whole arm and the wrist turn.
+  const a = entries[0].angles;
+  for (const key of FINGER_KEYS) if (a[key] && rig[side][key]) {
+    rig.point(P, rig.bones[WRIST[side]].head, A);
+    for (const { at, axis, share, w } of rig[side][key]) {
+      for (let c=0; c<3; c++) B[c] = A[c] + at[c];
+      turn(P, list, B, axis, a[key] * share * deg, w);
+    }
+  }
   frame.set(ID9);
   for (const bone of SIDED[side]) {
     let head = null;
@@ -247,7 +297,7 @@ export function poseArm(P, list, rig, side, entries, frame) {
 // overhead in front (the globe's convention: it measures the turn a shoulder takes as it rises the way a shoulder does).
 // An arm's roll counts from the hanging arm swung by the shortest turn (armEntries' aim), which the build hangs turned in
 // by HUNG_IN: axial = roll + (the twist between the two swings) - HUNG_IN.
-const DOWN = Float64Array.of(0, -1, 0), REST = upperArm(new Float64Array(3), 11, 0), U3 = new Float64Array(3), F3 = new Float64Array(3), Z3 = new Float64Array(3);
+const DOWN = Float64Array.of(0, -1, 0), REST = new Float64Array(3), U3 = new Float64Array(3), F3 = new Float64Array(3), Z3 = new Float64Array(3);
 // v turned by the shortest turn from unit `from` to unit `to`, in place
 function swingTo(v, from, to) {
   setCross(A, from, to); const l = Math.hypot(A[0], A[1], A[2]), c = dot(from, to);
@@ -258,10 +308,17 @@ function swingTo(v, from, to) {
 }
 // v turned by t radians about unit k, in place
 function about(v, k, t) { const c = Math.cos(t), s = Math.sin(t); setCross(B, k, v); const kd = dot(k, v) * (1 - c); for (let i = 0; i < 3; i++) v[i] = v[i] * c + B[i] * s + k[i] * kd; return v; }
+const BLADE = new Float64Array(3);
 export function axial(a) {
-  const u = upperArm(U3, a.off, a.fwd);
-  F3[0] = 0; F3[1] = 0; F3[2] = 1; swingTo(about(F3, REST, HUNG_IN * deg), REST, u); // the crease at roll 0
-  Z3[0] = 0; Z3[1] = 0; Z3[2] = 1; swingTo(Z3, DOWN, u); // the neutral crease
+  const u = upperArm(U3, a.off, a.fwd), collar=collarRise(a.off), blade=bladeTurn(a,BLADE)*deg;
+  upperArm(REST, HANGING.off + collar, 0);
+  F3[0] = 0; F3[1] = 0; F3[2] = 1; about(F3, REST, HUNG_IN * deg);
+  Z3[0] = 0; Z3[1] = 0; Z3[2] = 1;
+  if (blade) {
+    about(setUnit(BLADE,BLADE),Z3,collar*deg);
+    about(REST,BLADE,blade); about(F3,BLADE,blade);
+  }
+  swingTo(F3, REST, u); swingTo(Z3, DOWN, u);
   setCross(C, Z3, F3);
   return a.roll - Math.atan2(dot(C, u), dot(Z3, F3)) / deg;
 }
@@ -271,6 +328,7 @@ function rows(table, x) { let k = 0; while (k + 2 < table.length && table[k + 1]
 // The legal range [lo, hi] of one angle of an arm, the others as they are in a (src: JOINT_LIMITS, BEHIND, ROTATION).
 export function armRange(a, key) {
   const L = JOINT_LIMITS, U = L.upperarm01;
+  if (FINGERS[key]) return FINGERS[key];
   if (key === 'fwd') {
     const [r, q, f] = rows(BEHIND, a.off), most = lerp(r[1], q[1], f), s = Math.sin(a.off * deg);
     return [s > Math.sin(most * deg) ? Math.max(U.fwd[0], -Math.asin(Math.sin(most * deg) / s) / deg) : U.fwd[0], U.fwd[1]];
@@ -294,6 +352,7 @@ export function armRange(a, key) {
 export function limitArm(a, keep = null) {
   const o = { ...a }, fit = k => { const [lo, hi] = armRange(o, k); if (!(o[k] >= lo)) o[k] = lo; else if (!(o[k] <= hi)) o[k] = hi; };
   for (const k of ['off', 'fwd', 'roll', 'bend', 'pronate']) fit(k);
+  for (const k of FINGER_KEYS) { o[k] ??= 0; fit(k); }
   const W = JOINT_LIMITS.wrist;
   for (const k of ['curl', 'spread']) o[k] = clamp(o[k] ?? 0, ...W[k]);
   const e = (o.curl / W.curl[o.curl < 0 ? 0 : 1]) ** 2 + (o.spread / W.spread[o.spread < 0 ? 0 : 1]) ** 2;
@@ -301,7 +360,7 @@ export function limitArm(a, keep = null) {
   return o;
 }
 // Is every angle of a inside the limits?
-export function withinLimits(a) { const o = limitArm(a); return ARM_KEYS.every(k => k === 'swing' || Math.abs(o[k] - a[k]) < 1e-9); }
+export function withinLimits(a) { const o = limitArm(a); return ARM_KEYS.every(k => k === 'swing' || Math.abs(o[k] - (a[k] ?? (FINGER_KEYS.includes(k) ? 0 : NaN))) < 1e-9); }
 
 // ---- the neck's cut ----------------------------------------------------------------------------------------------------
 // The head is cropped away (tools/build-body.mjs): the ragged loop of the cut is flattened onto its mean plane (Newell
@@ -338,9 +397,18 @@ const gaps = list => { const out = new Uint32Array(list.length); for (let k = 0,
 // own vertices (posedArms).
 export function armRig(asset, n0, arm, faces) {
   const ghosts = asset.ghosts.map(g => ({ idx: gaps(g.idx), a: Float64Array.from(g.a) })), n = n0 + ghosts.length;
-  const bones = {}, planes = {}, joints = new Map(), carried = new Map(), lists = {};
+  const bones = {}, planes = {}, joints = new Map(), carried = new Map(), lists = {}, fingers = {}, digits = { L:{}, R:{} };
   for (const S of ['L', 'R']) {
     const side = asset[S], names = ARM_BONES.map(b => b + '.' + S);
+    if (side.fingers) {
+      const d = fingers[S] = new Float32Array(3 * n0);
+      gaps(side.fingers.idx).forEach((v, j) => { for (let c = 0; c < 3; c++) d[3 * v + c] = side.fingers.d[3 * j + c] * 1e-5; });
+    }
+    for (const key of FINGER_KEYS) if (side[key]) digits[S][key] = side[key].map(({ at, axis, share, idx, w }) => {
+      const weight = new Float32Array(n0);
+      gaps(idx).forEach((v,i) => { weight[v] = w[i] * .001; });
+      return { at, axis, share, w:weight };
+    });
     names.forEach((name, k) => { bones[name] = { head: name + '____head', tail: name + '____tail', rotation_plane: name + '____plane', parent: k ? names[k - 1] : null }; });
     Object.assign(planes, side.planes);
     for (const [name, pts] of Object.entries(side.joints)) joints.set(name, Uint32Array.from(pts));
@@ -356,7 +424,7 @@ export function armRig(asset, n0, arm, faces) {
   const moved = new Uint8Array(n); for (const S of ['L', 'R']) for (const i of lists[S]) moved[i] = 1; for (const i of region) moved[i] = 1;
   for (const { loop, ring, ci } of caps) { for (const i of loop) moved[i] = 1; for (const i of ring) moved[i] = 1; moved[ci] = 1; }
   const all = []; for (let i = 0; i < n; i++) if (moved[i]) all.push(i);
-  return { n0, n, ghosts, bones, planes, joints, lists, caps, faces, moved: Uint32Array.from(all), shoulders, bodies: new WeakMap(),
+  return { n0, n, ghosts, bones, planes, joints, lists, fingers, ...digits, nails: { L: asset.L.nails, R: asset.R.nails }, caps, faces, moved: Uint32Array.from(all), shoulders, bodies: new WeakMap(),
     carry: bone => carried.get(bone), head: new Float64Array(3), frame: new Float64Array(9), entries: { L: armEntries('L', ZERO_ARM), R: armEntries('R', ZERO_ARM) },
     point(P, name, out) { const ids = joints.get(name); out[0] = out[1] = out[2] = 0; for (const i of ids) for (let k = 0; k < 3; k++) out[k] += P[3 * i + k] / ids.length; return out; } };
 }

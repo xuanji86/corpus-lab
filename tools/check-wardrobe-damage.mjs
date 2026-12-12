@@ -89,7 +89,7 @@ try {
   }
   const read=id=>evaluate('damageProbe.read('+JSON.stringify(id)+')');
   async function redress(id) {
-    await evaluate('document.querySelector("#lowerWear button[data-v='+id+']").click(); __lab.tick(2,1/120)');
+    await evaluate('document.querySelector(":is(#hoseChoices,#briefChoices,#beltChoices) button[data-v='+id+']").click(); __lab.tick(2,1/120)');
     // A pick on lace reads the texture's alpha and takes every point while it is still loading: wait for
     // it, or the target is chosen blind and the pointer can land in a hole once the texture has arrived.
     const loaded='(g=>g.asset.alphaMode!=="lace"||Boolean(g.mesh.material.map?.image?.width))(__lab.legwear.get('+JSON.stringify(id)+'))';

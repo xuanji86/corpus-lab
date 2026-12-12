@@ -275,6 +275,8 @@ onChange(what => {
 export function setTool(name) { cancelDrag(); tool = name; updateToolHint(); }
 // For the checks (debug.js): what the pointer holds now ('legwear', 'bra', 'skin', 'squeeze', 'arm', 'leg', 'view', 'pan') or null.
 export const dragKind = () => drag?.kind ?? null;
+let replay=false;
+export function replayCamera(on) { replay=on; if (on) { cancelDrag(); rings.clear(); } }
 
 // The skin, the garment and the displayed glove consume the same fixed-step pose.
 function poseGrip(dx, dy, dz, amount, moving = false) {
@@ -378,9 +380,9 @@ canvas.addEventListener('pointerdown', e => {
   pointers.set(e.pointerId, {clientX:e.clientX,clientY:e.clientY});
   if (pointers.size >= 2) { cancelDrag(); gesture = midpoint(); return; }
   view.setRay(e);
-  const p = e.button === 0 && !e.shiftKey && !e.altKey ? pick(tool !== 'pinch') : null;
+  const p = !replay && e.button === 0 && !e.shiftKey && !e.altKey ? pick(tool !== 'pinch') : null;
   const start = { x: e.clientX, y: e.clientY, t: performance.now() };
-  if (tool === 'pose') {
+  if (tool === 'pose' || replay) {
     // the joint of the limb pressed shows its rings (rings.js); a drag from here turns the view
     const hit = p?.kind === 'skin' ? p.hit : p?.under, arm = hit && armOf(hit), leg = hit && !arm ? legOf(hit) : null;
     if (hit) rings.select(arm ? 'arm' + arm.side : leg ? 'leg' + leg.side : null, bodyPoint(hit.point, new THREE.Vector3()));
@@ -482,6 +484,7 @@ export function hover() {
 // ---- keyboard ------------------------------------------------------------------
 function onKeys(e) {
   if (e.target !== canvas && e.target !== document.body) return;
+  if (replay && (e.code==='Space' || e.code==='KeyG')) return;
   if (e.code === 'KeyZ' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) { if (figure.canUndoTear()) { e.preventDefault(); figure.undoTear(); } return; }
   if (e.code === 'KeyG' && e.target === canvas && handHints[tool] && !e.metaKey && !e.ctrlKey && !e.altKey) {
     e.preventDefault();

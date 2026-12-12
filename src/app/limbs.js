@@ -5,8 +5,8 @@
 // where its rings are drawn: `at` (none: no rings) and their radius r (m). rings(a): each such joint's centre and, per
 // direction, the axis the angle turns about (body frame, as the limb is drawn at angles a).
 import { restOf, styleOf } from '../human.js';
-import { armRange, armBody, armEntries, poseArm } from '../pose.js';
-import { LEG_LIMITS, flexLimit, legFrames, legJoints } from '../legs.js';
+import { armRange, armBody, armEntries, poseArm, FINGER_KEYS } from '../pose.js';
+import { LEG_LIMITS, flexLimit, legFrames, legJoints, TOE_KEYS, FLAT_TOES } from '../legs.js';
 import * as figure from './figure.js';
 
 const STEP = 2; // degrees: an axis is read from the turn this much more of its angle makes
@@ -74,18 +74,19 @@ const armLimb = side => ({
   state: () => figure.armNow(side), drawn: () => figure.armDrawn(side), range: armRange, set: (key, v) => figure.setArmAngle(side, key, v), end: () => figure.endArmDrag(),
   joints: [{ name: '肩', at: 'shoulder', r: .1, dirs: [{ key: 'off', name: '抬起' }, { key: 'fwd', name: '前后' }, { key: 'roll', name: '旋转' }] },
     { name: '肘', at: 'elbow', r: .08, dirs: [{ key: 'bend', name: '弯曲' }] }, { name: '前臂', at: 'forearm', r: .07, dirs: [{ key: 'pronate', name: '旋转' }] },
-    { name: '腕', at: 'wrist', r: .06, dirs: [{ key: 'curl', name: '屈伸' }, { key: 'spread', name: '侧偏' }] }],
+    { name: '腕', at: 'wrist', r: .06, dirs: [{ key: 'curl', name: '屈伸' }, { key: 'spread', name: '侧偏' }] },
+    { name: '手指', dirs: FINGER_KEYS.map((key,i)=>({key,name:['拇指','食指','中指','无名指','小指'][i]})) }],
   rings(a) { return armRings(side, a, this.joints); },
 });
 // a leg's angle between its limits (src/legs.js), and no nearer than where the leg is: a stance may stand beyond one
-const legRange = (a, key) => { const [lo, hi] = LEG_LIMITS[key]; return [Math.min(lo, a[key]), Math.max(key === 'flex' ? flexLimit(a.knee) : hi, a[key])]; };
+const legRange = (a, key) => { const [lo, hi] = LEG_LIMITS[key]; return [Math.min(lo, a[key] ?? 0), Math.max(key === 'flex' ? flexLimit(a.knee) : hi, a[key] ?? 0)]; };
 const legLimb = side => ({
   label: side === 'L' ? '左腿' : '右腿', side,
-  state: () => figure.legNow(side), drawn: () => figure.legDrawn(side), range: legRange, set: (key, v) => figure.setLegAngle(side, key, v), end: () => figure.endLegDrag(),
+  state: () => ({ ...FLAT_TOES, ...figure.legNow(side) }), drawn: () => figure.legDrawn(side), range: legRange, set: (key, v) => figure.setLegAngle(side, key, v), end: () => figure.endLegDrag(),
   joints: [{ name: '髋', at: 'hip', r: .13, dirs: [{ key: 'flex', name: '前后' }, { key: 'abduct', name: '外展' }, { key: 'turn', name: '旋转' }] },
     { name: '膝', at: 'knee', r: .1, dirs: [{ key: 'knee', name: '弯曲' }] },
     { name: '踝', at: 'ankle', r: .08, dirs: [{ key: 'pitch', name: '屈伸' }, { key: 'out', name: '转向' }, { key: 'tilt', name: '内外翻' }] },
-    { name: '趾', dirs: [{ key: 'toes', name: '弯曲' }] }],
+    { name: '脚趾', dirs: [{ key: 'toes', name: '整体' }, ...TOE_KEYS.map((key,i)=>({key,name:['大趾','二趾','三趾','四趾','小趾'][i]}))] }],
   rings(a) { return legRings(side, a, this.joints); },
 });
 // ids: the limb's kind and side, as a drag names them ('arm' | 'leg', 'L' | 'R')

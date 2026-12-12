@@ -207,7 +207,7 @@ class SewnShell {
     }
     if(grip) {
       projectFingerPads(inner,grip.contacts);
-      grip.surfaceContact?.project(inner,null,null,.00135);
+      if(grip.surfaceContact?.project(inner,null,null,.00135)) projectFingerPads(inner,grip.contacts);
     }
     const ground=bra.floorY;
     if(bra.state!=='on')for(let v=0;v<t.length;v++){
@@ -628,6 +628,8 @@ export class BraView {
     if (grip?.surfaceContact) {
       grip.surfaceContact.project(mid, null, null, .00135);
       if (bra.state !== 'off') this.fitClothFaces(grip.surfaceContact, fingers);
+      // The facet pass moves shared corners. Clear the pads again before deriving the lining.
+      projectFingerPads(mid, fingers);
     }
     accumulateNormals(bra.seamOpen?this.openFaces:this.faces, null, mid, fn, this.allVerts);
     this.shell.update(this,grip);

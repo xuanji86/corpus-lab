@@ -176,7 +176,7 @@ try {
     if (dressed.bra.state !== 'on') failures.push(name + ': 「重新穿上」没有把文胸穿回 (' + dressed.bra.state + ')');
     for (const [id, g] of Object.entries(before.lower)) {
       if (g.state === 'worn' && !g.slip) continue;
-      await evaluate(`click('#lowerWear button[data-v="${id}"]'); __lab.tick(240, 1/120); 0`);
+      await evaluate(`click(':is(#hoseChoices,#briefChoices,#beltChoices) button[data-v="${id}"]'); __lab.tick(240, 1/120); 0`);
       const r = (await evaluate('keepProbe.snap()')).lower[id];
       if (r?.state !== 'worn' || r.tears || r.openSeams !== '-' || r.damageFaces || r.slip > .0005)
         failures.push(name + ': 点已选中的' + id + '没有把它复原: ' + JSON.stringify(r && { state: r.state, tears: r.tears, openSeams: r.openSeams, damageFaces: r.damageFaces, slip: r.slip }));

@@ -188,8 +188,8 @@ function setupSoundProbe() {
     },
     wear(id) {
       // put back loose briefs from an earlier run (choosing the worn item restores it), then dress this one
-      for (const [other, g] of l.legwear) if (g.state === 'detached' && g.mesh.visible) document.querySelector('#lowerWear button[data-v=' + other + ']').click();
-      document.querySelector('#lowerWear button[data-v=' + id + ']').click(); l.tick(2, DT);
+      for (const [other, g] of l.legwear) if (g.state === 'detached' && g.mesh.visible) document.querySelector(':is(#hoseChoices,#briefChoices,#beltChoices) button[data-v=' + other + ']').click();
+      document.querySelector(':is(#hoseChoices,#briefChoices,#beltChoices) button[data-v=' + id + ']').click(); l.tick(2, DT);
     },
     target(id, drop) {
       const g = l.legwear.get(id), P = g.pos, r = canvas.getBoundingClientRect(), v = new T.Vector3(), pt = new T.Vector3();

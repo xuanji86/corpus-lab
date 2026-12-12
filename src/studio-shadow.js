@@ -44,14 +44,15 @@ export function softboxShadow(light, material, { gap = .0015, slope = 3 } = {}) 
        float z = shadowCoord.z;
        vec2 slope = clamp(vShadowSlope, vec2(-1.5), vec2(1.5));
        float count = 0.0, sum = 0.0;
-       // Cheap point-sampled pass first: most of the frame sees no occluder at all.
+       // Both searches must cover the largest penumbra or the shadow ends abruptly mid-filter.
+       const float searchRadius = .038;
        for (int i = 0; i < 8; i++) {
-         vec2 off = discTap(i, 8.0) * .023;
+         vec2 off = discTap(i, 8.0) * searchRadius;
          count += step(${(gap * .15 / range).toFixed(6)}, z + dot(slope, off) - unpackRGBAToDepth(texture2D(shadowMap, uv + off)));
        }
        if (count > 0.0) { count = 0.0;
        for (int i = 0; i < 8; i++) {
-         vec2 off = discTap(i, 8.0) * .023;
+         vec2 off = discTap(i, 8.0) * searchRadius;
          vec4 sep = z + dot(slope, off) - depth4(shadowMap, shadowMapSize, uv + off, f);
          vec4 w = smoothstep(vec4(${near}), vec4(${far}), sep);
          sum += bilinear(w * sep, f); count += bilinear(w, f);
@@ -59,7 +60,7 @@ export function softboxShadow(light, material, { gap = .0015, slope = 3 } = {}) 
        shadow = 1.0;
        // No occluder anywhere in the search disc: fully lit, skip the filter.
        if (count > 0.0) {
-         float radius = clamp(${penumbra.toFixed(5)} * sum / count, 2.0 / shadowMapSize.x, .038);
+         float radius = clamp(${penumbra.toFixed(5)} * sum / count, 2.0 / shadowMapSize.x, searchRadius);
          shadow = 0.0;
          for (int i = 0; i < 12; i++) {
            vec2 off = discTap(i, 12.0) * radius;
