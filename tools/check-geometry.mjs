@@ -1,10 +1,15 @@
 // Run against the shipped body and UVs: node tools/check-geometry.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { accumulateNormals, prepareHuman, shape0 } from '../src/human.js';
-import { applyRows, catmullClark } from '../src/subdiv.js';
+import { applyRows, catmullClark, levelIndex } from '../src/subdiv.js';
 
-const H = prepareHuman(JSON.parse(readFileSync(new URL('../public/body.json', import.meta.url))));
+const original = readFileSync(new URL('../public/body.json', import.meta.url));
+const packed = readFileSync(new URL('../public/body.bin', import.meta.url));
+assert.ok(gunzipSync(packed).equals(original), 'Browser body differs from the source data. Run node tools/build-body.mjs to regenerate both assets.');
+console.log('Body download:', packed.length, 'bytes; decoded:', original.length);
+const H = prepareHuman(JSON.parse(original));
 const { render, S2, S3 } = H, full = catmullClark(S2.n, S2.faces, S2.uvs);
 const count = S3.n, index = render.index, directed = new Set();
 for (let k = 0; k < index.length; k += 3) {
@@ -28,6 +33,16 @@ for (let fi = 0; fi < S3.faces.length; fi++) {
   }
 }
 assert.equal(corner, index.length);
+for(const level of [H.S1,H.S2]){
+  const lod=levelIndex(level,H);
+  assert.ok(lod.length < index.length);
+  for(let i=0;i<lod.length;i++){
+    const f=Math.floor(i/6), c=[0,1,2,0,2,3][i%6], r=lod[i];
+    assert.equal(render.src[r],level.faces[f][c]);
+    for(let j=0;j<2;j++)assert.ok(Math.abs(render.uv[2*r+j]-level.uvs[f][c][j])<2e-7,'Reduced mesh UV seam changed');
+  }
+  console.log('Moving detail:',lod.length/3,'triangles');
+}
 assert.ok(index.length / 3 < full.faces.length, 'Keep third-level samples local to the deformable area.');
 
 const bySource = new Int32Array(S3.n).fill(-1);

@@ -9,7 +9,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { prepareHuman, applyBodyStyle, withArms, withStance } from '../src/human.js';
-import { posedArms } from '../src/pose.js';
+import { posedArms, HANGING, FINGER_KEYS, armRange } from '../src/pose.js';
+import { Reach } from '../src/reach.js';
 import { ARMS } from './body-pose.mjs';
 import { armReference, bodyStyleIds } from './build-body.mjs';
 
@@ -38,6 +39,34 @@ for (const [arms, def] of Object.entries(ARMS)) for (const [id, S] of Object.ent
   assert.ok(marks < TOLERANCE, `${arms} on ${id}: a joint marker is ${mm(marks)} mm from the build's`);
 }
 console.table(rows);
+
+// Measure the drawn hand, independent of the donor's joint maths. Rigidly rotating a fixed hand would
+// leave all fingertip separations unchanged. The nail beds must follow the new gesture without growing.
+for (const [id, S] of Object.entries(styles)) for (const [side, label] of [['L','left'], ['R','right']]) {
+  const U = withArms(S, 'up'), nails = rig.nails[side], tag = id + ' ' + side;
+  assert.equal(nails?.length, 5, tag + ': rebuild body.json with nail-bed landmarks');
+  const length = (H, i, j) => Math.hypot(...[0,1,2].map(c => H.base3[3*i+c] - H.base3[3*j+c]));
+  for (const [root, tip] of nails) {
+    const rest = length(S, root, tip);
+    assert.ok(rest > .006 && rest < .018 && Math.abs(length(U, root, tip) - rest) < .0003, tag + ': check the nail landmarks and finger weights');
+  }
+  const gap = (H, i) => length(H, nails[i][1], nails[i+1][1]);
+  assert.ok(gap(U, 0) > gap(S, 0) + .002 && gap(U, 3) > gap(S, 3) + .001, tag + ': thumb and little finger must open with the arm');
+  const lift = U.landmarks[label+'Shoulder'].position[1] - S.landmarks[label+'Shoulder'].position[1];
+  assert.ok(lift > .005 && lift < .015, tag + ': the collarbone must carry the raised shoulder');
+  for (const [index,key] of FINGER_KEYS.entries()) {
+    const hand = withArms(S, { [side]: { ...HANGING, [key]: armRange(HANGING,key)[1] } });
+    for (const [j,[,tip]] of nails.entries()) {
+      const motion = Math.hypot(...[0,1,2].map(c=>hand.base3[3*tip+c]-S.base3[3*tip+c]));
+      assert.ok(j===index ? motion>.005 : motion<.0001, tag+' '+key+': check the weights at fingertip '+(j+1)+' and rebuild body.json');
+    }
+  }
+  for (const [joint, move] of [['wrist','toWrist'], ['elbow','toElbow']]) {
+    const r = new Reach(rig, S, U, 0, side, S.armPoses.up[side], S.armPoses.vee[side]), start = r.joints()[joint];
+    r[move](start);
+    assert.ok(Math.hypot(...r.joints()[joint].map((x,c) => x - start[c])) < .0001, tag + ': solve the ' + joint + ' from the lifted shoulder');
+  }
+}
 
 // angles and names give the same body; posing one arm leaves the other as it hung
 for (const [id, S] of Object.entries(styles)) for (const stance of ['natural', 'sway']) {

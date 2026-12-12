@@ -73,13 +73,14 @@ scene.environment = fallback.texture; scene.environmentIntensity = TONE.environm
 new RGBELoader().load('./public/env/studio_small_09_1k.hdr', hdr => {
   hdr.mapping = THREE.EquirectangularReflectionMapping;
   scene.environment = pmrem.fromEquirectangular(hdr).texture;
-  scene.environmentRotation.y = 2.4;
+  scene.environmentRotation.y = lights[lighting].rotation;
   hdr.dispose(); fallback.dispose(); pmrem.dispose(); invalidate();
 }, undefined, () => pmrem.dispose());
 
 export const camera = new THREE.PerspectiveCamera(29, 1, .05, 15);
 scene.add(camera);
-scene.add(new THREE.HemisphereLight('#e9f3ef', '#586566', TONE.sky));
+const sky=new THREE.HemisphereLight('#e9f3ef', '#586566', TONE.sky);
+scene.add(sky);
 export const key = new THREE.DirectionalLight('#ffefd9', TONE.key);
 key.position.set(-.85, 1.25, .95); key.target.position.set(0, .18, 0); key.castShadow = true;
 key.shadow.mapSize.set(1024, 1024);
@@ -93,6 +94,63 @@ export const fill = new THREE.DirectionalLight('#e7ece8', TONE.fill); fill.posit
 export const floor = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.ShadowMaterial({ opacity:.18 }));
 softboxShadow(key, floor.material, { gap: .0008 });
 export const shadowCatcher = floor.material;
+// Tight indirect shadow under the actual contact patches. Unlike the
+// directional map, this stays beneath a foot as the key moves across it.
+const patches=Array.from({length:8},()=>new THREE.Vector4(0,0,0,0));
+const shadowCompile=shadowCatcher.onBeforeCompile;
+shadowCatcher.onBeforeCompile=function(shader,renderer){
+  shadowCompile.call(this,shader,renderer);
+  shader.uniforms.uPatch={value:patches};
+  shader.vertexShader='varying vec2 vGround;\n'+shader.vertexShader.replace('#include <project_vertex>',
+    '#include <project_vertex>\nvGround=(modelMatrix*vec4(transformed,1.)).xz;');
+  shader.fragmentShader='uniform vec4 uPatch[8]; varying vec2 vGround;\n'+shader.fragmentShader.replace('#include <tonemapping_fragment>',`
+    #if defined(USE_SHADOWMAP) && NUM_DIR_LIGHT_SHADOWS > 0
+      vec3 edge=abs(vDirectionalShadowCoord[0].xyz-.5);
+      gl_FragColor.a*=1.-smoothstep(.34,.493,max(max(edge.x,edge.y),edge.z));
+    #endif
+    float contact=0.;
+    for(int i=0;i<8;i++){
+      vec4 p=uPatch[i];
+      vec2 d=vGround-p.xy;
+      float weight=max(0.,1.-dot(d,d)*p.z);
+      contact+=p.w*weight*weight;
+    }
+    gl_FragColor.a+=min(.32,contact)*(1.-gl_FragColor.a);
+    #include <tonemapping_fragment>`);
+};
+const groundPoint=new THREE.Vector3();
+export function groundContacts(H,mesh) {
+  for(const p of patches)p.w=0;
+  if(!H.legRig || floor.material!==shadowCatcher)return;
+  const rig=H.legRig(), rest=H.natural??H, P=rest.base0;
+  const {start,list}=H.v3r;
+  for (const [index,side] of [[0,'L'],[3,'R']]) {
+    const front=rest.landmarks[side==='L'?'leftAnkle':'rightAnkle'].position[2]+.06;
+    const samples=H.support==='kneel'?rig[side].list:rig[side].sole;
+    for(let j=0;j<samples.length;j++){
+      const i=samples[j];
+      if(start[i]===start[i+1])continue;
+      const p=mesh.getVertexPosition(list[start[i]],groundPoint).applyMatrix4(body.matrixWorld);
+      const h=Math.max(0,p.y-H.floorY);
+      if(h>.065)continue;
+      const spot=patches[index+(rig[side].foot[i]<.5?2:P[3*i+2]>front?1:0)];
+      const weight=(1-h/.065)**3;
+      if(!spot.w)spot.set(0,0,0,0);
+      spot.x+=p.x*weight;spot.y+=p.z*weight;spot.z+=weight;spot.w=Math.max(spot.w,weight);
+    }
+  }
+  for(let i=0;i<6;i++){
+    const p=patches[i]; if(!p.w)continue;
+    p.x/=p.z;p.y/=p.z;p.z=1/(i%3===0?.083:.108)**2;p.w*=.20;
+  }
+  if(H.support==='sit') patches[6].set(stool.position.x,stool.position.z,1/.255**2,.25);
+  if(H.support==='lie') {
+    for(const [slot,y,r] of [[6,H.pelvisY,.31],[7,H.landmarks.leftShoulder.position[1]-.09,.36]]) {
+      const p=groundPoint.set(0,y,0).applyMatrix4(body.matrixWorld);
+      patches[slot].set(p.x,p.z,1/(r*r),.17);
+    }
+  }
+}
 export const inspectionFloor = new THREE.MeshStandardMaterial({ color:'#536766', roughness:.91, envMapIntensity:.22 });
 softboxShadow(key, inspectionFloor, { gap: .0008 });
 floor.rotation.x = -Math.PI / 2; floor.position.y = -.501; floor.receiveShadow = true; scene.add(floor);
@@ -113,7 +171,35 @@ gtao.updateGtaoMaterial({ radius: .026, distanceExponent: 2, thickness: .008, sc
 gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 5, rings: 2, samples: 12 });
 gtao.blendIntensity = .52;
 composer.addPass(gtao); gtao.enabled = WHOLE.ao;
-composer.addPass(new OutputPass());
+// Skin stores negative eye depth (metres) in the HDR buffer's otherwise unused
+// alpha. Diffuse before tone mapping, rejecting cloth and depth discontinuities.
+// Two rings share the same samples across the three colour profiles.
+const output=new OutputPass();
+export const diffusion={value:0};
+output.material.uniforms.uDiffusion=diffusion;
+output.material.uniforms.uProjection={value:new THREE.Vector2()};
+const sample='gl_FragColor = texture2D( tDiffuse, vUv );';
+if (!output.material.fragmentShader.includes(sample)) throw Error('OutputPass changed: update the HDR skin diffusion hook');
+output.material.fragmentShader=output.material.fragmentShader
+  .replace('uniform sampler2D tDiffuse;', 'uniform sampler2D tDiffuse; uniform vec2 uProjection; uniform float uDiffusion;')
+  .replace(sample, `
+    ${sample}
+    float z=-gl_FragColor.a;
+    if(z>0.05 && uDiffusion>0.0) {
+      vec3 sum=gl_FragColor.rgb, weight=vec3(1.0);
+      for(int i=0;i<8;i++) {
+        float a=float(i)*0.78539816;
+        bool nearTap=mod(float(i),2.)==0.;
+        vec2 d=vec2(cos(a),sin(a))*uProjection*(nearTap?0.00085:0.00235)/z;
+        vec4 q=texture2D(tDiffuse, vUv+d);
+        vec3 w=(nearTap?vec3(.32,.18,.10):vec3(.15,.037,.008))*(1.-smoothstep(.0015,.006,abs(z+q.a)));
+        sum+=w*q.rgb; weight+=w;
+      }
+      gl_FragColor.rgb=mix(gl_FragColor.rgb,sum/weight,uDiffusion);
+    }
+    gl_FragColor.a=1.0;
+  `);
+composer.addPass(output);
 
 export function render() { composer.render(); dirty = false; }
 // Draw at another quality from the next frame on: the whole picture by default, a QUALITY step, or ?bench's own.
@@ -139,19 +225,79 @@ export function fitStageTo(H) {
   }
 }
 
-let sideLit = false, under = 0;
-export function setSideLight(side) {
-  sideLit = side;
-  key.position.set(side ? -1.42 : -.85, key.target.position.y+(side ? .37 : 1.07), side ? .20 : .95);
-  rim.intensity = (side ? TONE.side : TONE).rim; placeFill(); renderer.shadowMap.needsUpdate = true; invalidate();
+let stool, bolster;
+export function headRest(H,neckY,gap) {
+  if (neckY==null || H.support!=='lie') { if (bolster) bolster.visible=false; return; }
+  if (!bolster) {
+    const profile=[[0,0],[.85,0],[.98,.15],[1,.48],[.97,.85],[.89,1],[.6,.99],[0,.96]];
+    bolster=new THREE.Mesh(new THREE.LatheGeometry(profile.map(p=>new THREE.Vector2(...p)),64),
+      new THREE.MeshStandardMaterial({color:'#557074',roughness:.88}));
+    bolster.castShadow=bolster.receiveShadow=true;
+    softboxShadow(key,bolster.material); surfaces.add(bolster);
+  }
+  bolster.visible=true;
+  bolster.scale.set(.195,Math.max(.008,gap+.002),.131);
+  bolster.userData.offset=H.centreZ-neckY-.103;
+  placeSeat(H,body.rotation.y);
 }
+export function placeSeat(H,yaw) {
+  if (bolster?.visible && H.support==='lie') {
+    const z=bolster.userData.offset;
+    bolster.rotation.y=yaw;
+    bolster.position.set(Math.sin(yaw)*z,H.floorY,Math.cos(yaw)*z);
+  }
+  if (H.support!=='sit') { if(stool) stool.visible=false; return; }
+  if (!stool) {
+    stool=new THREE.Group();
+    const part=(profile,color,metalness)=>{
+      const mesh=new THREE.Mesh(new THREE.LatheGeometry(profile.map(p=>new THREE.Vector2(...p)),64),
+        new THREE.MeshStandardMaterial({color,metalness,roughness:.58}));
+      mesh.castShadow=mesh.receiveShadow=true;
+      softboxShadow(key,mesh.material); stool.add(mesh);
+    };
+    part([[0,-.066],[.19,-.066],[.211,-.059],[.218,-.042],[.218,-.02],[.213,-.006],[.199,0],[0,0]],'#486269',.03);
+    stool.children[0].scale.x=.86;
+    part([[0,0],[.19,0],[.19,.035],[.055,.08],[.031,.14],[.031,.9],[.122,.96],[.122,1],[0,1]],'#647679',.64);
+    surfaces.add(stool);
+  }
+  stool.visible=true;
+  const dz=H.seatZ-.218;
+  stool.position.set(Math.sin(yaw)*dz,H.seatY,Math.cos(yaw)*dz);
+  const stem=stool.children[1], height=Math.max(.01,H.seatY-H.floorY-.06);
+  stem.scale.y=height; stem.position.y=-height-.06;
+}
+
+const lights = {
+  studio: {x:-.85,y:1.07,z:.95, tint:'#ffefd9', sky:'#e9f3ef', key:TONE.key, rim:TONE.rim, fill:TONE.fill, env:TONE.environment, rotation:2.4, ao:.52},
+  side: {x:-1.42,y:.37,z:.20, tint:'#ffefd9', sky:'#e9f3ef', key:TONE.key, rim:TONE.side.rim, fill:TONE.side.fill, env:TONE.environment, rotation:2.4, ao:.52},
+  window: {x:1.23,y:.72,z:.75, tint:'#fff5e8', sky:'#d6e8ff', key:1.78, rim:.68, fill:.42, env:.43, rotation:.62, ao:.42},
+  rim: {x:-.54,y:.52,z:1.24, tint:'#ffdcc1', sky:'#bbd1ef', key:1.02, rim:3.25, fill:.16, env:.19, rotation:3.6, ao:.65}
+};
+export let lighting='studio';
+let under=0;
+export function setSideLight(side) {
+  setLighting(side?'side':'studio');
+}
+export function setLighting(id) {
+  if (!Object.hasOwn(lights,id)) return;
+  lighting=id;
+  const p=lights[id];
+  key.position.set(p.x,key.target.position.y+p.y,p.z);
+  key.color.set(p.tint); key.intensity=p.key;
+  sky.color.set(p.sky); rim.intensity=p.rim;
+  scene.environmentRotation.y=p.rotation; scene.environmentIntensity=p.env;
+  shadowCatcher.opacity=id==='rim'?.26:.18;
+  gtao.blendIntensity=p.ao;
+  placeFill(); renderer.shadowMap.needsUpdate=true; invalidate(); notify('lighting');
+}
+export function setExposure(ev) { renderer.toneMappingExposure=TONE.exposure*2**ev; invalidate(); }
 // The soles face the floor, away from every light: as the camera goes under the floor (view.js) the fill turns,
 // smoothly, to come softly from below. amount: 0 above the floor to 1 well under it.
 const fillAbove = new THREE.Vector3(.85, .34, .85), fillBelow = new THREE.Vector3(.45, -1, .55);
 export function setUnderLight(amount) { if (amount !== under) { under = amount; placeFill(); invalidate(); } }
 function placeFill() {
   fill.position.lerpVectors(fillAbove, fillBelow, under);
-  fill.intensity = THREE.MathUtils.lerp((sideLit ? TONE.side : TONE).fill, TONE.under, under);
+  fill.intensity = THREE.MathUtils.lerp(lights[lighting].fill, TONE.under, under);
 }
 
 const stageSize = new THREE.Vector2(1, 1);
@@ -159,6 +305,8 @@ export function setStageSize(w, h) {
   renderer.setSize(w,h,false); composer.setSize(w,h);
   stageSize.set(w, h); sizeOcclusion();
   camera.aspect = w/h; camera.updateProjectionMatrix();
+  const halfFocal=.5*camera.projectionMatrix.elements[5];
+  output.material.uniforms.uProjection.value.set(halfFocal/camera.aspect,halfFocal);
 }
 // Occlusion is a low-frequency contact cue. Keep material and silhouette samples at full resolution.
 function sizeOcclusion() {

@@ -3,7 +3,8 @@
 // Reads the stage overlay layout (head, foot, hand hint) to frame the body in the unobstructed area
 // and writes the 5 cm scale mark.
 import * as THREE from 'three';
-import { canvas, stageEl, camera, scene, surfaces, floor, shadowCatcher, inspectionFloor, invalidate, notify, onChange, setStageSize, setUnderLight } from './stage.js';
+import { restOf } from '../human.js';
+import { renderer, canvas, stageEl, camera, scene, surfaces, floor, shadowCatcher, inspectionFloor, invalidate, notify, onChange, setStageSize, setUnderLight } from './stage.js';
 import * as figure from './figure.js';
 
 let framing = figure.H.fullBody ? 'full' : 'upper', lastHome = null;
@@ -31,6 +32,7 @@ export function repositionCamera() {
   const cp = Math.cos(orbit.pitch);
   camera.position.set(Math.sin(orbit.yaw) * cp, Math.sin(orbit.pitch), Math.cos(orbit.yaw) * cp).multiplyScalar(orbit.dist).add(orbit.target);
   camera.lookAt(orbit.target); camera.updateMatrixWorld();
+  if (figure.headVisible()) { figure.gaze(); renderer.shadowMap.needsUpdate=true; }
   // the fill follows the camera under the floor (stage.js): fully turned 0.4 orbit distances under it, so it turns as
   // gradually as the drag tilts the camera whether the orbit is close (the feet) or wide (the whole body)
   setUnderLight(THREE.MathUtils.smoothstep((figure.H.floorY - camera.position.y) / orbit.dist, 0, .4));
@@ -40,6 +42,7 @@ export function repositionCamera() {
 }
 function frameHome() {
   const H = figure.H;
+  if (H.support || figure.headVisible() && framing!=='lower') return aimHome(orbit.yaw);
   const tan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   if (framing==='upper' || !H.fullBody) {
     return { y:camera.aspect<.7 ? .155 : .188, distance:Math.max(1.42,Math.max(.49,H.bounds.max[0]-H.bounds.min[0])/(2*tan*camera.aspect)) };
@@ -65,6 +68,7 @@ const marks = H => { const L = H.landmarks; return { ankle: Math.max(L.leftAnkle
 const floorAt = (H, x) => H.placed ? H.floorY - (Math.sin(H.roll) * x + H.poseLift) / Math.cos(H.roll) : H.floorY;
 const feetOf = H => { const m = marks(H); return (x, y) => y < m.ankle + .03; };
 const AIMS = {
+  portrait: {pick:()=>()=>false, yaw:.15,pitch:.04},
   feet: { pick: feetOf, yaw: .5, pitch: .4 },
   'feet-side': { pick: feetOf, yaw: Math.PI / 2, pitch: .2 },
   heel: { pick: H => { const m = marks(H); return (x, y, z) => y < m.ankle + .1 && z < m.heel + .02; }, yaw: Math.PI, pitch: .05 },
@@ -78,7 +82,9 @@ export const ANGLES = { lower: { knee: 'knee' }, feet: { front: 'feet', home: 'f
 let aimed = null, aimYaw = 0;
 // The orbit target and distance that fit the aim's points into the area the overlays leave, at camera turn yaw.
 function aimHome(yaw) {
-  const H = figure.H, P = H.base0, inside = AIMS[aimed].pick(H), tan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const H = figure.H, P = H.base0, rest=H.support?restOf(H):H, R=rest.base0;
+  const inside = aimed ? AIMS[aimed].pick(rest) : (x,y)=>framing==='full'||(framing==='upper'?y>rest.pelvisY:y<rest.pelvisY+.12);
+  const tan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
   // the camera frame in the body's own frame (the camera turns with the body)
   const turn = yaw - figure.motion.yaw, cp = Math.cos(orbit.pitch);
   const o = new THREE.Vector3(Math.sin(turn) * cp, Math.sin(orbit.pitch), Math.cos(turn) * cp), x = new THREE.Vector3().crossVectors(camera.up, o).normalize(), y = new THREE.Vector3().crossVectors(o, x);
@@ -86,30 +92,45 @@ function aimHome(yaw) {
   const head = stageEl.querySelector('.stage-head').getBoundingClientRect(), foot = stageEl.querySelector('.stage-foot').getBoundingClientRect();
   // clear of the view buttons too: a row under the head, or two columns down the sides of a phone
   const nav = stageEl.querySelector('.camera').getBoundingClientRect();
-  const high = 1 - 2 * Math.min(.4 * h, Math.max(15, head.bottom - box.top + 8, nav.bottom - box.top + 8)) / h, low = -1 + 2 * Math.min(.35 * h, Math.max(30, box.bottom - foot.top + 16)) / h;
-  const half = (high - low) / 2, width = .9 * camera.aspect, lo = [Infinity, Infinity], hi = [-Infinity, -Infinity], p = new THREE.Vector3(), picked = [];
+  const betweenColumns=nav.height>100 && (!aimed && framing!=='lower' || aimed==='portrait');
+  const navBottom = betweenColumns ? head.bottom : nav.bottom;
+  const high = 1 - 2 * Math.min(.4 * h, Math.max(head.bottom,navBottom)-box.top+8) / h, low = -1 + 2 * Math.min(.35 * h, Math.max(30, box.bottom - foot.top + 16)) / h;
+  const half = (high - low) / 2, width = (betweenColumns && aimed==='portrait'?.68:.9) * camera.aspect;
+  const lo = [Infinity, Infinity], hi = [-Infinity, -Infinity], p = new THREE.Vector3(), picked = [];
   let depth = 0;
   // as drawn: the S-shaped stance turns the figure by roll about the floor point under the origin and moves it
   const c = Math.cos(H.roll ?? 0), s = Math.sin(H.roll ?? 0), F = H.floorY, drawn = i => H.placed ? p.set(c * P[i] - s * (P[i + 1] - F) + H.poseShift, s * P[i] + c * (P[i + 1] - F) + F + H.poseLift, P[i + 2] + (H.poseShiftZ ?? 0)) : p.fromArray(P, i);
-  for (let i = 0; i < P.length; i += 3) if (inside(P[i], P[i + 1], P[i + 2])) {
-    picked.push(i); drawn(i); const a = p.dot(x), b = p.dot(y);
+  const skinPoint = !H.support ? drawn : H.support==='lie' ?
+    i=>p.set(P[i],H.lift+P[i+2],H.centreZ-P[i+1]) : i=>p.set(P[i],H.lift+P[i+1],P[i+2]);
+  const corners=[];
+  if (figure.headVisible() && (aimed==='portrait'||!aimed && framing!=='lower')) {
+    const {min,max}=figure.headBounds();
+    for(const a of [min.x,max.x]) for(const b of [min.y,max.y]) for(const c of [min.z,max.z])
+      corners.push(new THREE.Vector3(a,b,c).applyAxisAngle(camera.up,-figure.motion.yaw));
+  }
+  const point=i=>i<0?p.copy(corners[-1-i]):skinPoint(i);
+  for(let k=0;k<corners.length;k++) picked.push(-1-k);
+  for (let i = 0; i < P.length; i += 3) if (inside(R[i], R[i + 1], R[i + 2])) picked.push(i);
+  for (const i of picked) {
+    point(i); const a = p.dot(x), b = p.dot(y);
     lo[0] = Math.min(lo[0], a); hi[0] = Math.max(hi[0], a); lo[1] = Math.min(lo[1], b); hi[1] = Math.max(hi[1], b); depth += p.dot(o);
   }
   const centre = x.clone().multiplyScalar((lo[0] + hi[0]) / 2).addScaledVector(y, (lo[1] + hi[1]) / 2).addScaledVector(o, depth / picked.length);
   let distance = 0;
   for (const i of picked) {
-    drawn(i).sub(centre); const near = p.dot(o);
+    point(i).sub(centre); const near = p.dot(o);
     distance = Math.max(distance, near + Math.abs(p.dot(x)) / (tan * width), near + Math.abs(p.dot(y)) / (tan * half));
   }
   distance *= 1.04;
   const target = centre.addScaledVector(y, -(high + low) / 2 * distance * tan).applyAxisAngle(camera.up, figure.motion.yaw);
-  return { target, distance };
+  return { target, distance, y:target.y };
 }
 function aimAt(name) {
   if (followingCloth) { floor.material=shadowCatcher; scene.add(floor); followingCloth=false; autoFrameCloth=false; }
   const yaw = figure.holdTurn();
   aimed = name;
   aimYaw = orbit.yaw = yaw + AIMS[name].yaw; orbit.pitch = AIMS[name].pitch;
+  if (figure.H.support==='lie' && name==='portrait') orbit.pitch=1.38;
   notify('framing'); camera.userData.framing = framing;
   reaim(false); figure.wakeSoft();
 }
@@ -127,7 +148,7 @@ function leaveAim() { aimed = null; }
 // it still does from below.
 const UNDER = -1.5;
 export function minViewPitch() { return followingCloth ? .3 : UNDER; }
-function maxViewPitch() { return followingCloth ? 1.4 : aimed ? 1.2 : .58; }
+function maxViewPitch() { return followingCloth ? 1.4 : figure.H.support==='lie' ? 1.5 : aimed ? 1.2 : .58; }
 function minDistance() { return followingCloth ? .34 : aimed ? .12 : .42; }
 function zoomLimit() {
   return Math.max(2.7,(lastHome?.distance??1.42)*1.5,figure.H.bounds.height*3.2);
@@ -139,7 +160,9 @@ export function refreshBodyFraming() {
   followingCloth=false; autoFrameCloth=false;
   notify('framing');
   lastHome=frameHome(); camera.userData.framing=framing;
-  orbit.target.set(0,lastHome.y,0); orbit.dist=lastHome.distance;
+  if (lastHome.target) orbit.target.copy(lastHome.target);
+  else orbit.target.set(0,lastHome.y,0);
+  orbit.dist=lastHome.distance;
   repositionCamera();
 }
 // After the upper body was rebuilt: keep the current view (only refresh the home distance) or reframe it.
@@ -147,16 +170,18 @@ export function reframeAfterRefit(keepView) {
   if(aimed) reaim(keepView);
   else if(keepView){lastHome=frameHome();repositionCamera();}else refreshBodyFraming();
 }
+const homePitch=()=>figure.H.support==='lie' ? (camera.aspect<.75 ? 1.33 : .86) : figure.H.support ? .18 : .035;
 export function setFraming(name) {
   if (!['full','upper','lower','feet'].includes(name)) return;
   framing=figure.H.fullBody ? name : 'upper';
-  orbit.pitch=.035;
+  orbit.pitch=homePitch();
   if (framing==='feet') leaveAim();
   refreshBodyFraming();
 }
 // name: 'home', 'front', 'side', 'back', 'detail', or one of the framing's own (ANGLES: 'knee'; on the feet
 // 'heel', 'toes', 'sole', and front, side, back and detail turned into the feet's)
 export function preset(name) {
+  if (name==='portrait' && figure.headVisible()) { framing='upper'; aimAt(name); return; }
   const own = ANGLES[framing]?.[name];
   if (own) { aimAt(own); return; }
   leaveAim();
@@ -164,16 +189,25 @@ export function preset(name) {
   const lowerDetail=name==='detail' && framing==='lower';
   if(!lowerDetail) {
     orbit.yaw=yaw+(name==='side'?Math.PI/2:name==='back'?Math.PI:name==='front'?0:.24);
-    orbit.pitch=.035;
+    if (name==='home' && figure.H.support) orbit.yaw=yaw+(figure.H.support==='lie' ? (camera.aspect<.75 ? .29 : 1.18) : .72);
+    orbit.pitch=homePitch();
   }
   if(name==='detail' && !lowerDetail) framing='upper';
   refreshBodyFraming();
-  if(name==='detail') { orbit.dist=lowerDetail?.73:orbit.dist*.55;orbit.target.y=lowerDetail?figure.H.pelvisY-.06:.28; }
+  if(name==='detail' && !figure.H.support && !figure.headVisible()) { orbit.dist=lowerDetail?.73:orbit.dist*.55;orbit.target.y=lowerDetail?figure.H.pelvisY-.06:.28; }
   figure.wakeSoft();
   repositionCamera();
 }
 // Putting a garment back on ends the garment inspection. A reshaped lower body keeps the view.
-onChange(what => { if (what === 'redress' && followingCloth) preset('home'); if (what === 'reshaped') reframeAfterRefit(!followingCloth); });
+onChange(what => {
+  if (what==='portrait' && !followingCloth) {
+    if (aimed==='portrait' && figure.headVisible()) reaim(false);
+    else if (!aimed || aimed==='portrait') refreshBodyFraming();
+  }
+  if (what === 'posture') { framing='full'; preset('home'); }
+  if (what === 'redress' && followingCloth) preset('home');
+  if (what === 'reshaped') reframeAfterRefit(!followingCloth);
+});
 
 // ---- orbit, zoom -------------------------------------------------------------
 // Values a drag on empty space starts from.
@@ -259,11 +293,13 @@ export function resize() {
   const w=stageEl.clientWidth, h=stageEl.clientHeight;
   if (!w || !h) return;
   const zoom=lastHome ? orbit.dist/lastHome.distance : 1, offsetY=lastHome ? orbit.target.y-lastHome.y : 0;
+  const oldTarget=lastHome?.target;
   setStageSize(w, h);
   if (aimed) { reaim(true); return; }
   lastHome=frameHome(); camera.userData.framing=framing;
   if (!followingCloth) {
-    orbit.target.y=lastHome.y+offsetY;
+    if (oldTarget && lastHome.target) orbit.target.sub(oldTarget).add(lastHome.target);
+    else orbit.target.y=lastHome.y+offsetY;
     orbit.dist=THREE.MathUtils.clamp(lastHome.distance*zoom,minDistance(),zoomLimit());
   }
   repositionCamera();

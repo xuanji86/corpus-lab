@@ -15,7 +15,8 @@
 // The two legs are knitted from one pattern (the same texture coordinates), so the mask is two patterns wide:
 // the leg on -x in its left half, the leg on +x in its right half. Which leg a point of the knit is on is read in
 // the natural stance (aKnitSide, Legwear.fineWornX): in another stance a thigh can reach across the middle.
-import {BufferAttribute,DataTexture,LinearFilter,RGBAFormat,UnsignedByteType,Vector3,Triangle} from '../public/vendor/three-r170/three.module.min.js';
+import {BufferAttribute,BufferGeometry,DataTexture,DoubleSide,LinearFilter,Matrix4,Mesh,MeshStandardMaterial,RGBAFormat,UnsignedByteType,Vector3,Triangle} from '../public/vendor/three-r170/three.module.min.js';
+import {surfaceGrid,nearestOn} from './surface.js';
 
 // metres: across the opening's and the ladder's field, across the band's field
 const SPAN=.012,BAND=.006;
@@ -91,9 +92,129 @@ function runFrame(layer,c,n,S) {
 }
 const blank=()=>{const t=new DataTexture(new Uint8Array(4),1,1,RGBAFormat,UnsignedByteType);t.needsUpdate=true;return t;};
 
+// The freed knit keeps its drawn tessellation. A UV seam has several render
+// vertices but only one particle. Each edge resists stretch and its opposite
+// corners weakly resist folding, as in the larger detached panels.
+const GAP=.00065, REACH=.009, CELL=.009;
+const cell=(x,y,z)=>(x*4096+y)*4096+z;
+class Scrap {
+  constructor(mesh,vertices,particles,dir,denier) {
+    this.mesh=mesh;this.vertices=vertices;this.pos=particles;
+    const edges=new Map(),opposite=new Map(),n=particles.length;
+    this.links=particles.map((_,i)=>new Set([i]));
+    for(let j=0;j<vertices.length;j+=3)for(let k=0;k<3;k++){
+      const a=vertices[j+k],b=vertices[j+(k+1)%3],c=vertices[j+(k+2)%3],key=Math.min(a,b)*n+Math.max(a,b);
+      if(edges.has(key)){
+        const d=edges.get(key).other;
+        opposite.set(key,{a:c,b:d,length:particles[c].distanceTo(particles[d]),stiff:.055+.05*denier/150});
+      }else{
+        edges.set(key,{a,b,other:c,length:particles[a].distanceTo(particles[b]),stiff:.81});
+        this.links[a].add(b);this.links[b].add(a);
+      }
+    }
+    this.constraints=[...edges.values(),...opposite.values()];
+    const centre=mesh.position;
+    // The torn edge leaves the skin before the far edge.
+    this.prev=particles.map(p=>p.clone().addScaledVector(dir,-Math.max(.04,.32+5*(p.y-centre.y))/120));
+    this.frame=new Matrix4();this.inverse=new Matrix4();this.quiet=0;this.down=false;
+    this.last=particles.map(p=>p.clone());
+    this.next=new Int32Array(n);this.bins=new Map();
+    this.normal=new Vector3();this.delta=new Vector3();this.point=new Vector3();this.hit=new Float64Array(5);
+  }
+  // Non-neighbour point/triangle contact. A folded point stays on the side
+  // from which it approached, with its correction shared by the three corners.
+  separate() {
+    const {vertices:I,pos:P,prev:Q,next,bins,links,normal,point,delta}=this;
+    bins.clear();
+    for(let i=0;i<P.length;i++){
+      const p=P[i],k=cell(Math.floor(p.x/CELL),Math.floor(p.y/CELL),Math.floor(p.z/CELL));
+      next[i]=bins.get(k)??-1;bins.set(k,i);
+    }
+    const tri=new Triangle(),pad=2*GAP;
+    for(let k=0;k<I.length;k+=3){
+      const a=I[k],b=I[k+1],c=I[k+2],A=P[a],B=P[b],C=P[c];
+      const x0=Math.floor((Math.min(A.x,B.x,C.x)-pad)/CELL),x1=Math.floor((Math.max(A.x,B.x,C.x)+pad)/CELL);
+      const y0=Math.floor((Math.min(A.y,B.y,C.y)-pad)/CELL),y1=Math.floor((Math.max(A.y,B.y,C.y)+pad)/CELL);
+      const z0=Math.floor((Math.min(A.z,B.z,C.z)-pad)/CELL),z1=Math.floor((Math.max(A.z,B.z,C.z)+pad)/CELL);
+      tri.a=A;tri.b=B;tri.c=C;
+      for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++)for(let z=z0;z<=z1;z++)for(let i=bins.get(cell(x,y,z))??-1;i>=0;i=next[i]){
+        if(links[i].has(a)||links[i].has(b)||links[i].has(c))continue;
+        const p=P[i];tri.closestPointToPoint(p,point);
+        if(p.distanceToSquared(point)>=pad*pad||!tri.getBarycoord(point,delta))continue;
+        tri.getNormal(normal);
+        if(normal.dot(Q[i])<normal.dot(Q[a]))normal.negate();
+        const lift=(pad-normal.dot(p)+normal.dot(point))/(1+delta.lengthSq());
+        p.addScaledVector(normal,lift);A.addScaledVector(normal,-lift*delta.x);B.addScaledVector(normal,-lift*delta.y);C.addScaledVector(normal,-lift*delta.z);
+      }
+    }
+  }
+  // Only bin the body patch that can meet this scrap. The first n1 vertices
+  // of the fine skin are its smoothed level-1 vertices, including live leg offsets.
+  contactPatch(layer) {
+    const {H,skin,warp}=layer,at=this.point.copy(this.mesh.position).applyMatrix4(this.inverse);
+    if(this.grid&&this.H===H&&this.warp===warp&&at.distanceToSquared(this.centre)<.025**2&&this.radius>=this.mesh.geometry.boundingSphere.radius)return;
+    this.H=H;this.warp=warp;this.centre=at.clone();this.radius=this.mesh.geometry.boundingSphere.radius+.008;
+    const R=this.radius+.025+2*REACH,points=this.body??=new Float32Array(3*H.n1);
+    points.set(skin.subarray(0,points.length));
+    if(warp)for(let i=0;i<H.n1;i++)if(warp.mask[i]){
+      const j=3*i;points[j]=warp.R3[j];points[j+1]=warp.R3[j+1];points[j+2]=warp.R3[j+2];
+    }
+    this.grid=surfaceGrid(points,H.faces1,v=>Math.abs(points[3*v]-at.x)<R&&Math.abs(points[3*v+1]-at.y)<R&&Math.abs(points[3*v+2]-at.z)<R,REACH);
+  }
+  step(layer,dt) {
+    const {mesh,pos:P,prev:Q,last,frame,inverse,hit,point,normal,delta}=this;
+    if(this.down&&this.H===layer.H&&this.warp===layer.warp&&frame.equals(layer.mesh.matrixWorld))return false;
+    frame.copy(layer.mesh.matrixWorld);inverse.copy(frame).invert();this.contactPatch(layer);
+    const floor=layer.H.floorY+GAP,loss=Math.exp(-4*dt);
+    for(let i=0;i<P.length;i++){
+      last[i].copy(P[i]);delta.subVectors(P[i],Q[i]).multiplyScalar(loss);Q[i].copy(P[i]);
+      P[i].add(delta);P[i].y-=9.81*dt*dt;
+    }
+    let moving=0,touch=false;
+    for(let pass=0;pass<5;pass++){
+      for(const {a,b,length,stiff} of this.constraints){
+        delta.subVectors(P[b],P[a]);const d=delta.length();if(d<1e-9)continue;
+        const k=.5*stiff*(d-length)/d;
+        P[a].addScaledVector(delta,k);P[b].addScaledVector(delta,-k);
+      }
+      if(pass===4)this.separate();
+      if(pass<3)continue;
+      for(let i=0;i<P.length;i++){
+        const p=P[i],q=Q[i];
+        // Sample long steps through the local skin patch too. A fast-moving
+        // particle otherwise crosses the shell between the two end positions.
+        const steps=pass===3?Math.max(1,Math.ceil(p.distanceTo(last[i])/REACH)):1;
+        for(let k=1;k<=steps;k++){
+          point.lerpVectors(last[i],p,k/steps).applyMatrix4(inverse);
+          if(!nearestOn(this.grid,point.x,point.y,point.z,REACH,hit,true)||hit[1]>=GAP)continue;
+          normal.fromArray(hit,2).transformDirection(frame);
+          const remaining=delta.subVectors(p,last[i]).dot(normal)*(1-k/steps);
+          p.addScaledVector(normal,Math.max(0,GAP-hit[1]-remaining));
+          delta.subVectors(p,q);q.copy(p).addScaledVector(delta,-.85).addScaledVector(normal,.85*delta.dot(normal));touch=true;
+          break;
+        }
+        if(p.y<floor){
+          p.y=q.y=floor;q.x=p.x+.28*(q.x-p.x);q.z=p.z+.28*(q.z-p.z);touch=true;
+        }
+        if(pass===4)moving+=p.distanceToSquared(last[i]);
+      }
+    }
+    // Q contains friction impulses. Sleep on actual RMS motion of the knit.
+    this.quiet=touch&&moving<P.length*.00007**2?this.quiet+dt:0;this.down=this.quiet>.08;
+    mesh.position.set(0,0,0);for(const p of P)mesh.position.add(p);mesh.position.divideScalar(P.length);
+    const g=mesh.geometry,a=g.attributes.position;
+    for(let i=0;i<a.count;i++){
+      const p=P[this.vertices[i]];a.setXYZ(i,p.x-mesh.position.x,p.y-mesh.position.y,p.z-mesh.position.z);
+    }
+    a.needsUpdate=true;g.computeVertexNormals();g.computeBoundingSphere();
+    return true;
+  }
+}
+
 export class StockingRuns {
   constructor(layer) {
     this.items=[];this.current=null;this.aim=new Vector3();this.mask={value:blank()};this.knit={value:null};
+    this.pieces=new Set();
     // The knit's own frame: the stocking as first fitted. Runs stay put in it when the stocking is refitted to
     // another body (Legwear.refit), so their holes and ladders keep their faces and yarn.
     this.rest=new BufferAttribute(new Float32Array(3*layer.src.length),3);this.worn=layer.worn.slice();
@@ -102,6 +223,7 @@ export class StockingRuns {
     this.side=new BufferAttribute(new Float32Array(layer.src.length),1);layer.mesh.geometry.setAttribute('aKnitSide',this.side);
     // per vertex of the knit (a drawn vertex's is layer.src): within FRAY of an opening; of a piece that came away
     this.broken=new Uint8Array(layer.finePos.length/3);this.gone=new Uint8Array(this.broken.length);
+    this.released=new Float32Array(layer.asset.n);
   }
   // Each drawn vertex's leg, once the layer has measured its sides (after this is constructed).
   sides(layer) {
@@ -145,8 +267,6 @@ export class StockingRuns {
   // of the leg (LOOSE), comes away with the frayed loops round it: its vertices are marked gone, its texels become
   // opening. A piece that still goes round the leg (a band, the foot) stays on. Returns what restore() needs, null
   // when nothing came away.
-  // lazy: the cloth and its pressure on the skin keep the lost piece (only the drawn knit and the pick lose it), and it
-  // vanishes at once; drop its coarse faces and let a scrap of it fall when that shows.
   detach(layer,fresh) {
     const n=this.rest.count,P=this.rest.array,I=layer.wholeIndex,src=layer.src,S=this.sides(layer),broken=this.broken,gone=this.gone,N=broken.length,p=new Vector3(),m={};
     for(const r of fresh)for(let i=0;i<n;i++)if(!broken[src[i]]&&measure(r,p.fromBufferAttribute(this.rest,i),S[i],m)&&m.hole<FRAY)broken[src[i]]=1;
@@ -204,14 +324,52 @@ export class StockingRuns {
       }
     }
     this.mask.value.needsUpdate=true;
-    return {gone:before,at,was};
+    return {gone:before,at,was,piece:this.drop(layer,lost)};
+  }
+  // Only triangles wholly in the piece come away. They begin at the currently
+  // drawn surface and move in world space, independent of subsequent poses.
+  drop(layer,lost) {
+    const I=layer.wholeIndex,src=layer.src,attr=layer.mesh.geometry.attributes,P=[],uv=[],v=new Vector3();
+    const ids=new Map(),particles=[],vertices=[];
+    layer.mesh.updateWorldMatrix(true,false);
+    for(let k=0;k<I.length;k+=3){
+      if(!lost[src[I[k]]]||!lost[src[I[k+1]]]||!lost[src[I[k+2]]])continue;
+      for(let q=k;q<k+3;q++){
+        const i=I[q];v.fromBufferAttribute(attr.position,i).applyMatrix4(layer.mesh.matrixWorld);
+        if(!ids.has(src[i])){ids.set(src[i],particles.length);particles.push(v.clone());}
+        vertices.push(ids.get(src[i]));
+        P.push(v.x,v.y,v.z);uv.push(attr.uv.getX(i),attr.uv.getY(i));
+      }
+    }
+    if(!P.length)return null;
+    const g=new BufferGeometry();
+    g.setAttribute('position',new BufferAttribute(new Float32Array(P),3));
+    g.setAttribute('uv',new BufferAttribute(new Float32Array(uv),2));
+    g.computeVertexNormals();g.computeBoundingSphere();
+    const m=layer.mesh.material,mesh=new Mesh(g,new MeshStandardMaterial({
+      color:m.color,map:m.map,roughness:m.roughness,transparent:true,side:DoubleSide,depthWrite:false
+    }));
+    mesh.position.copy(g.boundingSphere.center);g.center();
+    let scene=layer.mesh;while(scene.parent)scene=scene.parent;
+    scene.add(mesh);
+    const piece=new Scrap(mesh,vertices,particles,layer.dir.clone().transformDirection(layer.mesh.matrixWorld),layer.denier);
+    this.pieces.add(piece);return piece;
+  }
+  fall(layer,dt) {
+    let moving=false;
+    for(const piece of this.pieces)if(piece.step(layer,dt))moving=true;
+    return moving;
+  }
+  removePiece(piece) {
+    if(!this.pieces.delete(piece))return;
+    piece.mesh.removeFromParent();piece.mesh.geometry.dispose();piece.mesh.material.dispose();
   }
   // Take back what open() returned (the latest one still standing): the run as it was, the mask's texels as they were.
   restore(step) {
     if(step.made)this.items.pop();else Object.assign(step.run,step.before);
     this.current=null;
     const t=step.texels,data=this.mask.value.image.data;
-    if(step.loose){const {gone,at,was}=step.loose;this.gone=gone;for(let i=0;i<at.length;i++){data[at[i]]=was[2*i];data[at[i]+2]=was[2*i+1];}}
+    if(step.loose){const {gone,at,was,piece}=step.loose;this.removePiece(piece);this.gone.set(gone);for(let i=0;i<at.length;i++){data[at[i]]=was[2*i];data[at[i]+2]=was[2*i+1];}}
     for(let y=0;y<t.height;y++)data.set(t.data.subarray(4*y*t.width,4*(y+1)*t.width),4*((t.y+y)*WIDE+t.x));
     this.mask.value.needsUpdate=true;
     // the loops the standing runs fray, again: the run taken back had its share
@@ -257,8 +415,8 @@ export class StockingRuns {
     this.mask.value.needsUpdate=true;
     return {x:half+left,y:low,width,height,data:kept};
   }
-  reset(){this.items.length=0;this.current=null;this.broken.fill(0);this.gone.fill(0);this.stale=false;if(this.mask.value.image.width>1){this.mask.value.dispose();this.mask.value=blank();}}
-  dispose(){this.mask.value.dispose();}
+  reset(){for(const piece of this.pieces)this.removePiece(piece);this.items.length=0;this.current=null;this.broken.fill(0);this.gone.fill(0);this.stale=false;if(this.mask.value.image.width>1){this.mask.value.dispose();this.mask.value=blank();}}
+  dispose(){for(const piece of this.pieces)this.removePiece(piece);this.mask.value.dispose();}
   // Whether the hit lies in an opening, off the yarns left across it.
   containsHole(hit) {
     const image=this.mask.value.image;if(image.width<2 || !hit.uv)return false;
@@ -268,7 +426,8 @@ export class StockingRuns {
   }
   reindex(layer) {
     const g=layer.mesh.geometry,original=layer.wholeIndex,index=g.index.array,rim=g.attributes.aRun;
-    rim.array.fill(0);
+    layer.tented=[];layer.drawSlot=null;
+    rim.array.fill(0);this.released.fill(0);
     if(!this.items.length){index.set(original);g.setDrawRange(0,original.length);}
     else {
       // Remove triangles wholly in the opening. Leave narrow strips at the
@@ -279,6 +438,16 @@ export class StockingRuns {
         const inside=new Uint8Array(n),band=new Float32Array(n);
         for(let i=0;i<n;i++){
           if(!measure(r,p.fromBufferAttribute(this.rest,i),S[i],m))continue;
+          if(m.hole<FRAY)this.broken[src[i]]=1;
+          // The holes and ladders already have material-space distances.
+          // Feed the loss of yarn back into the control mesh on this same side.
+          const v=src[i];
+          if(v<this.released.length){
+            const uv=g.attributes.uv;
+            const d=Math.min(m.hole,ladder(r,uv.getX(i),uv.getY(i)));
+            const loss=1-ease(Math.min(1,Math.max(0,d/.009)));
+            if(loss>this.released[v])this.released[v]=loss;
+          }
           inside[i]=Number(m.hole< -.0032);band[i]=m.band;
           if(Math.abs(m.hole)<.29*r.rx)rim.array[i]=1;
         }
@@ -289,12 +458,28 @@ export class StockingRuns {
           if(high< -.004 || low>.004)removed[k/3]=1;
         }
       }
-      let dst=0;
-      for(let k=0;k<original.length;k+=3)if(!removed[k/3]){
+      // A pinched quad may flip its diagonal (Legwear.tent). After holes are
+      // removed its first triangle has moved; half quads cannot be flipped.
+      const slots=layer.drawSlot=new Int32Array(layer.slot.length).fill(-1);
+      let dst=0,face=0;
+      for(let k=0;k<original.length;k+=3){
+        if(k===layer.slot[face]){
+          if(!removed[k/3]&&!removed[k/3+1])slots[face]=dst;
+          face++;
+        }
+        if(removed[k/3])continue;
         index[dst++]=original[k];index[dst++]=original[k+1];index[dst++]=original[k+2];
       }
       g.setDrawRange(0,dst);
     }
+    // Floats still carry load across a run. The released lengthwise threads
+    // carry much less. Recompute from surviving runs on undo and redress.
+    for(const e of layer.edges){
+      const loss=Math.max(this.released[e.a],this.released[e.b]);
+      e.retained=1-loss*(e.knit ? .25+.5*(e.knit-.82)/.32 : .5);
+    }
+    this.stale=false;
+    g.index.clearUpdateRanges();g.index.addUpdateRange(0,index.length);
     g.index.needsUpdate=rim.needsUpdate=true;
   }
   // Into a material drawn with the pattern's uv (vMapUv). The loops per unit of pattern are the hosiery material's

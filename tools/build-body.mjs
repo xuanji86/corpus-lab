@@ -4,11 +4,12 @@
 // arms and hands kept and lowered to the sides. Breast modifiers are kept as sparse morph targets.
 import fs from 'node:fs'; import path from 'node:path'; import url from 'node:url';
 import { execFileSync } from 'node:child_process'; import os from 'node:os';
+import { gzipSync } from 'node:zlib';
 import { graftPelvis } from './build-pelvis.mjs';
 import { loadRig, poseVertices, restPose, pressOut, mirror as mirrorEntry, STANCES, ARMS, armPose, armOf } from './body-pose.mjs';
 import { intrusion } from './pose-metrics.mjs';
 import { catmullClark, applyRows } from '../src/subdiv.js';
-import { neighbours, mushRegion, mushSetup, mushRest, mush, ARM_BONES, ghostRest, flattenLoop, closeCap } from '../src/pose.js';
+import { neighbours, mushRegion, mushSetup, mushRest, mush, ARM_BONES, ghostRest, flattenLoop, closeCap, openHand } from '../src/pose.js';
 import { Triangle, Vector3 } from '../public/vendor/three-r170/three.module.min.js';
 const here = path.dirname(url.fileURLToPath(import.meta.url)), MH = path.join(here, 'makehuman');
 const SCALE = .1; // decimetres -> metres
@@ -874,6 +875,23 @@ function mushShoulders(R,Q) {
   S.region.forEach((v,k)=>{for(let c=0;c<3;c++)out[3*v+c]=M[3*k+c];});
   return out;
 }
+// Open a resting hand with MakeHuman's fifteen finger joints. One sparse target (as for the other local
+// shape controls) rides the hand on every build, so the wrist solver need not pose those joints at every probe.
+const fingerTargets={};
+function openFingers(side) {
+  if(fingerTargets[side])return fingerTargets[side];
+  // Thumb to little finger: curl at the three joints, then spread. The thumb root lies in the palm.
+  const turns=[[0,-4,-3,-1],[-3,-6,-3,2],[-2,-5,-2,1],[-1,-2,-1,0],[2,4,2,-2]];
+  const pose=turns.flatMap(([a,b,c,spread],i)=>[
+    ...[a,b,c].map((curl,j)=>({bone:`finger${i+1}-${j+1}.L`,curl})),{bone:`finger${i+1}-1.L`,spread}]);
+  const q=V.map(p=>p.slice()), target=new Map();
+  poseVertices(q,rig,side==='L'?pose:pose.map(mirrorEntry));
+  for(const source of remap.keys()){
+    const delta=q[source].map((x,c)=>x-V[source][c]);
+    if(delta.some(Boolean))target.set(source,delta);
+  }
+  return fingerTargets[side]=target;
+}
 // One arm pose of the table as the build itself poses it (tools/check-arm-rig.mjs holds the page's poses to it): the
 // style's donor posed with the pose's entries (body-pose.mjs: armPose), packed, its shoulders smoothed (metres), and the
 // joint markers. The donor's neck cut is posed as body.json has it, flattened (as the page poses it): posing the ragged
@@ -882,6 +900,11 @@ export function armReference(id,def) {
   const profile=profiles[id], N=bodyPositions(id), n=N.length/3, pts=adult(profile), rest=pack(pts,morph(profile)), donorOf=new Map();
   for(const [source,i] of remap)donorOf.set(i,source);
   for(const {loop} of capRecipes)for(const v of loop)pts[donorOf.get(v)]=rest[v].slice();
+  for(const side of ['L','R']){
+    const angles=armOf(def,side);if(!angles)continue;
+    const w=openHand(angles);
+    for(const [i,d] of openFingers(side))for(let c=0;c<3;c++)pts[i][c]+=w*d[c];
+  }
   poseVertices(pts,rig,armPose(def));
   const Q=pack(pts,morph(profile));
   const pos=mushShoulders(N,Float64Array.from({length:3*n},(_,o)=>Q[Math.floor(o/3)][o%3]*SCALE));
@@ -1037,7 +1060,33 @@ function armRigAsset() {
       const list=[...shares[b]].map(([p,w])=>[p,Math.round(w*1e6)]).filter(([,w])=>w).sort((x,y)=>x[0]-y[0]);
       weights[b.slice(0,-2)]={idx:list.map(([p],k)=>k?p-list[k-1][0]:p),w:list.map(([,w])=>w)};
     }
-    sides[S]={weights,joints,planes};
+    const fingers={idx:[],d:[]};let previous=0;
+    for(const [source,delta] of openFingers(S)){
+      const v=remap.get(source),d=delta.map(x=>Math.round(x*SCALE*1e5));
+      if(d.some(Boolean)){fingers.idx.push(v-previous);fingers.d.push(...d);previous=v;}
+    }
+    // hm08 landmarks on the nail beds (root and free edge): the tips are also the hand-pose test probes.
+    const nails=(S==='L'?[[9341,9442],[8599,8737],[8791,8790],[8983,9121],[9196,9313]]:
+      [[2673,2774],[1931,2069],[2123,2122],[2315,2453],[2528,2645]]).map(pair=>pair.map(i=>remap.get(i)));
+    sides[S]={weights,joints,planes,fingers,nails};
+    // The same palm axes as poseEntry's curl. Store only skin weights, without the helper cubes
+    // that would otherwise have to be carried through every inverse kinematics probe.
+    const pt=name=>new Vector3(...joint(V,name)).multiplyScalar(SCALE);
+    const [index,little,wrist]=planes['wrist.'+S+'____plane'].map(pt);
+    const normal=little.sub(index).cross(wrist.clone().sub(index)).normalize().multiplyScalar(S==='L'?1:-1);
+    for(let k=1;k<=5;k++){
+      const shares=k===1?[0,.25,.75]:k===3?[.52,.22,.26]:[.29,.45,.26], key='finger'+k;
+      sides[S][key]=[3,2,1].filter(j=>shares[j-1]).map(j=>{
+        const bone=key+'-'+j+'.'+S, start=pt(bone+'____head'), tangent=pt(bone+'____tail').sub(start);
+        const at=start.sub(wrist).toArray(),axis=normal.clone().cross(tangent).normalize().toArray();
+        const idx=[], w=[], carried=rig.carry(bone);let last=0;
+        for(const [source,i] of remap){
+          const weight=Math.round(1000*carried[source]); if(!weight)continue;
+          idx.push(i-last);last=i;w.push(weight);
+        }
+        return {at,axis,share:shares[j-1],idx,w};
+      });
+    }
   }
   // every ghost a joint uses is numbered by now: the weights above reached them
   return {...sides,ghosts,caps:capRecipes.map(({loop,ring,ci})=>({loop,ring,ci}))};
@@ -1099,6 +1148,23 @@ function legRigAsset() {
     });
     const turns=kept(even(thigh)), across=kept(even(aside));
     sides[S]={thigh:packed(turns),aside:packed(across.map((x,i)=>x-turns[i])),shin:packed(kept(carried('lowerleg01.'+S))),foot:packed(kept(carried('foot.'+S))),toes:packed(kept(toes))};
+    // Interphalangeal joints ride the foot's collective toe bend. The rigid cores on either
+    // side of a joint allow measuring the actual turn back off the mesh (legFrames).
+    const ankle=joint(V,'foot.'+S+'____head');
+    for(let k=1;k<=5;k++){
+      // The helper cubes sit near the top of the toes. Centre the hinge between the sole
+      // and the nail side, spreading the bend over the length of the middle segment.
+      const key='toe'+k, w=new Float64Array(n), carry=rig.carry(key+'-2.'+S), half=k===5?.0035:.007;
+      const seam=[];
+      for(const [source,i] of remap){
+        const weight=smoothstep(.20,.88,carry[source]);
+        if(weight>.15 && weight<.85)seam.push(i);
+      }
+      const y=seam.map(i=>rest[3*i+1]), z=seam.reduce((a,i)=>a+rest[3*i+2],0)/seam.length;
+      const at=[joint(V,key+'-2.'+S+'____head')[0]*SCALE,(Math.min(...y)+Math.max(...y))*.5,z].map((x,c)=>x-ankle[c]*SCALE);
+      for(const [source,i] of remap)if(carry[source]>.2)w[i]=Math.min(1,Math.max(0,(rest[3*i+2]-z+half)/(2*half)));
+      sides[S][key]={...packed(kept(w)),at};
+    }
   }
   return sides;
 }
@@ -1114,6 +1180,8 @@ const file = path.join(here, '..', 'public', 'body.json');
   for (const [k, v] of h) { const [a, b] = k.split('>'); if (v > 1 || !h.has(b + '>' + a)) throw new Error('mesh is not a consistently oriented closed surface at edge ' + k); }
 }
 export { rig, profiles, out as bodyAsset, styleFiles, pack, reaction as pullReaction, fields as pullFields, stanceField, stanceAsset, armRigAsset, legRigAsset };
+// Reuse exactly the cut produced here when building the optional head.
+export const headSource = { faces:F, uvs:FT, remap, cap:capRecipes[0] };
 // Importing this module (for bodyPositions) builds everything in memory but writes nothing.
 if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(import.meta.url)) {
   // The stances and the arm poses (body-pose.mjs: STANCES, ARMS, in the page's order): body.json carries each one's support, labels and
@@ -1158,9 +1226,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === url.fileURLToPath(impor
     })]))};
   }
   // Serve the old complete file until its replacement is ready. Publish the index last.
-  for (const [dest,data] of [...styleFiles,[file,out]]) {
+  const bodyText=JSON.stringify(out);
+  for (const [dest,data] of [...styleFiles.map(([p,j])=>[p,JSON.stringify(j)]),[file,bodyText],[file.replace(/\.json$/,'.bin'),gzipSync(bodyText,{level:9})]]) {
     const tmp=dest+'.tmp-'+process.pid;
-    try { fs.writeFileSync(tmp,JSON.stringify(data)); fs.renameSync(tmp,dest); }
+    try { fs.writeFileSync(tmp,data); fs.renameSync(tmp,dest); }
     finally { fs.rmSync(tmp,{force:true}); }
   }
   const bb = [0, 1, 2].map(k => [Math.min(...P.map(p => p[k])) * SCALE, Math.max(...P.map(p => p[k])) * SCALE].map(x => x.toFixed(3)));

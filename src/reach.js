@@ -5,7 +5,7 @@
 //   const reach = new Reach(rig, style, drawn, side, start)   // a drag's start: the arm at angles `start`
 //   reach.toWrist(point) / reach.toElbow(point)              // the angles of this step (reach.state), as near the point
 //                                                             // as the limits and the body allow
-import { JOINT_LIMITS, ARM_KEYS, armEntries, poseArm, armBody, limitArm, withinLimits } from './pose.js';
+import { JOINT_LIMITS, ARM_KEYS, FINGER_KEYS, armEntries, poseArm, armBody, limitArm, withinLimits } from './pose.js';
 export { withinLimits };
 import { surfaceGrid, nearestOn } from './surface.js';
 import { restOf, styleOf, armAnglesOf } from './human.js';
@@ -14,7 +14,7 @@ const deg = Math.PI / 180, OUT = 1e4, smooth =t => { t = Math.min(1, Math.max(0,
 // lazy: the forearm, the hand, the elbow and the lower two thirds of the upper arm keep GAP off the body's level-0 cage (the
 // trunk, the legs and the other arm, as they stand when the drag starts; the breasts at rest: an arm does not push them)
 // where they start further off, and never come nearer where they start nearer. Held back there, the wrist slides along
-// the body if moving off it gets it nearer the pointer, else stops. Every second such vertex is tried.
+// the body if moving off it gets it nearer the pointer, else stops. Every second such vertex plus every fingertip is tried.
 export const GAP = .007;
 // lazy: a joint moves at most STEP in one step (a pointer step of a frame); a faster pointer is followed over a few steps
 export const STEP = .02;
@@ -41,12 +41,12 @@ export class Reach {
     this.J = { shoulder: 'upperarm01.' + side + '____head', elbow: 'lowerarm01.' + side + '____head', wrist: 'wrist.' + side + '____head' };
     const S = this.joint(R, 'shoulder'), E = this.joint(R, 'elbow'), axis = sub(E, S), la = norm(axis);
     // the probes: vertices wholly on this arm, below the upper third of the upper arm
-    const probes = [];
+    const probes = [], tips = FINGER_KEYS.map(key => rig[side][key]?.[0].w).filter(Boolean);
     for (let i = 0, k = 0; i < rig.n0; i++) {
       if (!(up[i] >= .9) || s * R[3 * i] <= 0) continue;
       const along = ((R[3 * i] - S[0]) * axis[0] + (R[3 * i + 1] - S[1]) * axis[1] + (R[3 * i + 2] - S[2]) * axis[2]) / (la * la);
       if (fore[i] < .5 && along < 1 / 3) continue;
-      if (k++ % 2) continue;
+      if (k++ % 2 && !tips.some(w => w[i] > .6)) continue;
       probes.push(i);
     }
     this.probes = Uint32Array.from(probes); this.probeList = Uint32Array.from([...joints, ...probes]);
@@ -65,7 +65,7 @@ export class Reach {
     this.table = table; this.upperLength = la;
     this.normals = new Float64Array(3 * probes.length);
     this.pose(start, this.probeList); this.gap0 = this.distances(new Float64Array(probes.length)); this.gap = new Float64Array(probes.length);
-    this.elbowAt = this.joint(this.Q, 'elbow'); this.wristAt = this.joint(this.Q, 'wrist'); this.swivel = null;
+    this.readJoints(); this.swivel = null;
   }
   // a joint's position in P, in this side's frame (the right arm's mirrored onto the left)
   joint(P, which) { const p = this.rig.point(P, this.J[which] ?? which, new Float64Array(3)); p[0] *= this.s; return p; }
@@ -103,7 +103,14 @@ export class Reach {
   // STEP cut it short; this.held: whether the body held it back (this.push then says how).
   advance(a) {
     const at = t => Object.fromEntries(ARM_KEYS.map(k => [k, this.state[k] + t * (a[k] - this.state[k])]));
-    const move = b => { this.pose(b, this.jointList); return Math.max(dist(this.joint(this.Q, 'elbow'), this.elbowAt), dist(this.joint(this.Q, 'wrist'), this.wristAt)); };
+    const move = b => {
+      this.pose(b, this.jointList);
+      // Even with a fixed wrist, rotation sweeps a fingertip through a sizeable arc.
+      let bend = 0;
+      for (const key of FINGER_KEYS) bend = Math.max(bend, Math.abs((b[key] ?? 0) - (this.state[key] ?? 0)));
+      return Math.max(.12 * deg * bend, dist(this.joint(this.Q, 'elbow'), this.elbowAt), dist(this.joint(this.Q, 'wrist'), this.wristAt),
+        .16 * deg * Math.abs(b.curl - this.state.curl), .08 * deg * Math.abs(b.pronate - this.state.pronate));
+    };
     let m = move(a);
     this.capped = m > STEP;
     // the joints do not move in proportion to the angles (an arm that swings round at a limit of its roll passes further
@@ -157,10 +164,16 @@ export class Reach {
   }
   // the start angles, swung out from the shoulder to `off`
   swung(off) { return limitArm({ ...this.start, off }, 'off'); }
+  // During a leg drag the requested arm posture stays the same. Keep those probes apart from the
+  // trial poses so testing the thigh and flank doesn't have to pose each arm four times per step.
+  probesAt(a) {
+    if (a === this.start && this.parked) return this.parked;
+    this.pose(a, this.probeList);
+    return this.Q;
+  }
   // the grid of those of `faces` within NEAR + more of where the probes are at angles a
   around(P, faces, a, more) {
-    this.pose(a, this.probeList);
-    const { Q, probes, drop } = this, r = NEAR + more, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    const Q = this.probesAt(a), { probes, drop } = this, r = NEAR + more, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (let k = 0; k < probes.length; k++) for (let o = 3 * probes[k], c = 0; c < 3; c++) { const x = Q[o + c] - (c === 1 ? drop : 0); if (x < lo[c]) lo[c] = x; if (x > hi[c]) hi[c] = x; }
     const by = f => { for (let c = 0; c < 3; c++) { let l = Infinity, h = -Infinity; for (let q = 0; q < f.length; q++) { const x = P[3 * f[q] + c]; if (x < l) l = x; if (x > h) h = x; } if (l > hi[c] + r || h < lo[c] - r) return false; } return true; };
     return surfaceGrid(P, faces.filter(by), all, NEAR);
@@ -170,9 +183,10 @@ export class Reach {
   // through the surface has one that reads it). Infinity when none is near. this.worst: that probe. first: stop at the
   // first probe with none left; only: that probe alone.
   slack(a, first = false, only = -1) {
-    const { Q, probes, grid, hit, drop, gap0 } = this;
-    if (only < 0) this.pose(a, this.probeList);
-    else { const one = this.one ??= Uint32Array.from([...this.jointList, 0]); one[one.length - 1] = probes[only]; this.pose(a, one); }
+    const { probes, grid, hit, drop, gap0 } = this;
+    if (!grid.tris.length) return Infinity;
+    const Q = only < 0 ? this.probesAt(a) : this.Q;
+    if (only >= 0) { const one = this.one ??= Uint32Array.from([...this.jointList, 0]); one[one.length - 1] = probes[only]; this.pose(a, one); }
     let least = Infinity; this.worst = -1;
     for (let k = only < 0 ? 0 : only, n = only < 0 ? probes.length : only + 1; k < n; k++) {
       const o = 3 * probes[k];
@@ -182,7 +196,13 @@ export class Reach {
     }
     return least;
   }
-  settle(a) { this.state = a; this.pose(a, this.jointList); this.elbowAt = this.joint(this.Q, 'elbow'); this.wristAt = this.joint(this.Q, 'wrist'); return a; }
+  // Raising the arm carries the shoulder with the collarbone. Solve from its accepted position, never
+  // from the last trial pose (a rejected wrist solution also overwrites Q).
+  readJoints() {
+    this.shoulderAt = this.joint(this.Q, 'shoulder');
+    this.elbowAt = this.joint(this.Q, 'elbow'); this.wristAt = this.joint(this.Q, 'wrist');
+  }
+  settle(a) { this.state = a; this.pose(a, this.jointList); this.readJoints(); return a; }
   // the wrist relaxed for the upper arm at a.off and the elbow at a.bend, from the start (inside the limits: the curl gives
   // way to the wrist's spread, which only the user sets)
   relax(a) {
@@ -198,7 +218,7 @@ export class Reach {
   // Held back by the body, the wrist slides along it instead: toward the point moved off the body as far as kept it back,
   // whichever comes nearer the point.
   toWrist(point) {
-    const S = this.joint(this.R, 'shoulder'), t = [this.s * point[0], point[1] + this.drop, point[2]], from = this.state;
+    const S = this.shoulderAt, t = [this.s * point[0], point[1] + this.drop, point[2]], from = this.state;
     const best = this.wristAngles(S, t); if (!best) return this.state;
     const first = this.advance(best), push = this.held && this.push;
     if (!push) return first;
@@ -249,7 +269,7 @@ export class Reach {
   }
   // The elbow toward point t: the upper arm turns to it about the shoulder; the bend and the roll are kept.
   toElbow(point) {
-    const S = this.joint(this.R, 'shoulder'), t = [this.s * point[0], point[1] + this.drop, point[2]], u = sub(t, S), l = norm(u);
+    const S = this.shoulderAt, t = [this.s * point[0], point[1] + this.drop, point[2]], u = sub(t, S), l = norm(u);
     if (l < 1e-6) return this.state;
     // (the upper arm turns about its own line as far as the limits make it at the new height: a shoulder turns out as it rises)
     return this.advance(limitArm(this.relax(Reach.aim({ ...this.state }, scale(u, 1 / l)))));
@@ -287,6 +307,7 @@ export function armsAside(stood, base0, arms) {
       for (let v = 0; v < stood.n0; v++) { const y = X.base0[3 * v + 1]; if (X.arm0[v] < .05 && s * X.base0[3 * v] > 0 && y > from && y < to) beside[v] = 1; }
       const reach = new Reach(rig, style, stood, X.legDrop ?? 0, S, limitArm(armAnglesOf(stood, arms, S)), stood.armPoses.vee.L), box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
       for (const v of reach.probes) for (let c = 0; c < 3; c++) { const x = reach.Q[3 * v + c] - (c === 1 ? reach.drop : 0); box[c] = Math.min(box[c], x - NEAR); box[c + 3] = Math.max(box[c + 3], x + NEAR); }
+      reach.parked = reach.Q.slice();
       Y[S] = { reach, list, faces: rig.faces.filter(f => f.every(v => mask[v])), flank: rig.faces.filter(f => f.every(v => beside[v])), box, off: null, flankOff: null };
     }
     asides.set(stood, Y);

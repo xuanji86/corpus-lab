@@ -130,3 +130,21 @@ export function applyRows(S, inp, out, s = 3, list) {
   }
   return out;
 }
+
+// Lower levels retain vertex numbers. Select the matching corner at each UV seam
+// to keep the same live positions, normals and texture coordinates.
+export function levelIndex({faces,uvs},{v3r:{start,list},render:{uv}}) {
+  const index=new Uint32Array(6*faces.length);
+  for(let i=0;i<faces.length;i++){
+    const f=faces[i], o=6*i;
+    for(let k=0;k<4;k++){
+      const v=f[k], point=uvs[i][k];
+      let j=start[v];
+      while(j<start[v+1] && (Math.abs(uv[2*list[j]]-point[0])>2e-7 || Math.abs(uv[2*list[j]+1]-point[1])>2e-7)) j++;
+      if(j===start[v+1]) throw Error('Missing UV corner on lower detail mesh. Check the subdivision mapping.');
+      index[o+(k===3?5:k)]=list[j];
+    }
+    index[o+3]=index[o]; index[o+4]=index[o+2];
+  }
+  return index;
+}

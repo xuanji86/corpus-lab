@@ -2,12 +2,15 @@
 // to the figure / view / input / stage operations. Reflects state back through syncUI and the change notifications.
 import { US_CUPS } from '../cup-size.js';
 import { bodyBands, CUPS, LEG_PRESETS } from '../human.js';
+import { HOSE_CUTS } from '../hosiery-cuts.js';
 import { LIMBS } from './limbs.js';
 import * as rings from './rings.js';
 import { setSideLight, onChange } from './stage.js';
 import * as figure from './figure.js';
 import * as view from './view.js';
 import * as input from './input.js';
+import { changePosture } from './transition.js';
+import { installStudio } from './studio.js';
 import { setSound, isOn } from './sound.js';
 
 const { params, lowerSelection, lowerDyes } = figure;
@@ -24,7 +27,7 @@ const clothCamera = $('clothCamera');
 const fitMessage={loose:'下围偏松，后围自然垂落。',open:'后扣或系带未合拢。','cannot-pull-over':'这件上衣的下围无法套过当前胸廓。'};
 onChange(what => {
   switch (what) {
-    case 'reposed': syncUI(false); break; // an arm or a leg let go: no arm or stance chip is its pose
+    case 'posture': case 'reposed': syncUI(false); break; // an arm or a leg let go: no arm or stance chip is its pose
     case 'redress': clothCamera.hidden = true; break;
     case 'dressed': {
       const fitStatus=$('braFitStatus');
@@ -48,6 +51,7 @@ onChange(what => {
       clothCamera.setAttribute('aria-pressed', true);
       for (const button of document.querySelectorAll('[data-frame]')) button.setAttribute('aria-pressed', false);
       break;
+    case 'portrait': syncHead(); break;
     case 'rendered': $('loading').hidden = true; break;
   }
 });
@@ -68,9 +72,11 @@ function updateSizing() {
 }
 export function syncUI(sliders = true) {
   updateSizing();
-  for (const [group,value] of [['bodyStyles',figure.H.styleId],['stances',params.legPose?null:params.stance],['arms',params.arms],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
+  for (const [group,value] of [['bodyStyles',figure.H.styleId],['stances',params.support||params.legPose?null:params.stance],['supports',params.support],['arms',params.arms],['bands',String(params.band)],['briefChoices',lowerSelection.briefs||'none'],['hoseChoices',lowerSelection.hosiery||'none'],['hosePattern',figure.hoseLook.pattern],['hoseToe',figure.hoseLook.toe],['hoseWelt',figure.hoseLook.welt],['beltChoices',lowerSelection.belt||'none'],['briefColors',lowerDyes.get(lowerSelection.briefs)??'print'],['hoseColors',lowerDyes.get(lowerSelection.hosiery)??'print']]) {
     for (const b of document.querySelectorAll('#'+group+' [data-v]')) b.setAttribute('aria-pressed',b.dataset.v===value);
   }
+  $('bounce').disabled=!!params.support; $('supportHint').hidden=!params.support;
+  $('weltLabel').hidden = $('hoseWelt').hidden = !!HOSE_CUTS[lowerSelection.hosiery]?.tights;
   for (const b of document.querySelectorAll('#garments .chip')) b.setAttribute('aria-pressed', b.dataset.v === params.garment);
   for (const b of document.querySelectorAll('#shapes .chip')) b.setAttribute('aria-pressed', b.dataset.v === params.shape);
   for (const b of document.querySelectorAll('#cups .chip')) b.setAttribute('aria-pressed', Math.abs(CUPS[b.dataset.v] - params.size) < .02);
@@ -117,11 +123,34 @@ function swatches(el, colors, key, custom = true) {
   }
   if (custom) {
     const w = document.createElement('label'); w.className = 'sw custom'; w.title = '自定义';
-    const i = document.createElement('input'); i.type = 'color'; i.setAttribute('aria-label', key === 'skin' ? '自定义肤色' : '自定义乳晕颜色'); i.value = params[key]; i.oninput = () => setColor(key, i.value);
+    const i = document.createElement('input'); i.type = 'color'; i.setAttribute('aria-label', key === 'skin' ? '自定义肤色' : key === 'hosiery' ? '自定义丝袜颜色' : '自定义乳晕颜色'); i.value = params[key] ?? '#22252a'; i.oninput = () => setColor(key, i.value);
     w.append(i); el.append(w);
   }
 }
 function setColor(key, c) { figure.setColor(key, c); syncUI(); }
+function syncHead() {
+  $('studioSkin').checked=figure.look.studio;
+  $('gaze').checked=figure.look.follow;
+  $('showHead').checked=figure.look.head;
+  $('headOptions').hidden=!figure.headVisible();
+  for (const id of ['hair','expression']) for(const b of $(id).children)
+    b.setAttribute('aria-pressed',b.dataset.v===figure.look[id]);
+  const status=$('headStatus');
+  status.hidden=!figure.look.head || figure.headVisible();
+  status.textContent='穿好上衣和短裤，切回表面模式即可显示头部。';
+}
+$('showHead').onchange=async e=>{
+  const box=e.target, status=$('headStatus');
+  box.disabled=true; status.hidden=false; status.textContent='正在载入头部模型…';
+  try { await figure.setLook('head',box.checked); syncHead(); }
+  catch(error) { console.error(error); syncHead(); status.hidden=false; status.textContent='头部载入失败，请重新开启再试。'; }
+  finally { box.disabled=false; }
+};
+chips($('hair'),{short:'短发',bob:'齐颈',bun:'盘发',none:'无发'},k=>{figure.setLook('hair',k);syncHead();});
+chips($('expression'),{neutral:'自然',smile:'微笑',blink:'闭眼'},k=>{figure.setLook('expression',k);syncHead();});
+$('portrait').onclick=()=>view.preset('portrait');
+$('gaze').onchange=e=>figure.setLook('follow',e.target.checked);
+$('studioSkin').onchange=e=>figure.setLook('studio',e.target.checked);
 
 // ---- body ------------------------------------------------------------------------
 let styleRequest = 0;
@@ -142,11 +171,24 @@ async function switchBody(id) {
   }
 }
 chips($('bodyStyles'), Object.fromEntries(Object.entries(figure.H.bodyStyles).map(([id,s])=>[id,s.label])), switchBody);
-chips($('stances'), Object.fromEntries(figure.stanceIds.map(id => [id, id === 'natural' ? '自然' : figure.rawBody.stances[id].label])), k => figure.setStance(k));
+chips($('stances'), Object.fromEntries(figure.stanceIds.map(id => [id, id === 'natural' ? '自然' : figure.rawBody.stances[id].label])), k => params.support ? changePosture(figure.setStance,k) : figure.setStance(k));
+chips($('supports'), {sit:'坐姿',kneel:'跪姿',lie:'仰卧'}, k=>changePosture(figure.setSupport,k));
 chips($('arms'), Object.fromEntries(figure.armIds.map(id => [id, id === 'down' ? '垂手' : figure.rawBody.armPoses[id].label])), k => figure.setArms(k));
 chips($('legPresets'), LEG_NAMES, k => figure.setLegs(LEG_PRESETS[k]));
 for (const input of document.querySelectorAll('#panel input[type=range][data-leg]')) {
-  input.oninput = () => { figure.setLegs({ [input.dataset.leg]: +input.value }); syncUI(false); };
+  let pointer=null;
+  input.onpointerdown = e => {
+    if (e.button!==0 || !e.isPrimary) return;
+    pointer=e.pointerId; input.setPointerCapture(pointer);
+  };
+  input.oninput = () => {
+    if(pointer===null)figure.setLegs({[input.dataset.leg]:+input.value});
+    else figure.previewLegs(input.dataset.leg,+input.value);
+    syncUI(false);
+  };
+  input.onlostpointercapture = input.onpointercancel = input.onblur = () => {
+    if (pointer!==null) { pointer=null; figure.finishPreview(); }
+  };
 }
 
 // ---- a limb's angles: limb → joint → direction (limbs.js) ----
@@ -205,27 +247,45 @@ chips(bodyBandGroup,Object.fromEntries(allowed.map(n=>[n,String(n)])),value=>{
 chips($('braBands'),Object.fromEntries(bands.map(n=>[n,String(n)])),value=>figure.setBraBand(Number(value)));
 
 // ---- lower wear ------------------------------------------------------------------
-for (const [kind, group] of [['briefs','briefChoices'],['hosiery','hoseChoices'],['belt','beltChoices']]) {
+for (const [kind, group] of [['briefs','briefChoices'],['belt','beltChoices']]) {
   const choices = { none:'无' };
   for (const a of Object.values(figure.H.lowerGarments)) if (a.category===kind) choices[a.id]=a.label;
   chips($(group),choices,id=>figure.chooseLower(kind,id));
 }
 swatches($('briefColors'),['print','#23494d','#192432','#642e49','#d3b49c'],'briefs',false);
-swatches($('hoseColors'),['print','#22252a','#463324','#6e4a45','#304259','#cfb595'],'hosiery',false);
-chips($('hosePattern'),{none:'素面',small:'小网',medium:'中网',large:'大网',lace:'蕾丝'},k=>figure.setHoseLook('pattern',k));
 const denier=$('hoseDenier'), gloss=$('hoseGloss');
-// The yarn's thickness; its value is the field's label.
+const finishes={matte:0,soft:.5,bright:.78,oil:1};
+const pickHose=id=>{
+  const old=lowerSelection.hosiery;
+  // Each pattern retains its own dye, including the original white pantyhose.
+  if (id!=='none' && id!=='pantyhose-01' && !lowerDyes.has(id)) lowerDyes.set(id,'#22252a');
+  if (id==='hose-thermal' && old!==id && +denier.value<80) { denier.value=120; denier.oninput(); }
+  figure.chooseLower('hosiery',id);
+};
+chips($('hoseOff'),{none:'不穿'},pickHose);
+for(const [id,cut] of Object.entries(HOSE_CUTS)) chips($(cut.tights?'tightsCuts':'stockingCuts'),{[id]:cut.label},pickHose);
+const dyes={'#161619':'黑色','#22252a':'墨黑','#555861':'烟灰','#94979c':'银灰','#463324':'咖啡','#6e4a45':'栗棕','#304259':'藏青','#702d40':'酒红','#f5ead7':'象牙白','#ffffff':'白色','#ecd0b6':'浅肤','#cfb595':'自然肤','#af8262':'蜜糖肤','#855740':'深肤'};
+swatches($('hoseColors'),['print',...Object.keys(dyes)],'hosiery');
+for (const b of $('hoseColors').querySelectorAll('button')) if (dyes[b.dataset.v]) b.title=b.ariaLabel=dyes[b.dataset.v];
+chips($('hosePattern'),{none:'素面',dots:'波点',diamond:'菱格',stripe:'竖纹',seam:'后缝',small:'小网',medium:'中网',large:'大网',lace:'蕾丝',floral:'花卉'},k=>figure.setHoseLook('pattern',k));
+chips($('hoseWelt'),{plain:'平口',wide:'宽蕾丝',narrow:'窄蕾丝',grip:'防滑'},k=>figure.setHoseLook('welt',k));
+chips($('hoseToe'),{standard:'常规',sheer:'透明',reinforced:'加固',open:'露趾',stirrup:'踩脚'},k=>figure.setHoseLook('toe',k));
+chips($('hoseWeights'),{3:'3 D',10:'10 D',20:'20 D',60:'60 D',120:'120 D'},k=>{denier.value=k;denier.oninput();});
+chips($('hoseFinish'),{matte:'哑光',soft:'柔光',bright:'亮光',oil:'油亮'},k=>{gloss.value=finishes[k];gloss.oninput();});
 denier.oninput=()=>{
   figure.setHoseDenier(+denier.value);
   showFill(denier);
   denier.setAttribute('aria-valuetext',$('hoseDenierValue').textContent=denier.value+' D');
+  for(const b of $('hoseWeights').children)b.setAttribute('aria-pressed',b.dataset.v===denier.value);
 };
 denier.oninput();
 gloss.oninput=()=>{
   figure.setHoseLook('gloss',+gloss.value);
   gloss.setAttribute('aria-valuetext',showFill(gloss));
+  for(const b of $('hoseFinish').children)b.setAttribute('aria-pressed',finishes[b.dataset.v]===+gloss.value);
 };
 gloss.oninput();
+$('breathing').onchange=e=>figure.setBreathing(e.target.checked);
 
 // ---- shape, garment, colours -------------------------------------------------------
 for (const b of document.querySelectorAll('[data-frame]')) b.onclick=()=>view.setFraming(b.dataset.frame);
@@ -277,6 +337,7 @@ const smallScreen = matchMedia('(max-width:720px)'), panel = $('panel'), panelTo
 const tabs = [...document.querySelectorAll('[role=tab]')];
 const isOpen = () => !document.body.classList.contains('panel-closed');
 function selectTab(tab) {
+  if (tab.getAttribute('aria-selected') !== 'true') panel.querySelector('.scroll').scrollTop=0;
   for (const item of tabs) {
     const active = item === tab;
     item.setAttribute('aria-selected', active); item.tabIndex = active ? 0 : -1; $(item.dataset.tab).hidden = !active;
@@ -318,3 +379,10 @@ for (const id of ['surfaceMode','strainMode']) $(id).onclick = () => {
   $('legend').hidden = !on;
   input.setStrainView(on);
 };
+
+installStudio(()=>{
+  ++styleRequest;
+  $('styleStatus').hidden=true;
+  $('breathing').checked=figure.motion.breathing;
+  syncHead(); syncUI();
+},chips,showFill);
